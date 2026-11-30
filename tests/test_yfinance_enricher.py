@@ -763,6 +763,82 @@ class TestStatementRefreshKeepsStoredFigures(_DatabaseTestCase):
         self.assertIsNone(balance.short_term_investments)
         self.assertEqual(balance.total_assets, Decimal(5000))
 
+    def balance_pair_after(self, first, second):
+        """(cash, investments) stored for 2025-12-31 after two balance-sheet fetches."""
+        self.fetch({("balance", "annual"): {"2025-12-31": first}})
+        self.fetch({("balance", "annual"): {"2025-12-31": second}})
+        balance = self.row("balance", date(2025, 12, 31))
+        return balance.cash_and_equivalents, balance.short_term_investments
+
+    def test_investments_without_cash_never_join_a_cash_that_holds_them(self):
+        # Fetch 1: the cash comes from the line holding the investments. Fetch 2 gives
+        # the investments but no cash line: the stored pair stays, never counted twice.
+        pair = self.balance_pair_after(
+            {"Total Assets": 5000, "Cash Cash Equivalents And Short Term Investments": 700},
+            {"Total Assets": 5100, "Other Short Term Investments": 200},
+        )
+        self.assertEqual(pair, (Decimal(700), None))
+        self.assertEqual(self.row("balance", date(2025, 12, 31)).total_assets, Decimal(5100))
+
+    def test_investments_alone_leave_a_balance_with_a_cash_untouched(self):
+        # The refresh gives nothing but investments the pair rule does not write: the
+        # row is not updated, nor counted, and keeps its date.
+        self.fetch(
+            {
+                ("balance", "annual"): {
+                    "2025-12-31": {
+                        "Cash And Cash Equivalents": 500,
+                        "Other Short Term Investments": 200,
+                    }
+                }
+            }
+        )
+        stored_at = self.row("balance", date(2025, 12, 31)).fetched_at
+        frame = _yahoo_frame(
+            YFinanceEnricher.BALANCE_MAPPING,
+            {"2025-12-31": {"Other Short Term Investments": 300}},
+        )
+        count = self.enricher._process_statement_df(
+            1, "balance", "annual", frame, YFinanceEnricher.BALANCE_MAPPING, "USD"
+        )
+        self.assertEqual(count, 0)
+        balance = self.row("balance", date(2025, 12, 31))
+        self.assertEqual(balance.fetched_at, stored_at)
+        self.assertEqual(
+            (balance.cash_and_equivalents, balance.short_term_investments),
+            (Decimal(500), Decimal(200)),
+        )
+
+    def test_investments_are_written_when_no_cash_is_stored(self):
+        # Without a stored cash there is nothing to count twice: as on insert.
+        pair = self.balance_pair_after(
+            {"Total Assets": 5000},
+            {"Total Assets": 5100, "Other Short Term Investments": 200},
+        )
+        self.assertEqual(pair, (None, Decimal(200)))
+
+    def test_a_narrow_cash_alone_keeps_the_stored_investments(self):
+        # The narrow cash leaves the investments out: nothing is counted twice.
+        pair = self.balance_pair_after(
+            {"Cash And Cash Equivalents": 500, "Other Short Term Investments": 200},
+            {"Cash And Cash Equivalents": 600},
+        )
+        self.assertEqual(pair, (Decimal(600), Decimal(200)))
+
+    def test_cash_and_investments_of_one_fetch_are_both_written(self):
+        pair = self.balance_pair_after(
+            {"Total Assets": 5000, "Cash Cash Equivalents And Short Term Investments": 700},
+            {"Cash And Cash Equivalents": 500, "Other Short Term Investments": 200},
+        )
+        self.assertEqual(pair, (Decimal(500), Decimal(200)))
+
+    def test_investments_cleared_when_the_new_cash_holds_them(self):
+        pair = self.balance_pair_after(
+            {"Cash And Cash Equivalents": 500, "Other Short Term Investments": 200},
+            {"Cash Cash Equivalents And Short Term Investments": 700},
+        )
+        self.assertEqual(pair, (Decimal(700), None))
+
     def test_the_currency_is_kept_when_the_new_info_has_none(self):
         frames = {("income", "annual"): {"2025-12-31": {"Total Revenue": 1000}}}
         self.fetch(frames, info={"financialCurrency": "USD"})

@@ -574,8 +574,10 @@ class YFinanceEnricher:
         period empty (its oldest quarter is frequently an almost empty column), so only
         the lines that have a value are written. The one deliberate clearing is
         ``short_term_investments`` when the cash comes from the line that already holds
-        them. A period with no value for any mapped line is skipped: no row is created
-        and it is not counted.
+        them. On update, the investments are only written when the same fetch also gives
+        a cash line, or when no cash is stored yet: investments fetched without a cash
+        line are never added to a stored cash that may already hold them. A period with
+        nothing to write is skipped: no row is created or updated, and it is not counted.
         """
         from models import FinancialStatement
 
@@ -617,15 +619,6 @@ class YFinanceEnricher:
                     # holds the investments, a ratio adding both would count them twice.
                     figures["short_term_investments"] = None
 
-                values = {
-                    **figures,
-                    "fetched_at": datetime.now(timezone.utc),
-                }
-                if currency is not None:
-                    # Currency of the figures (Yahoo's financialCurrency); a fetch where
-                    # it is unknown keeps the stored one.
-                    values["currency"] = currency
-
                 # Upsert
                 existing = (
                     session.query(FinancialStatement)
@@ -637,6 +630,30 @@ class YFinanceEnricher:
                     )
                     .first()
                 )
+
+                if (
+                    existing is not None
+                    and statement_type == "balance"
+                    and "cash_and_equivalents" not in figures
+                    and existing.cash_and_equivalents is not None
+                ):
+                    # Whether the stored cash holds the investments depends on the line
+                    # it came from, which is not stored. A fetch without any cash line
+                    # leaves the stored investments as they are, so that its investments
+                    # are never added to a cash that may already hold them. With no cash
+                    # stored, the investments are written as on insert.
+                    figures.pop("short_term_investments", None)
+                    if not figures:
+                        continue
+
+                values = {
+                    **figures,
+                    "fetched_at": datetime.now(timezone.utc),
+                }
+                if currency is not None:
+                    # Currency of the figures (Yahoo's financialCurrency); a fetch where
+                    # it is unknown keeps the stored one.
+                    values["currency"] = currency
 
                 if existing:
                     for key, value in values.items():

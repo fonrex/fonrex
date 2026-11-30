@@ -188,11 +188,14 @@ COLUMNS: tuple[Column, ...] = (
         ("ShortTermInvestments", "MarketableSecuritiesCurrent"),
         ("CurrentInvestments",),
     ),
+    # The receivables from customers first (days sales outstanding), as for the
+    # payables: TotalEnergies, Novo Nordisk and Airbus tag only them. The wider
+    # trade and other receivables (Pernod Ricard) only without them.
     _column(
         "accounts_receivable",
         "balance",
         ("AccountsReceivableNetCurrent",),
-        ("TradeAndOtherCurrentReceivables",),
+        ("CurrentTradeReceivables", "TradeAndOtherCurrentReceivables"),
     ),
     _column("inventory", "balance", ("InventoryNet",), ("Inventories",)),
     _column("goodwill", "balance", ("Goodwill",), ("Goodwill",)),
@@ -307,7 +310,14 @@ COLUMNS: tuple[Column, ...] = (
             "DepreciationAmortizationAndAccretionNet",
             "DepreciationAndAmortization",
         ),
-        ("DepreciationAndAmortisationExpense",),
+        # IFRS filers rarely tag the expense itself: Airbus, Pernod Ricard and BNP Paribas
+        # tag the adjustment of the cash flow statement, of the same nature as the US
+        # GAAP line. Never the adjustment that adds the impairment losses (TotalEnergies,
+        # Novo Nordisk): a figure of another scope, which stays None.
+        (
+            "DepreciationAndAmortisationExpense",
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+        ),
     ),
 )
 

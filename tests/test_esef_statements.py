@@ -277,6 +277,69 @@ class TestNewLinesOfRealFilings:
             assert year.value("income_before_tax") is None
 
 
+class TestIfrsConceptsOfExistingColumns:
+    """The depreciation and the receivables most IFRS filers tag, read from real filings.
+
+    The values are those of ``expected.json``, read straight from the facts.
+    """
+
+    @pytest.mark.parametrize(
+        ("lei", "end", "value"),
+        [
+            (AIRBUS, date(2025, 12, 31), "3133000000"),
+            (PERNOD, date(2025, 6, 30), "422000000"),
+            (BNP, date(2025, 12, 31), "8055000000"),
+        ],
+    )
+    def test_the_depreciation_of_the_cash_flow_statement(self, lei, end, value):
+        figure = years_of_real_filings(lei)[end].figures["depreciation_amortization"]
+        assert (figure.concept, figure.value) == (
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+            Decimal(value),
+        )
+
+    def test_never_the_depreciation_with_the_impairment_losses(self):
+        # TotalEnergies and Novo Nordisk tag only the adjustment that adds the
+        # impairment losses: a figure of another scope, left out.
+        for lei, end in ((TOTAL, date(2025, 12, 31)), (NOVO, date(2020, 12, 31))):
+            assert years_of_real_filings(lei)[end].value("depreciation_amortization") is None
+
+    @pytest.mark.parametrize(
+        ("lei", "end", "value"),
+        [
+            (TOTAL, date(2025, 12, 31), "18559000000"),
+            (NOVO, date(2026, 6, 30), "88949000000"),
+            (AIRBUS, date(2025, 12, 31), "5454000000"),
+        ],
+    )
+    def test_the_trade_receivables(self, lei, end, value):
+        figure = years_of_real_filings(lei)[end].figures["accounts_receivable"]
+        assert (figure.concept, figure.value) == ("CurrentTradeReceivables", Decimal(value))
+
+    def test_the_trade_and_other_receivables_without_the_trade_ones(self):
+        figure = years_of_real_filings(PERNOD)[date(2025, 6, 30)].figures["accounts_receivable"]
+        assert (figure.concept, figure.value) == (
+            "TradeAndOtherCurrentReceivables",
+            Decimal("1484000000"),
+        )
+
+    def test_a_bank_has_no_trade_receivables(self):
+        assert years_of_real_filings(BNP)[date(2025, 12, 31)].value("accounts_receivable") is None
+
+    def test_the_narrow_lines_first(self):
+        receivables = tuple(
+            c for t, c in COLUMNS_BY_NAME["accounts_receivable"].concepts if t == IFRS
+        )
+        depreciation = tuple(
+            c for t, c in COLUMNS_BY_NAME["depreciation_amortization"].concepts if t == IFRS
+        )
+        assert receivables == ("CurrentTradeReceivables", "TradeAndOtherCurrentReceivables")
+        assert depreciation == (
+            "DepreciationAndAmortisationExpense",
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+        )
+
+
 class TestWithoutLei:
     async def test_filings_xbrl_org_is_never_asked(self):
         statements, provider, resolver = service()

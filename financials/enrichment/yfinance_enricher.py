@@ -568,7 +568,15 @@ class YFinanceEnricher:
         mapping: dict,
         currency: str | None = None,
     ) -> int:
-        """Process a financial statement DataFrame and upsert its data."""
+        """Upsert the periods of a statement DataFrame; return how many were stored.
+
+        A refresh never turns a stored figure into NULL: Yahoo often leaves a line of a
+        period empty (its oldest quarter is frequently an almost empty column), so only
+        the lines that have a value are written. The one deliberate clearing is
+        ``short_term_investments`` when the cash comes from the line that already holds
+        them. A period with no value for any mapped line is skipped: no row is created
+        and it is not counted.
+        """
         from models import FinancialStatement
 
         session = self.db_service.get_session()
@@ -580,35 +588,43 @@ class YFinanceEnricher:
                 if not period_end:
                     continue
 
-                values = {
-                    "asset_id": asset_id,
-                    "statement_type": statement_type,
-                    "period_type": period_type,
-                    "period_end": period_end,
-                    "fetched_at": datetime.now(timezone.utc),
-                    # Currency of the figures (Yahoo's financialCurrency); None when unknown.
-                    "currency": currency,
-                }
-
-                # Read the metrics from the DataFrame index
+                # The figures Yahoo gives for this period, first line that has a value
+                # (e.g. cash_and_equivalents with its fallback). A line left empty is
+                # absent, so that it never replaces a stored figure.
+                figures: dict[str, Decimal | int | None] = {}
                 column_data = df[period_date]
                 for yf_key, model_col in mapping.items():
-                    if model_col in values:
-                        # Do not overwrite a value already set (e.g. cash_and_equivalents with its fallback)
-                        if values[model_col] is not None:
-                            continue
+                    if model_col in figures:
+                        continue
                     val = _to_decimal(column_data.get(yf_key))
-                    if val is not None and model_col in _WHOLE_NUMBER_COLUMNS:
+                    if val is None:
+                        continue
+                    if model_col in _WHOLE_NUMBER_COLUMNS:
                         # Share counts are stored in integer columns.
                         val = int(val)
-                    values[model_col] = val
+                    figures[model_col] = val
+
+                if not figures:
+                    # An empty period: nothing to store, nothing to count.
+                    continue
 
                 if (
                     statement_type == "balance"
                     and _to_decimal(column_data.get("Cash And Cash Equivalents")) is None
                     and _to_decimal(column_data.get(self.CASH_WITH_INVESTMENTS)) is not None
                 ):
-                    values["short_term_investments"] = None
+                    # Deliberate clearing, on insert and on update: the cash already
+                    # holds the investments, a ratio adding both would count them twice.
+                    figures["short_term_investments"] = None
+
+                values = {
+                    **figures,
+                    "fetched_at": datetime.now(timezone.utc),
+                }
+                if currency is not None:
+                    # Currency of the figures (Yahoo's financialCurrency); a fetch where
+                    # it is unknown keeps the stored one.
+                    values["currency"] = currency
 
                 # Upsert
                 existing = (
@@ -624,10 +640,15 @@ class YFinanceEnricher:
 
                 if existing:
                     for key, value in values.items():
-                        if key not in ("asset_id", "statement_type", "period_type", "period_end"):
-                            setattr(existing, key, value)
+                        setattr(existing, key, value)
                 else:
-                    obj = FinancialStatement(**values)
+                    obj = FinancialStatement(
+                        asset_id=asset_id,
+                        statement_type=statement_type,
+                        period_type=period_type,
+                        period_end=period_end,
+                        **values,
+                    )
                     session.add(obj)
 
                 count += 1

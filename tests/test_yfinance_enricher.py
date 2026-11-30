@@ -611,6 +611,224 @@ class TestStatementLinesOfTheRatios(_DatabaseTestCase):
         self.assertIsNone(balance.total_current_liabilities)
 
 
+def _yahoo_frame(mapping, periods):
+    """A statement frame shaped like yfinance's: one row per line, one column per period.
+
+    ``periods`` maps a period end to the lines Yahoo fills; every other line of the
+    mapping is NaN, as in a real frame.
+    """
+    lines = list(dict.fromkeys(mapping))
+    return pd.DataFrame(
+        {
+            pd.Timestamp(period): pd.Series(
+                [filled.get(line, np.nan) for line in lines], index=lines, dtype=float
+            )
+            for period, filled in periods.items()
+        }
+    )
+
+
+class TestStatementRefreshKeepsStoredFigures(_DatabaseTestCase):
+    """A refresh never turns a stored figure into NULL (issue #79)."""
+
+    MAPPINGS = {
+        "income": YFinanceEnricher.INCOME_MAPPING,
+        "balance": YFinanceEnricher.BALANCE_MAPPING,
+        "cashflow": YFinanceEnricher.CASHFLOW_MAPPING,
+    }
+    TICKER_FRAMES = {
+        ("income", "annual"): "income_stmt",
+        ("income", "quarterly"): "quarterly_income_stmt",
+        ("balance", "annual"): "balance_sheet",
+        ("balance", "quarterly"): "quarterly_balance_sheet",
+        ("cashflow", "annual"): "cashflow",
+        ("cashflow", "quarterly"): "quarterly_cashflow",
+    }
+
+    def setUp(self):
+        self.engine = _make_engine()
+        self.db_service, self.Session = _make_db_service(self.engine)
+        session = self.Session()
+        _make_test_asset(session)
+        session.close()
+        self.enricher = YFinanceEnricher(self.db_service)
+
+    def fetch(self, frames, info=None):
+        """One enrichment of the statements; ``frames`` maps (type, period type) to periods."""
+        ticker = MagicMock()
+        for (statement_type, period_type), attribute in self.TICKER_FRAMES.items():
+            periods = frames.get((statement_type, period_type))
+            frame = (
+                _yahoo_frame(self.MAPPINGS[statement_type], periods) if periods else pd.DataFrame()
+            )
+            setattr(ticker, attribute, frame)
+        self.enricher._fetch_statements(
+            1, ticker, {"financialCurrency": "USD"} if info is None else info
+        )
+
+    def rows(self):
+        session = self.Session()
+        try:
+            return {
+                (row.statement_type, row.period_type, row.period_end): row
+                for row in session.query(FinancialStatement).filter_by(asset_id=1)
+            }
+        finally:
+            session.close()
+
+    def row(self, statement_type, period_end, period_type="annual"):
+        return self.rows()[(statement_type, period_type, period_end)]
+
+    def test_an_empty_period_creates_no_row(self):
+        self.fetch(
+            {
+                ("income", "annual"): {
+                    "2025-12-31": {"Total Revenue": 1000, "Net Income": 100},
+                    "2024-12-31": {},
+                }
+            }
+        )
+        self.assertEqual(list(self.rows()), [("income", "annual", date(2025, 12, 31))])
+
+    def test_an_empty_period_is_not_counted(self):
+        frame = _yahoo_frame(
+            YFinanceEnricher.INCOME_MAPPING,
+            {"2025-12-31": {"Total Revenue": 1000}, "2024-12-31": {}, "2023-12-31": {}},
+        )
+        count = self.enricher._process_statement_df(
+            1, "income", "annual", frame, YFinanceEnricher.INCOME_MAPPING, "USD"
+        )
+        self.assertEqual(count, 1)
+
+    def test_an_empty_period_keeps_the_stored_figures(self):
+        self.fetch({("income", "annual"): {"2025-06-30": {"Total Revenue": 9133232}}})
+        stored_at = self.row("income", date(2025, 6, 30)).fetched_at
+        self.fetch({("income", "annual"): {"2025-06-30": {}}})
+        income = self.row("income", date(2025, 6, 30))
+        self.assertEqual(income.revenue, Decimal(9133232))
+        # The row was not updated: its date is still the one of the fetch that filled it.
+        self.assertEqual(income.fetched_at, stored_at)
+
+    def test_a_partly_filled_period_stores_zero_and_keeps_the_rest(self):
+        # IZEA's oldest quarter: Yahoo now fills one line of 45, with a real 0.0.
+        self.fetch(
+            {
+                ("income", "quarterly"): {
+                    "2025-06-30": {
+                        "Total Revenue": 9133232,
+                        "Gross Profit": 4746620,
+                        "Net Income": -1500000,
+                        "Tax Provision": 12000,
+                    }
+                }
+            }
+        )
+        self.fetch({("income", "quarterly"): {"2025-06-30": {"Tax Provision": 0.0}}})
+        income = self.row("income", date(2025, 6, 30), "quarterly")
+        self.assertEqual(income.tax_provision, Decimal(0))
+        self.assertEqual(
+            (income.revenue, income.gross_profit, income.net_income),
+            (Decimal(9133232), Decimal(4746620), Decimal(-1500000)),
+        )
+
+    def test_a_zero_is_stored_on_insert(self):
+        self.fetch({("income", "annual"): {"2025-12-31": {"Tax Provision": 0.0}}})
+        self.assertEqual(self.row("income", date(2025, 12, 31)).tax_provision, Decimal(0))
+
+    def test_investments_still_cleared_on_update_when_the_cash_holds_them(self):
+        self.fetch(
+            {
+                ("balance", "annual"): {
+                    "2025-12-31": {
+                        "Total Assets": 5000,
+                        "Cash And Cash Equivalents": 500,
+                        "Other Short Term Investments": 200,
+                    }
+                }
+            }
+        )
+        self.assertEqual(self.row("balance", date(2025, 12, 31)).short_term_investments, 200)
+        self.fetch(
+            {
+                ("balance", "annual"): {
+                    "2025-12-31": {
+                        "Cash Cash Equivalents And Short Term Investments": 700,
+                        "Other Short Term Investments": 200,
+                    }
+                }
+            }
+        )
+        balance = self.row("balance", date(2025, 12, 31))
+        self.assertEqual(balance.cash_and_equivalents, Decimal(700))
+        self.assertIsNone(balance.short_term_investments)
+        self.assertEqual(balance.total_assets, Decimal(5000))
+
+    def test_the_currency_is_kept_when_the_new_info_has_none(self):
+        frames = {("income", "annual"): {"2025-12-31": {"Total Revenue": 1000}}}
+        self.fetch(frames, info={"financialCurrency": "USD"})
+        self.fetch(frames, info={})
+        self.assertEqual(self.row("income", date(2025, 12, 31)).currency, "USD")
+
+    def test_a_refresh_never_turns_a_stored_figure_into_null(self):
+        # First fetch: every line of every statement filled, three periods of each.
+        periods = ("2025-12-31", "2024-12-31", "2023-12-31")
+        first = {
+            (statement_type, period_type): {
+                period: {
+                    line: float(1000 * (index + 1) + offset)
+                    for index, line in enumerate(self.MAPPINGS[statement_type])
+                }
+                for offset, period in enumerate(periods)
+            }
+            for statement_type, period_type in self.TICKER_FRAMES
+        }
+        self.fetch(first)
+        before = {
+            key: {column: getattr(row, column) for column in set(self.MAPPINGS[key[0]].values())}
+            for key, row in self.rows().items()
+        }
+        self.assertEqual(len(before), 18)
+
+        # Second fetch: the latest period complete, the next one with every other line
+        # empty (the narrow cash among them, so the cash comes from the wider line), the
+        # oldest one nearly empty (a single real 0.0), and an empty period never stored.
+        second = {}
+        for statement_type, period_type in self.TICKER_FRAMES:
+            lines = list(self.MAPPINGS[statement_type])
+            second[(statement_type, period_type)] = {
+                periods[0]: {line: float(index + 7) for index, line in enumerate(lines)},
+                periods[1]: {
+                    line: float(index + 7)
+                    for index, line in enumerate(lines)
+                    if index % 2 and line != "Cash And Cash Equivalents"
+                },
+                periods[2]: {lines[-1]: 0.0},
+                "2022-12-31": {},
+            }
+        self.assertNotIn("Cash And Cash Equivalents", second[("balance", "annual")][periods[1]])
+        self.assertIn(
+            YFinanceEnricher.CASH_WITH_INVESTMENTS, second[("balance", "annual")][periods[1]]
+        )
+        self.fetch(second, info={})
+
+        after = self.rows()
+        self.assertEqual(set(after), set(before))
+        # The figures the second fetch gives are written.
+        self.assertEqual(after[("income", "annual", date(2025, 12, 31))].revenue, Decimal(7))
+        for key, stored in before.items():
+            statement_type, _, period_end = key
+            cleared = statement_type == "balance" and period_end == date(2024, 12, 31)
+            for column, value in stored.items():
+                if value is None:
+                    continue
+                if cleared and column == "short_term_investments":
+                    # The deliberate clearing: the cash now holds the investments.
+                    self.assertIsNone(getattr(after[key], column), (key, column))
+                    continue
+                self.assertIsNotNone(getattr(after[key], column), (key, column))
+            self.assertEqual(after[key].currency, "USD", key)
+
+
 # ---------------------------------------------------------------------------
 # Test _fetch_earnings
 # ---------------------------------------------------------------------------

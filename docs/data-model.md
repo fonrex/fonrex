@@ -362,6 +362,37 @@ Constraints, indexes, and compatibility:
 - `fundamentals_highlights` holds the last snapshot of an instrument (valuation, profitability, dividend, short interest, solvency), written by `YFinanceEnricher` (`financials/enrichment/yfinance_enricher.py`) and read by `DatabaseService.get_deep_fundamentals()`; `fetched_at` dates it. The enricher updates the row of the instrument or creates it: there is one row per instrument by convention, no constraint enforces it. `dividend_yield` is a ratio (`0.0032` for 0.32 %); migration 015 converted the percentages stored before.
 - `fundamentals` is the legacy table of the first schema: nothing writes it any more, and its only reader (`DatabaseService.get_fundamental_data()`, as a fallback for an instrument without highlights) is not called by any route.
 - `financial_statements` holds **one row per statement type**, fiscal period and frequency: the income statement, the balance sheet and the cash-flow statement of a fiscal year are three rows, each filling only its own columns. A calculation never reads "the latest row": it goes through `financials/fiscal_years.py`, which puts the rows of a year together (the debt of the balance sheet next to the interest of the income statement). The lines the ratios and scores need were added by migration 030: `total_current_assets`, `total_current_liabilities`, `ppe_net` and `accounts_payable` on the balance sheet, `income_before_tax` on the income statement. A bank or an insurer publishes an unclassified balance sheet: its current assets and liabilities stay `NULL`, never zero, and a ratio that needs them has no value.
+  A refresh never turns a stored figure into `NULL`: when Yahoo no longer gives a line of a period (its oldest quarter is often an almost empty column), the figure stored by an earlier enrichment stays, and only the lines that have a value, a real `0` included, are written. The one deliberate clearing is `short_term_investments`, set to `NULL` when the cash comes from the line that already holds the investments (`Cash Cash Equivalents And Short Term Investments`), so that no ratio counts them twice. The same holds for `currency`: a fetch whose info has no `financialCurrency` keeps the stored one. A period with no value for any line of its statement creates no row and leaves a stored row untouched, so `fetched_at` is the date of the last update of the row, not of the last enrichment. Earlier versions wrote every line on each refresh, `NULL` included, and an empty period created a row with no figure.
+
+  *Maintenance after the upgrade (once, by hand; no migration does it).* The rows left with no figure at all can be deleted: no reader gets anything from them, and the next enrichment creates the row again if Yahoo fills the period. The query reads every column of the row except the ones that name it (`id`, `asset_id`, `statement_type`, `period_type`, `period_end`) and `fetched_at` and `currency`, so it only matches rows where every figure column is `NULL`. If the clearing of the old `operating_income` and `capex` definitions (issue #80) also applies to the upgrade, run it first, then this count and deletion, so that the rows it leaves with no figure are deleted too. Count them first, then delete in a transaction and check that the count deleted is the one counted:
+
+  ```sql
+  -- Rows of financial_statements whose every figure column is NULL.
+  SELECT count(*)
+  FROM financial_statements AS fs
+  WHERE NOT EXISTS (
+      SELECT 1
+      FROM jsonb_each(
+          to_jsonb(fs) - ARRAY['id', 'asset_id', 'statement_type', 'period_type',
+                               'period_end', 'fetched_at', 'currency']
+      ) AS figure(name, value)
+      WHERE figure.value <> 'null'::jsonb
+  );
+
+  BEGIN;
+  DELETE FROM financial_statements AS fs
+  WHERE NOT EXISTS (
+      SELECT 1
+      FROM jsonb_each(
+          to_jsonb(fs) - ARRAY['id', 'asset_id', 'statement_type', 'period_type',
+                               'period_end', 'fetched_at', 'currency']
+      ) AS figure(name, value)
+      WHERE figure.value <> 'null'::jsonb
+  );
+  COMMIT;  -- or ROLLBACK if the count differs
+  ```
+
+  Figures that an earlier refresh already replaced by `NULL` cannot be rebuilt from Yahoo, which no longer gives them: they can only come back from another source (a backup of the database, or the SEC and ESEF filings, which are kept apart in `xbrl_facts` and `esef_facts`).
 - `esg_scores` additionally contains 15 boolean columns naming the controversial activities of the company (tobacco, coal, gambling, etc.), from Yahoo Finance.
 - `etf_details` and `etf_holdings` are read by `get_deep_fundamentals()` for an ETF, but nothing in the application writes them: they stay empty unless they are filled by hand. `/etf/{isin}/details` answers from JustETF and Redis, without these tables.
 - `earnings_history` holds one row per quarter of an instrument (`period`, the calendar quarter of `period_end`: `2025Q3` for 2025-09-30), with the reported and estimated EPS, their difference (`surprise`) and the surprise as a ratio (`surprise_pct`: `0.1273` for 12.73 %, as Yahoo gives it). yfinance gives the quarter end dates as the index of its table; rows without a date are not stored, and the enricher logs a warning when none could be.

@@ -113,6 +113,7 @@ def _make_mock_ticker():
             "Gross Profit": 9800000000,
             "EBITDA": 7450000000,
             "Operating Income": 5200000000,
+            "Total Operating Income As Reported": 5200000000,
             "Net Income": 3400000000,
             "Basic EPS": 4.90,
             "Diluted EPS": 4.87,
@@ -122,6 +123,7 @@ def _make_mock_ticker():
             "Gross Profit": 8200000000,
             "EBITDA": 6000000000,
             "Operating Income": 4100000000,
+            "Total Operating Income As Reported": 4100000000,
             "Net Income": 2800000000,
             "Basic EPS": 3.60,
             "Diluted EPS": 3.58,
@@ -151,6 +153,7 @@ def _make_mock_ticker():
             "Financing Cash Flow": -2000000000,
             "Free Cash Flow": 5000000000,
             "Capital Expenditure": -3000000000,
+            "Purchase Of PPE": -3000000000,
         },
     }
     ticker.cashflow = pd.DataFrame(cashflow_data)
@@ -602,6 +605,53 @@ class TestStatementLinesOfTheRatios(_DatabaseTestCase):
         balance = self.row("balance")
         self.assertEqual(balance.cash_and_equivalents, Decimal(700))
         self.assertIsNone(balance.short_term_investments)
+
+    # Lines defined like the SEC and ESEF ones (issue #80).
+
+    def test_the_operating_income_as_reported(self):
+        # Yahoo's own "Operating Income" is adjusted (here: 20 of unusual items left out).
+        self.store(
+            income={
+                "Total Revenue": 1000,
+                "Operating Income": 120,
+                "Total Operating Income As Reported": 100,
+            }
+        )
+        self.assertEqual(self.row("income").operating_income, Decimal(100))
+
+    def test_the_adjusted_operating_income_is_never_read(self):
+        self.store(income={"Total Revenue": 1000, "Operating Income": 120})
+        self.assertIsNone(self.row("income").operating_income)
+
+    def test_the_capex_is_the_purchase_of_ppe(self):
+        # "Capital Expenditure" adds 30 of intangible assets and capitalised software.
+        self.store(
+            cashflow={
+                "Operating Cash Flow": 260,
+                "Capital Expenditure": -130,
+                "Purchase Of PPE": -100,
+                "Free Cash Flow": 130,
+            }
+        )
+        cashflow = self.row("cashflow")
+        # Yahoo's sign is kept: a payment is a negative cash flow.
+        self.assertEqual(cashflow.capex, Decimal(-100))
+        # Yahoo's free cash flow is stored as Yahoo gives it, with its wider capex.
+        self.assertEqual(cashflow.free_cashflow, Decimal(130))
+
+    def test_the_wider_capex_is_never_read(self):
+        self.store(cashflow={"Operating Cash Flow": 260, "Capital Expenditure": -130})
+        self.assertIsNone(self.row("cashflow").capex)
+
+    def test_the_net_ppe_is_read_as_yahoo_gives_it(self):
+        # No narrower line: the right-of-use assets Yahoo may add stay in (documented).
+        self.store(balance={"Total Assets": 5000, "Net PPE": 900, "Gross PPE": 1500})
+        self.assertEqual(self.row("balance").ppe_net, Decimal(900))
+
+    def test_the_gross_ppe_is_never_read(self):
+        # The gross total is never read in place of a missing net one.
+        self.store(balance={"Total Assets": 5000, "Gross PPE": 1500})
+        self.assertIsNone(self.row("balance").ppe_net)
 
     def test_a_bank_has_no_current_assets_nor_liabilities(self):
         # An unclassified balance sheet: the columns stay empty, never zero.

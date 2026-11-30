@@ -470,7 +470,10 @@ class YFinanceEnricher:
         "Total Revenue": "revenue",
         "Gross Profit": "gross_profit",
         "EBITDA": "ebitda",
-        "Operating Income": "operating_income",
+        # As published, like the SEC and ESEF figure (issue #80). Yahoo's "Operating
+        # Income" is adjusted (unusual items left out): it is never read, so a year
+        # without the as-reported line stays None.
+        "Total Operating Income As Reported": "operating_income",
         "Net Income": "net_income",
         "Basic EPS": "eps_basic",
         "Diluted EPS": "eps_diluted",
@@ -500,6 +503,8 @@ class YFinanceEnricher:
         # A bank publishes no current assets nor liabilities: they stay None.
         "Current Assets": "total_current_assets",
         "Current Liabilities": "total_current_liabilities",
+        # May include operating-lease right-of-use assets (Yahoo has no narrower line);
+        # "Gross PPE" is never read in its place.
         "Net PPE": "ppe_net",
         "Accounts Payable": "accounts_payable",
         "Accounts Receivable": "accounts_receivable",
@@ -515,8 +520,13 @@ class YFinanceEnricher:
         "Operating Cash Flow": "operating_cashflow",
         "Investing Cash Flow": "investing_cashflow",
         "Financing Cash Flow": "financing_cashflow",
+        # Yahoo's own line, computed with its wider "Capital Expenditure".
         "Free Cash Flow": "free_cashflow",
-        "Capital Expenditure": "capex",
+        # Property, plant and equipment only, like the SEC and ESEF figure (issue #80),
+        # with Yahoo's sign (negative). "Capital Expenditure" also counts intangible
+        # assets and capitalised software: it is never read, not even as a fallback,
+        # so that every year holds the same definition.
+        "Purchase Of PPE": "capex",
         # Dividends of the year, for the dividend model (first line that has a value).
         "Cash Dividends Paid": "dividends_paid",
         "Common Stock Dividend Paid": "dividends_paid",

@@ -462,6 +462,9 @@ class DCFService:
 
         if latest_statement:
             interest_expense = self._dec(latest_statement.interest_expense)
+            # operating_income is Yahoo's "Total Operating Income As Reported" (issue #80),
+            # read only when EBIT is missing. Both include unusual items: Yahoo's EBIT is
+            # its pretax income plus its interest expense.
             ebit = self._dec(latest_statement.ebit or latest_statement.operating_income)
             tax_provision = self._dec(latest_statement.tax_provision)
             total_debt = self._dec(latest_statement.total_debt)
@@ -585,7 +588,10 @@ class DCFService:
         # 1. Base FCF — average of the last 3 FCF values
         fcfs = [self._dec(s.free_cashflow) for s in statements[:3] if s.free_cashflow is not None]
         if not fcfs:
-            # Fallback: compute via Operating Cash Flow - CapEx, or Net Income
+            # Fallback: compute via Operating Cash Flow - CapEx, or Net Income.
+            # capex is Yahoo's "Purchase Of PPE" (issue #80), narrower than the
+            # "Capital Expenditure" inside Yahoo's free_cashflow: this fallback comes out
+            # higher than Yahoo's own free cash flow would, by the purchases of intangibles.
             fcfs = []
             for s in statements[:3]:
                 ni = self._dec(s.net_income)
@@ -1006,6 +1012,8 @@ class DCFService:
                     if s.free_cashflow is not None
                 ]
                 if not fcfs:
+                    # Same fallback as _dcf_fcf: capex is Yahoo's "Purchase Of PPE",
+                    # narrower than the capex inside Yahoo's free_cashflow (issue #80).
                     fcfs = [
                         self._dec(s.operating_cashflow) - abs(self._dec(s.capex))
                         for s in statements[:3]

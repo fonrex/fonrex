@@ -267,6 +267,30 @@ class TestNewLinesOfRealFilings:
             assert year.value(column) is None, column  # never zero
         assert year.value("income_before_tax") == Decimal("17065000000")
 
+    def test_a_bank_has_an_unclassified_balance_sheet(self):
+        # No current asset or liability is missing: BNP Paribas presents by liquidity.
+        for year in years_of_real_filings(BNP).values():
+            assert year.classified_balance_sheet is False, year.period_end
+
+    @pytest.mark.parametrize(
+        ("lei", "end"),
+        [
+            (TOTAL, date(2025, 12, 31)),
+            # Airbus and Pernod Ricard tag only the current totals other than held for sale.
+            (AIRBUS, date(2025, 12, 31)),
+            (PERNOD, date(2025, 6, 30)),
+        ],
+    )
+    def test_a_balance_sheet_presented_as_current_and_non_current(self, lei, end):
+        assert years_of_real_filings(lei)[end].classified_balance_sheet is True
+
+    def test_a_year_without_balance_sheet(self):
+        # The oldest year of Novo Nordisk comes from the comparative income statement
+        # of its 2020 report, which holds the balance sheets of 2019 and 2020 only.
+        year = years_of_real_filings(NOVO)[date(2018, 12, 31)]
+        assert year.value("total_assets") is None
+        assert year.classified_balance_sheet is None
+
     def test_an_income_before_tax_not_tagged_is_not_computed(self):
         # Airbus, TotalEnergies and Pernod Ricard tag the profit and the tax, not
         # their sum: the mapping reads published facts only.

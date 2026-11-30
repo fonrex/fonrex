@@ -15,8 +15,10 @@ import pytest
 
 from financials.providers.sec_edgar import SECEdgarProvider
 from financials.xbrl_mapping import (
+    BALANCE_PRESENTATION_CONCEPTS,
     COLUMNS,
     COLUMNS_BY_NAME,
+    MAPPED_CONCEPTS,
     FactRow,
     XbrlError,
     annual_statements,
@@ -350,6 +352,63 @@ class TestLinesOfTheRatios:
         assert year.value("total_assets") == Decimal("4424900000000")
         assert year.value("total_current_assets") is None  # never zero
         assert year.value("total_current_liabilities") is None
+        assert year.classified_balance_sheet is False
+
+
+class TestBalancePresentation:
+    """A balance sheet without current and non-current totals told from a missing line."""
+
+    YEAR = TestLinesOfTheRatios.YEAR
+
+    def year(self, **facts):
+        return TestLinesOfTheRatios().year(**facts)
+
+    @pytest.mark.parametrize(
+        "concept",
+        ["AssetsCurrent", "LiabilitiesCurrent", "AssetsNoncurrent", "LiabilitiesNoncurrent"],
+    )
+    def test_one_total_of_the_presentation_is_enough(self, concept):
+        year = self.year(Assets=(None, 5000), **{concept: (None, 100)})
+        assert year.classified_balance_sheet is True
+
+    def test_a_non_current_total_alone_is_not_a_current_line(self):
+        year = self.year(Assets=(None, 5000), AssetsNoncurrent=(None, 3000))
+        assert year.classified_balance_sheet is True
+        assert year.value("total_current_assets") is None  # not published, never computed
+
+    def test_total_assets_without_any_current_total(self):
+        assert self.year(Assets=(None, 5000)).classified_balance_sheet is False
+
+    def test_no_balance_sheet(self):
+        assert self.year().classified_balance_sheet is None
+
+    def test_a_total_at_another_date_does_not_count(self):
+        answer = us_gaap_answer(Revenues=(self.YEAR, 1000), Assets=(None, 5000))
+        current = {"end": "2024-12-31", "val": 100, "accn": "0000000001-26-000001"}
+        current |= {"form": "10-K", "filed": "2026-02-20", "fy": 2025, "fp": "FY"}
+        answer["facts"]["us-gaap"]["AssetsCurrent"] = {"units": {"USD": [current]}}
+        (year,) = annual_statements(facts_to_rows("1", answer))
+        assert year.classified_balance_sheet is False
+
+    def test_the_totals_of_the_presentation_are_kept_from_the_sec(self):
+        rows = facts_to_rows(
+            "1",
+            us_gaap_answer(
+                Revenues=(self.YEAR, 1000), AssetsNoncurrent=(None, 3000), Unmapped=(None, 1)
+            ),
+        )
+        assert {row.concept for row in rows} == {"Revenues", "AssetsNoncurrent"}
+
+    def test_the_concepts_of_the_presentation(self):
+        assert {
+            ("ifrs-full", "NoncurrentAssets"),
+            ("ifrs-full", "NoncurrentLiabilities"),
+            ("us-gaap", "AssetsNoncurrent"),
+            ("us-gaap", "LiabilitiesNoncurrent"),
+            *COLUMNS_BY_NAME["total_current_assets"].concepts,
+            *COLUMNS_BY_NAME["total_current_liabilities"].concepts,
+        } == BALANCE_PRESENTATION_CONCEPTS
+        assert BALANCE_PRESENTATION_CONCEPTS <= MAPPED_CONCEPTS
 
 
 class TestCompanyFacts:

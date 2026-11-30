@@ -22,7 +22,8 @@ Values are kept as the SEC publishes them: payments (capex, dividends,
 repurchases) are positive amounts, flows may be negative. A figure the company
 does not publish (a bank has no operating income) stays ``None``: a bank or an
 insurer has an unclassified balance sheet, so its current assets and liabilities
-stay ``None`` too, never zero. Only published facts are read: a figure the
+stay ``None`` too, never zero, and ``FiscalYear.classified_balance_sheet`` tells
+such a balance sheet from a line the company did not tag. Only published facts are read: a figure the
 company does not tag (the income before tax of Airbus) is never computed here.
 """
 
@@ -322,8 +323,25 @@ COLUMNS: tuple[Column, ...] = (
 )
 
 COLUMNS_BY_NAME = {column.name: column for column in COLUMNS}
+# The totals of a balance sheet presented as current and non-current (IAS 1, ASC 210),
+# the variants other than held for sale included. A bank, an insurer or a company
+# that presents its balance sheet by liquidity tags none of them: its current assets
+# and liabilities are not missing, they do not exist.
+BALANCE_PRESENTATION_CONCEPTS = frozenset(
+    {
+        *COLUMNS_BY_NAME["total_current_assets"].concepts,
+        *COLUMNS_BY_NAME["total_current_liabilities"].concepts,
+        (US_GAAP, "AssetsNoncurrent"),
+        (US_GAAP, "LiabilitiesNoncurrent"),
+        (IFRS, "NoncurrentAssets"),
+        (IFRS, "NoncurrentLiabilities"),
+    }
+)
 # The concepts Fonrex reads: only their facts are kept.
-MAPPED_CONCEPTS = frozenset(pair for column in COLUMNS for pair in column.concepts)
+MAPPED_CONCEPTS = (
+    frozenset(pair for column in COLUMNS for pair in column.concepts)
+    | BALANCE_PRESENTATION_CONCEPTS
+)
 # The columns that date a fiscal year: a year is a period one of them covers.
 _YEAR_COLUMNS = ("revenue", "net_income", "operating_cashflow")
 
@@ -467,6 +485,10 @@ class FiscalYear:
     figures: dict[str, Figure] = field(default_factory=dict)
     # A figure left out because it is not plausible, and why (ESEF: an error of scale).
     warnings: list[str] = field(default_factory=list)
+    # True: one total of a current / non-current presentation is published at the date
+    # of the balance sheet. False: a balance sheet (total assets) without any of them,
+    # as a bank, an insurer or a presentation by liquidity gives. None: no balance sheet.
+    classified_balance_sheet: bool | None = None
 
     def value(self, column: str) -> Decimal | None:
         figure = self.figures.get(column)
@@ -533,8 +555,19 @@ def annual_statements(rows: Iterable[FactRow]) -> list[FiscalYear]:
                         row.value, taxonomy, concept, unit, row.accession, row.form, row.filed
                     )
                     break
+        year.classified_balance_sheet = _classified(by_key, currency, end, year)
         years.append(year)
     return years
+
+
+def _classified(by_key, currency: str, end: date, year: FiscalYear) -> bool | None:
+    """Whether the balance sheet at ``end`` is presented as current and non-current."""
+    if any(
+        (taxonomy, concept, currency, end, 0) in by_key
+        for taxonomy, concept in BALANCE_PRESENTATION_CONCEPTS
+    ):
+        return True
+    return False if year.value("total_assets") is not None else None
 
 
 def _fact_at(by_key, by_concept, taxonomy, concept, unit, end, instant) -> FactRow | None:

@@ -397,8 +397,8 @@ class EsefStatements:
     async def stored_rows(self, lei: str) -> list[FactRow]:
         """The stored values of a company that make annual statements.
 
-        Only the concepts of the columns, for a fiscal year or at a date: the other
-        values stay stored, for a later mapping.
+        Only the concepts Fonrex reads (``MAPPED_CONCEPTS``), for a fiscal year or at a
+        date: the other values stay stored, for a later mapping.
         """
         async with self.session_factory() as session:
             facts = (

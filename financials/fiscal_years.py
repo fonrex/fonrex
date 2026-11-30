@@ -35,6 +35,21 @@ _STATEMENT_ORDER = {"income": 0, "balance": 1, "cashflow": 2}
 class FiscalYear(SimpleNamespace):
     """The statements of one fiscal year: every column, ``None`` when not published."""
 
+    @property
+    def classified_balance_sheet(self) -> bool | None:
+        """Whether the balance sheet seems presented as current and non-current.
+
+        A guess from the lines Yahoo gives, which are not the facts of a filing: a
+        current total means yes; a total of assets without any current total probably
+        means a bank, an insurer or a presentation by liquidity; no balance sheet, None.
+        """
+        if any(
+            getattr(self, line, None) is not None
+            for line in ("total_current_assets", "total_current_liabilities")
+        ):
+            return True
+        return False if getattr(self, "total_assets", None) is not None else None
+
 
 def fiscal_years(rows: Iterable[Any], limit: int | None = None) -> list[FiscalYear]:
     """Group statement rows by period end, most recent fiscal year first.

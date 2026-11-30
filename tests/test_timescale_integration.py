@@ -664,6 +664,54 @@ class TestStatementsCurrencyIsRecordedOrUnknown:
             )
 
 
+class TestTheQuarterlyInsertOnPostgres:
+    """``statement_store.insert_rows`` builds ``ON CONFLICT DO NOTHING`` for this dialect."""
+
+    PERIOD = date(2030, 6, 30)
+
+    def _revenue(self, engine, asset_id: int) -> Decimal | None:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    """
+                    SELECT revenue FROM financial_statements
+                    WHERE asset_id = :asset AND statement_type = 'income'
+                      AND period_type = 'quarterly' AND period_end = :end
+                    """
+                ),
+                {"asset": asset_id, "end": self.PERIOD},
+            ).scalar()
+
+    def test_a_quarter_is_written_once_and_never_replaced(self, database_url, engine):
+        # The guarantee the store exists for: two enrichments may both believe a period is
+        # missing, and the database - not a value read before the request - decides.
+        from database.service import DatabaseService
+        from financials.enrichment import statement_store
+
+        service = DatabaseService(database_url)
+        try:
+            with engine.begin() as connection:
+                asset_id = connection.execute(text("SELECT min(id) FROM assets")).scalar()
+            row = {
+                "asset_id": asset_id,
+                "statement_type": "income",
+                "period_type": "quarterly",
+                "period_end": self.PERIOD,
+                "currency": "EUR",
+                "revenue": Decimal("100.00"),
+            }
+            assert statement_store.insert_rows(service, [row]) == 1
+            assert statement_store.insert_rows(service, [{**row, "revenue": Decimal("999.00")}]) == 0
+            assert self._revenue(engine, asset_id) == Decimal("100.00")
+        finally:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM financial_statements WHERE period_end = :end"),
+                    {"end": self.PERIOD},
+                )
+            service.engine.dispose()
+
+
 class TestYahooEpochDatesBecomeUnknown:
     """Revision 019: the 1970-01-01 dates written from Yahoo epoch seconds are dropped."""
 

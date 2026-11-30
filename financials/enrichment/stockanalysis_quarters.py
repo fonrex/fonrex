@@ -30,9 +30,12 @@ from __future__ import annotations
 import html as html_module
 import logging
 import re
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from concurrency import run_sync
@@ -77,7 +80,6 @@ EXCHANGES = {
     ".TO": "tsx",
     ".AX": "asx",
 }
-US = ""
 
 #: Row label on the page → column in ``financial_statements``, with the scale that is
 #: applied to the published figure. Per-share figures are published as they are.
@@ -115,9 +117,27 @@ MONTHS = {
 #: Name in logs: a constant, so a test that replaces the class does not also rename the log.
 PROVIDER_NAME = "StockAnalysis"
 
-#: How many quarters the table should hold before the source is asked at all.
+#: How many quarters the table should hold before the source is asked at all. Off by default:
+#: the site's terms forbid automated collection, so using it is a decision of the operator, not
+#: something an upgrade switches on.
 MIN_QUARTERS_ENV_VAR = "STOCKANALYSIS_MIN_QUARTERS"
-DEFAULT_MIN_QUARTERS = 20
+DEFAULT_MIN_QUARTERS = 0
+
+#: How long an attempt that added nothing keeps the source from being asked again for the same
+#: asset. Without it every cache miss of a listing the site cannot fill (an ETF, a fund, a page
+#: without the scale line) pays one HTTP request with retries on the request path.
+COOLDOWN_ENV_VAR = "STOCKANALYSIS_COOLDOWN_SECONDS"
+DEFAULT_COOLDOWN_SECONDS = 6 * 60 * 60
+
+#: Two period ends closer than this belong to the same quarter. Yahoo normalises a 52/53-week
+#: fiscal calendar to the month end while the site publishes the real day (Apple: 2025-09-30
+#: against 2025-09-27), so an exact match on the date would store the same quarter twice.
+SAME_QUARTER_DAYS = 10
+
+#: A quarterly series steps about 90 days; a semi-annual one (LVMH, Nestlé, most UK and HK
+#: issuers) steps about 182. Above this gap the page does not carry quarters, and summing four
+#: rows would add up two years.
+MAX_QUARTER_DAYS = 120
 
 #: The page weighs about 280 kB. A page far beyond that is refused before it is parsed, so a
 #: redirect to some other document is not read as a statement.
@@ -176,46 +196,62 @@ def period_end_of(cell: str) -> date | None:
 
 
 def _cells(row: str) -> list[str]:
+    """The text of each cell, with the entities the page writes resolved.
+
+    The site carries ``&minus;`` for a negative figure and ``&nbsp;`` inside a thousands
+    separator; ``parse_number`` reads neither, so an unresolved cell would come back as no
+    figure at all and the quarter would lose that field without a word.
+    """
     found = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)
-    return [re.sub(r"<[^>]+>", "", cell).strip() for cell in found]
+    return [html_module.unescape(re.sub(r"<[^>]+>", "", cell)).strip() for cell in found]
 
 
 def parse(page: str) -> Page:
     """Read the quarters of an income statement page, newest first.
 
     The page has two tables: the statement itself and a block of ratios that repeats the
-    quarter columns. Both start with a "Period Ending" row, so a row is attached to the
-    dates above it - never to the dates of the other block. A row whose cell count does
-    not match those dates is refused: a column read one place off would put one quarter's
-    figures under another's date without ever raising.
+    quarter columns. Each table is read on its own, so a row is attached to the dates above it
+    in the same table - never to the dates of the other block. A row whose cell count does not
+    match those dates is refused: a column read one place off would put one quarter's figures
+    under another's date without ever raising.
     """
-    rows = [_cells(row) for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S)]
-    rows = [row for row in rows if row]
     multiplier, currency = multiplier_and_currency(page)
-    if multiplier is None or not rows:
+    if multiplier is None:
         return Page(multiplier, currency)
 
-    ends: list[date | None] = []
     seen: dict[date, dict[str, str]] = {}
-    for row in rows:
-        label = html_module.unescape(row[0]).strip()
-        cells = row[1:]
-        if label == "Period Ending":
-            ends = [period_end_of(cell) for cell in cells]
-            for end in ends:
-                if end is not None:
+    for table in re.split(r"<table[^>]*>", page)[1:]:
+        rows = [_cells(row) for row in re.findall(r"<tr[^>]*>(.*?)</tr>", table, re.S)]
+        rows = [row for row in rows if row]
+        ends: list[date | None] = []
+        for row in rows:
+            label = row[0]
+            cells = row[1:]
+            if label == "Period Ending":
+                ends = [period_end_of(cell) for cell in cells]
+                dates = [end for end in ends if end is not None]
+                if len(set(dates)) != len(dates):
+                    # One date twice: the page sets the trailing-twelve-month column beside the
+                    # quarter it closes with. Keeping the first column would store a year as a
+                    # quarter, so this table is not read at all.
+                    logger.debug(
+                        "stockanalysis: a Period Ending row repeats a date, table refused"
+                    )
+                    ends = []
+                    continue
+                for end in dates:
                     seen.setdefault(end, {})
-            continue
-        if label not in FIELDS or not ends:
-            continue
-        if len(cells) != len(ends):
-            logger.debug(
-                "stockanalysis: row %r has %d cells for %d dates", label, len(cells), len(ends)
-            )
-            continue
-        for end, cell in zip(ends, cells, strict=True):
-            if end is not None:
-                seen[end].setdefault(label, cell)
+                continue
+            if label not in FIELDS or not ends:
+                continue
+            if len(cells) != len(ends):
+                logger.debug(
+                    "stockanalysis: row %r has %d cells for %d dates", label, len(cells), len(ends)
+                )
+                continue
+            for end, cell in zip(ends, cells, strict=True):
+                if end is not None:
+                    seen[end].setdefault(label, cell)
 
     periods = []
     for end in sorted(seen, reverse=True):
@@ -228,7 +264,9 @@ def parse(page: str) -> Page:
             if scale == "scaled":
                 value *= multiplier
             if column in WHOLE_NUMBER_COLUMNS:
-                value = Decimal(int(value))
+                # A share count is a whole number, and the column is a BigInteger: a Decimal
+                # raises on SQLite ("type 'decimal.Decimal' is not supported") and on asyncpg.
+                value = int(value)  # type: ignore[assignment]
             values[column] = value
         if "revenue" not in values and "eps_diluted" not in values:
             continue
@@ -236,10 +274,39 @@ def parse(page: str) -> Page:
     return Page(multiplier, currency, periods)
 
 
+#: Characters a ticker stem may carry. Anything else - ``^GSPC``, an empty string, a symbol with
+#: a separator - would build a path the site either refuses or answers with another instrument.
+STEM_TEXT = re.compile(r"[A-Z0-9][A-Z0-9._-]*\Z")
+
+
+def periods_are_quarterly(periods: list[dict[str, Any]]) -> bool:
+    """Tell whether the page's period ends step like quarters.
+
+    A semi-annual filer (LVMH, Nestlé, most UK, HK and AU issuers) publishes six-month periods.
+    Stored as ``period_type="quarterly"`` they make every trailing-twelve-month sum add up two
+    years, so such a page is refused instead of written. A single period says nothing about the
+    spacing and passes; the page is then judged by the caller's own series.
+    """
+    ends = sorted(period["period_end"] for period in periods)
+    if len(ends) < 2:
+        return True
+    gaps = [(later - earlier).days for earlier, later in pairwise(ends)]
+    return sorted(gaps)[len(gaps) // 2] <= MAX_QUARTER_DAYS
+
+
 def url_for(ticker: str) -> str | None:
-    """The quarterly income statement page of a ticker, or None for a suffix we do not map."""
-    upper = ticker.upper()
-    stem, _, suffix = upper.partition(".")
+    """The quarterly income statement page of a ticker, or None for a symbol we cannot place.
+
+    A suffix the table does not map is an exchange the site may name differently; asking anyway
+    would read the page of another listing. An index (``^GSPC``) and an empty symbol have no
+    company page at all.
+    """
+    symbol = (ticker or "").strip().upper()
+    if not symbol or symbol.startswith("^"):
+        return None
+    stem, _, suffix = symbol.partition(".")
+    if not STEM_TEXT.match(stem):
+        return None
     if not suffix:
         return f"{BASE}/stocks/{stem.lower()}/financials/income-statement/?p=quarterly"
     exchange = EXCHANGES.get("." + suffix)
@@ -270,7 +337,9 @@ class StockAnalysisQuarters(BaseFinancialProvider):
         body = await self._get(url)
         if body is None:
             return None
-        if len(body) > MAX_BYTES:
+        # The cap counts bytes, not characters: a page of non-ASCII text is larger than its
+        # length suggests, and this guard exists to stop a redirect to some other document.
+        if len(body.encode("utf-8")) > MAX_BYTES:
             logger.warning(
                 "[%s] page of %s is larger than %d bytes, refused", self.name, ticker, MAX_BYTES
             )
@@ -284,6 +353,10 @@ class StockAnalysisQuarters(BaseFinancialProvider):
         if not page.periods:
             logger.warning("[%s] %s: the table carries no readable quarter", self.name, ticker)
             return None
+        if not periods_are_quarterly(page.periods):
+            # Six-month periods stored as quarters break every trailing-twelve-month sum.
+            logger.warning("[%s] %s: the periods do not step like quarters, refused", self.name, ticker)
+            return None
         return page
 
 
@@ -292,29 +365,68 @@ def minimum_quarters() -> int:
     return env_int(MIN_QUARTERS_ENV_VAR, DEFAULT_MIN_QUARTERS, minimum=0, maximum=80)
 
 
-def quarters_present(db_service: DatabaseService, asset_id: int) -> set[date]:
-    """The quarterly periods the database already holds for this asset."""
+def cooldown_seconds() -> int:
+    """How long an attempt that added nothing keeps this asset from being asked again."""
+    return env_int(COOLDOWN_ENV_VAR, DEFAULT_COOLDOWN_SECONDS, minimum=0, maximum=7 * 24 * 3600)
+
+
+#: Asset and ticker → the moment the source may be asked again. Process-wide on purpose: it is a
+#: traffic guard, not state the application reads back, and it dies with the worker.
+_cooldown_until: dict[tuple[int, str], float] = {}
+
+
+def in_cooldown(asset_id: int, ticker: str) -> bool:
+    """Tell whether the last attempt for this asset added nothing and is still recent."""
+    return _cooldown_until.get((asset_id, ticker), 0.0) > time.monotonic()
+
+
+def cool_down(asset_id: int, ticker: str) -> None:
+    """Remember that asking this asset again soon would only cost another request."""
+    seconds = cooldown_seconds()
+    if seconds <= 0:
+        _cooldown_until.pop((asset_id, ticker), None)
+        return
+    _cooldown_until[(asset_id, ticker)] = time.monotonic() + seconds
+
+
+def stored_quarters(db_service: DatabaseService, asset_id: int) -> dict[date, str | None]:
+    """The quarterly periods the database holds for this asset, each with its currency."""
     from models import FinancialStatement
 
     session = db_service.get_session()
     try:
         rows = (
-            session.query(FinancialStatement.period_end)
+            session.query(FinancialStatement.period_end, FinancialStatement.currency)
             .filter_by(asset_id=asset_id, statement_type="income", period_type="quarterly")
             .all()
         )
     finally:
         session.close()
-    return {row[0] for row in rows}
+    return {row[0]: row[1] for row in rows}
+
+
+def _is_the_same_quarter(one: date, other: date) -> bool:
+    """Tell whether two period ends name one quarter.
+
+    Yahoo normalises a 52/53-week fiscal year to the month end; the site publishes the week it
+    actually closed (Apple: 2025-09-30 against 2025-09-27). Matching the date exactly would store
+    every Apple quarter twice, three days apart, and every trailing-twelve-month sum would add up
+    one period too many.
+    """
+    return abs((one - other).days) <= SAME_QUARTER_DAYS
 
 
 def as_rows(
     asset_id: int,
     periods: list[dict[str, Any]],
     currency: str | None,
-    known: set[date],
+    known: Iterable[date],
 ) -> list[dict[str, Any]]:
     """The rows to hand to the insert: only the periods the database does not have yet.
+
+    A period counts as known when a stored one lies within a few days of it, which covers the
+    52/53-week calendars. Two periods of the page itself that close the same quarter (the ratio
+    table repeats the columns) also count as one row.
 
     This saves rows, it is not the guarantee - ``insert_rows`` decides, so a period another
     enrichment added while the page was in flight is not overwritten by these values.
@@ -322,15 +434,17 @@ def as_rows(
     A period it already holds keeps the figures it was given: Yahoo and this source may
     round differently, and one row from one source is worth more than a mixture.
     """
+    stored = list(known)
     rows = []
     for period in periods:
-        if period["period_end"] in known:
+        end = period["period_end"]
+        if any(_is_the_same_quarter(end, other) for other in stored):
             continue
         values: dict[str, Any] = {
             "asset_id": asset_id,
             "statement_type": "income",
             "period_type": "quarterly",
-            "period_end": period["period_end"],
+            "period_end": end,
             "fetched_at": datetime.now(timezone.utc),
             "currency": currency,
         }
@@ -338,33 +452,62 @@ def as_rows(
             if column != "period_end":
                 values[column] = figure
         rows.append(values)
+        stored.append(end)
     return rows
 
 
 async def backfill(db_service: DatabaseService, asset_id: int, ticker: str) -> int:
     """Fill the quarters Yahoo did not bring; return how many were added.
 
-    Nothing is fetched when the table already holds what it should, which is the usual
-    case after the first run: the periods this source adds are then simply there.
+    Nothing is fetched when the table already holds what it should, which is the usual case
+    after the first run, and nothing is fetched for an asset whose series cannot be extended:
+    a fund, an index and an ETF carry no income statement, and asking for one on every
+    enrichment is a request that never pays off.
     """
     wanted = minimum_quarters()
     if wanted <= 0:
         return 0
     # Synchronous database work goes through the worker pool: a query that waits for a
     # connection would otherwise stall every other request on this event loop.
-    known = await run_sync(quarters_present, db_service, asset_id)
+    known = await run_sync(stored_quarters, db_service, asset_id)
+    if not known:
+        # No income statement at all: this listing is not an equity with statements, so there is
+        # no series to extend. This is what keeps an ETF from costing a request per view.
+        logger.debug("[%s] %s: no income statement stored, not asked", PROVIDER_NAME, ticker)
+        return 0
     if len(known) >= wanted:
+        return 0
+    if in_cooldown(asset_id, ticker):
+        logger.debug("[%s] %s: an earlier attempt added nothing, waiting", PROVIDER_NAME, ticker)
         return 0
     page = await StockAnalysisQuarters().quarters(ticker)
     if page is None or not page.periods:
+        cool_down(asset_id, ticker)
+        return 0
+    stored_currency = next((value for value in known.values() if value), None)
+    if stored_currency is None or page.currency != stored_currency:
+        # The page may sit on another instrument, or report in another currency: mixing two
+        # currencies in one series is worse than a series one quarter short, and the write is
+        # insert-only, so a wrong row stays.
+        logger.warning(
+            "[%s] %s: the page states %s, the stored statements %s; not written",
+            PROVIDER_NAME,
+            ticker,
+            page.currency,
+            stored_currency,
+        )
+        cool_down(asset_id, ticker)
         return 0
     rows = as_rows(asset_id, page.periods, page.currency, known)
     if not rows:
         logger.debug("[%s] %s: no quarter left to add", PROVIDER_NAME, ticker)
+        cool_down(asset_id, ticker)
         return 0
     # The list above only saves rows; the insert is what keeps a stored period untouched when
     # another enrichment added it while this page was in flight.
     added = await run_sync(insert_rows, db_service, rows)
+    if added == 0:
+        cool_down(asset_id, ticker)
     logger.info(
         "[%s] %s: %d quarter(s) added (the table held %d)",
         PROVIDER_NAME,

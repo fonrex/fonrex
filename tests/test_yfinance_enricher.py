@@ -656,7 +656,9 @@ class TestFetchEarnings(_DatabaseTestCase):
     def test_earnings_updated_on_a_second_fetch(self):
         mock_ticker = _make_mock_ticker()
         self.enricher._fetch_earnings(1, mock_ticker)
-        mock_ticker.earnings_history = mock_ticker.earnings_history.assign(epsActual=[0.99, 1.25])
+        mock_ticker.earnings_history = mock_ticker.earnings_history.assign(
+            epsActual=[0.99, 1.25]
+        )
         self.enricher._fetch_earnings(1, mock_ticker)
 
         session = self.Session()
@@ -1014,6 +1016,23 @@ class TestEnrich(_DatabaseTestCase):
 
         self.assertFalse(result["statements"])
         self.assertEqual(self.backfill.call_count, 0)
+
+    def test_a_failing_quarter_backfill_is_reported_and_the_rest_stands(self):
+        # The Yahoo steps succeeded; a source that raises must not turn the whole enrichment into
+        # an exception, and the reason belongs in the summary. Before this test the except branch
+        # around the backfill had no case that entered it.
+        async def failing(*args, **kwargs):
+            raise RuntimeError("stockanalysis is unreachable")
+
+        self.backfill.side_effect = failing
+        with patch(
+            "financials.enrichment.yfinance_enricher.yf.Ticker", return_value=_make_mock_ticker()
+        ):
+            result = asyncio.run(self.enricher.enrich(1, "AIR.PA"))
+
+        self.assertEqual(result["quarters"], 0)
+        self.assertTrue(result["statements"])
+        self.assertIn("quarters: stockanalysis is unreachable", result["errors"])
 
     @patch("financials.enrichment.yfinance_enricher.yf.Ticker")
     def test_enrich_partial_failure(self, mock_yf_ticker_class):

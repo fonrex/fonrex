@@ -156,12 +156,15 @@ class TestScript:
                 pass
 
         async def shares(session_factory, tickers):
-            return [(1, False), (2, True)]
+            return [(1, False), (2, True), (3, False)]
 
         async def latest_years(session_factory, instruments):
+            # A financial company with current totals (2) and a company that presents
+            # its balance sheet by liquidity (3): each table leaves out another one.
             return [
                 Latest("sec", 1, False, {"total_current_assets": Decimal(1)}, True),
-                Latest("sec", 2, True, {"total_current_assets": None}, False),
+                Latest("sec", 2, True, {"total_current_assets": Decimal(2)}, True),
+                Latest("sec", 3, False, {"total_current_assets": None}, False),
             ]
 
         monkeypatch.setattr(report.AsyncDatabaseResources, "create", lambda: Resources())
@@ -170,11 +173,11 @@ class TestScript:
 
         assert await report.main(["--json"]) == 0
         answer = json.loads(capsys.readouterr().out)
-        assert answer["instruments"] == 2
-        assert answer["all"]["sec"]["total_current_assets"] == [1, 2]
-        assert answer["all"]["sec"]["ppe_net"] == [0, 2]
-        assert answer["non_financial"]["sec"]["total_current_assets"] == [1, 1]
-        assert answer["classified"]["sec"]["total_current_assets"] == [1, 1]
+        assert answer["instruments"] == 3
+        assert answer["all"]["sec"]["total_current_assets"] == [2, 3]
+        assert answer["all"]["sec"]["ppe_net"] == [0, 3]
+        assert answer["non_financial"]["sec"]["total_current_assets"] == [1, 2]
+        assert answer["classified"]["sec"]["total_current_assets"] == [2, 2]
 
     async def test_the_three_tables(self, monkeypatch, capsys):
         class Resources:

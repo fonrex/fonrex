@@ -198,7 +198,7 @@ async def test_news_in_one_language_are_not_served_to_a_request_for_another():
     service = NewsService(db_session=MagicMock(), redis_client=store)
     service._resolve_asset = AsyncMock(return_value=None)
     service._fetch_from_all_providers = AsyncMock(
-        side_effect=lambda *args: [_article("fr"), _article("en")]
+        side_effect=lambda *args, **kwargs: [_article("fr"), _article("en")]
     )
 
     french = await service.get_news("AIR.PA", language="fr")
@@ -220,7 +220,7 @@ async def test_news_all_language_request_is_cached_as_unfiltered():
     service = NewsService(db_session=MagicMock(), redis_client=store)
     service._resolve_asset = AsyncMock(return_value=None)
     service._fetch_from_all_providers = AsyncMock(
-        side_effect=lambda *args: [_article("fr"), _article("en")]
+        side_effect=lambda *args, **kwargs: [_article("fr"), _article("en")]
     )
 
     all_str = await service.get_news("AIR.PA", language="all")

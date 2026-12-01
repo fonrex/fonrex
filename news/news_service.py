@@ -18,11 +18,12 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from database.ticker_suffix import listing_on, ticker_lookups
 from models import Asset, AssetListing, AssetMapping, NewsArticle
@@ -42,6 +43,9 @@ logger = logging.getLogger(__name__)
 REDIS_NEWS_KEY = "news:{ticker}:{limit}:{language}"
 REDIS_FEED_KEY = "news:feed:{limit}:{language}"
 REDIS_NEWS_TTL = int(__import__("os").environ.get("NEWS_CACHE_TTL", 1800))
+
+# Page found by a provider's own search: (canonical page URL, "isin_search" | "ticker_search").
+ResolvedPage = Tuple[str, str]
 
 _UTM_PARAMS = {
     "utm_source",
@@ -129,10 +133,17 @@ class NewsService:
         if asset_id:
             mappings = await self._get_provider_mappings(asset_id, listing_id)
 
-        # 4. Call every provider at once
+        # 4. Call every provider at once; a page a provider finds by its own search is
+        # remembered for an instrument of the catalogue, so that it is not searched again.
+        resolved: Optional[Dict[str, ResolvedPage]] = {} if asset_id else None
         raw_items = await self._fetch_from_all_providers(
-            ticker, mappings, limit * 2, isin, exchange
+            ticker, mappings, limit * 2, isin, exchange, resolved=resolved
         )
+        if asset_id and resolved:
+            for provider_name, (page_url, source) in resolved.items():
+                await self._remember_provider_mapping(
+                    asset_id, listing_id, provider_name, page_url, source
+                )
 
         # 5. Filter by language when asked
         if language:
@@ -234,18 +245,35 @@ class NewsService:
         limit: int,
         isin: Optional[str] = None,
         exchange: Optional[str] = None,
+        resolved: Optional[Dict[str, ResolvedPage]] = None,
     ) -> List[RawNewsItem]:
         """
         Call every provider at once with asyncio.gather.
 
         A provider finds its stored mapping under ``mapping_key`` when the mappings
         name its site differently from the provider (``GoogleFinance`` for
-        ``google_finance``), else under its ``name``.
+        ``google_finance``), else under its ``name``. A provider whose page belongs
+        to one place (``mapping_scope = "listing"``: Boursorama) never receives the
+        mapping of another listing; the others do, as a company has the same news
+        on every place.
+
+        When ``resolved`` is given, a provider declaring ``mapping_provider_name``
+        receives a ``remember_mapping(page_url, source)`` callback: the quote page it
+        finds by its own search is collected there under that name, to be stored.
         """
         tasks = []
         for provider in self._providers:
             key = getattr(provider, "mapping_key", provider.name).lower()
-            mapping_info = mappings.get(key, {})
+            mapping_info = mappings.get(key) or mappings.get(provider.name.lower(), {})
+            if (
+                getattr(provider, "mapping_scope", "company") == "listing"
+                and mapping_info.get("scope") == "other"
+            ):
+                mapping_info = {}
+            extra = {}
+            mapping_name = getattr(provider, "mapping_provider_name", None)
+            if resolved is not None and mapping_name:
+                extra["remember_mapping"] = self._collector(resolved, mapping_name)
             tasks.append(
                 self._safe_fetch(
                     provider,
@@ -255,6 +283,7 @@ class NewsService:
                     provider_url=mapping_info.get("url"),
                     provider_ticker=mapping_info.get("ticker"),
                     limit=limit,
+                    **extra,
                 )
             )
 
@@ -268,6 +297,17 @@ class NewsService:
                 all_items.extend(result)
 
         return all_items
+
+    @staticmethod
+    def _collector(
+        resolved: Dict[str, ResolvedPage], provider_name: str
+    ) -> Callable[[str, str], None]:
+        """The ``remember_mapping`` callback of one provider: keeps its page in ``resolved``."""
+
+        def remember(page_url: str, source: str) -> None:
+            resolved[provider_name] = (page_url, source)
+
+        return remember
 
     async def _safe_fetch(self, provider, **kwargs) -> List[RawNewsItem]:
         """Wrapper making sure a provider never raises."""
@@ -524,7 +564,7 @@ class NewsService:
     async def _get_provider_mappings(self, asset_id: int, listing_id: Optional[int] = None) -> Dict:
         """
         The active provider mappings of an asset, one per provider.
-        Format: {"zonebourse": {"url": "...", "ticker": "..."}, ...}
+        Format: {"zonebourse": {"url": "...", "ticker": "...", "scope": "listing"}, ...}
 
         A mapping is bound to a listing (``asset_listing_id``) or to the whole asset
         (NULL). For each provider, the mapping of the listing the ticker names wins,
@@ -532,7 +572,8 @@ class NewsService:
         listing first, then the oldest mapping). The import binds every mapping to
         a listing: the news of AIR.DE still read the ZoneBourse page that the
         import attached to the Paris listing, since a company has the same news on
-        every place.
+        every place. ``scope`` tells which: ``listing``, ``asset`` or ``other`` —
+        a provider whose page belongs to one place does not read an ``other`` one.
         """
         try:
             stmt = (
@@ -552,17 +593,93 @@ class NewsService:
                     return 0
                 return 1 if row.asset_listing_id is None else 2
 
+            scopes = ("listing", "asset", "other")
             mappings: Dict = {}
             # sorted() is stable: rows of the same rank keep the order of the query.
             for row in sorted(mappings_rows, key=rank):
                 mappings.setdefault(
                     row.provider_name.lower(),
-                    {"url": row.provider_url, "ticker": row.provider_ticker},
+                    {
+                        "url": row.provider_url,
+                        "ticker": row.provider_ticker,
+                        "scope": scopes[rank(row)],
+                    },
                 )
             return mappings
         except Exception as exc:
             logger.warning("[NewsService] _get_provider_mappings(%d) error: %s", asset_id, exc)
             return {}
+
+    async def _remember_provider_mapping(
+        self,
+        asset_id: int,
+        listing_id: Optional[int],
+        provider_name: str,
+        page_url: str,
+        source: str,
+    ) -> None:
+        """Store the quote page a provider found by its search, for the listing asked.
+
+        One row per (listing, provider) — the ``uq_asset_listing_provider`` constraint —
+        or per (asset, provider) without listing; an existing row is updated, never
+        doubled. A mapping written by hand (``source == "manual"``) is never replaced.
+        ``/fundamental`` reads the same row (``AssetRepository.get_asset_context``). A
+        database error is logged: the news are answered all the same.
+        """
+        name = provider_name.lower()
+        stmt = select(AssetMapping).where(func.lower(AssetMapping.provider_name) == name)
+        if listing_id is not None:
+            stmt = stmt.where(AssetMapping.asset_listing_id == listing_id)
+        else:
+            stmt = stmt.where(AssetMapping.asset_id == asset_id).where(
+                AssetMapping.asset_listing_id.is_(None)
+            )
+        now = datetime.now(timezone.utc)
+        async with self._session() as db:
+            try:
+                existing = (await db.execute(stmt.order_by(AssetMapping.id))).scalars().first()
+                if existing is None:
+                    db.add(
+                        AssetMapping(
+                            asset_id=asset_id,
+                            asset_listing_id=listing_id,
+                            provider_name=provider_name,
+                            provider_url=page_url,
+                            source=source,
+                            confidence_score=1.0,
+                            is_active=True,
+                            failure_count=0,
+                            last_verified_at=now,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                elif existing.source == "manual":
+                    return
+                else:
+                    existing.provider_url = page_url
+                    existing.source = source
+                    existing.confidence_score = 1.0
+                    existing.is_active = True
+                    existing.failure_count = 0
+                    existing.last_verified_at = now
+                    existing.updated_at = now
+                await db.commit()
+                logger.info(
+                    "[NewsService] %s page of asset %d stored (%s): %s",
+                    provider_name,
+                    asset_id,
+                    source,
+                    page_url,
+                )
+            except SQLAlchemyError as exc:
+                logger.warning(
+                    "[NewsService] Could not store the %s page of asset %d: %s",
+                    provider_name,
+                    asset_id,
+                    exc,
+                )
+                await db.rollback()
 
     # ── Stats ─────────────────────────────────────────────────────────────────
 

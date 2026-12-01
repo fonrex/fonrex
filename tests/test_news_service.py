@@ -1505,3 +1505,359 @@ class TestNewsServiceLanguageFilter:
         result = await svc.get_news("AIR.PA", language="fr")
         for article in result.articles:
             assert article.language == "fr"
+
+
+# ── Provider mappings of a listing (asset_mappings) ───────────────────────────
+
+LVMH_ID = 3
+LVMH_PARIS = 30
+LVMH_XETRA = 31
+
+
+@pytest.fixture
+def lvmh_session():
+    """LVMH listed in Paris and on XETRA, in a synchronous SQLite session."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from models import Asset, AssetListing, Base
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    session.add_all(
+        [
+            Asset(id=LVMH_ID, ticker="MC", name="LVMH", isin="FR0000121014", is_active=True),
+            AssetListing(
+                id=LVMH_PARIS,
+                asset_id=LVMH_ID,
+                ticker="MC",
+                exchange="PAR",
+                currency="EUR",
+                is_primary=True,
+                is_active=True,
+            ),
+            AssetListing(
+                id=LVMH_XETRA,
+                asset_id=LVMH_ID,
+                ticker="MOH",
+                exchange="GER",
+                currency="EUR",
+                is_primary=False,
+                is_active=True,
+            ),
+        ]
+    )
+    session.commit()
+    yield session
+    session.close()
+    engine.dispose()
+
+
+def _database(session):
+    """An AsyncSession stand-in running the statements on a synchronous SQLite session."""
+    database = MagicMock()
+    database.execute = AsyncMock(side_effect=session.execute)
+    database.commit = AsyncMock(side_effect=session.commit)
+    database.rollback = AsyncMock(side_effect=session.rollback)
+    database.add = session.add
+    return database
+
+
+def _add_mapping(session, provider_name, url, listing_id=None, source="isin_search", **extra):
+    from models import AssetMapping
+
+    row = AssetMapping(
+        asset_id=LVMH_ID,
+        asset_listing_id=listing_id,
+        provider_name=provider_name,
+        provider_url=url,
+        source=source,
+        is_active=extra.pop("is_active", True),
+        **extra,
+    )
+    session.add(row)
+    session.commit()
+    return row
+
+
+def _stored(session, provider_name):
+    from sqlalchemy import func, select
+
+    from models import AssetMapping
+
+    session.expire_all()
+    return (
+        session.execute(
+            select(AssetMapping)
+            .where(func.lower(AssetMapping.provider_name) == provider_name.lower())
+            .order_by(AssetMapping.id)
+        )
+        .scalars()
+        .all()
+    )
+
+
+class TestNewsServiceMappingScopes:
+    """Which mapping a listing reads, and from which scope, on the LVMH catalogue."""
+
+    async def _mappings(self, session, listing_id):
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=_database(session))
+        return await service._get_provider_mappings(LVMH_ID, listing_id)
+
+    async def test_the_mapping_of_the_listing_wins_over_the_one_of_no_listing(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(session, "Boursorama", "https://www.boursorama.com/cours/1zMOH/")
+        _add_mapping(session, "Boursorama", "https://www.boursorama.com/cours/1rPMC/", LVMH_PARIS)
+
+        mappings = await self._mappings(session, LVMH_PARIS)
+
+        assert mappings["boursorama"]["url"] == "https://www.boursorama.com/cours/1rPMC/"
+
+    async def test_each_mapping_tells_its_scope(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(session, "Boursorama", "https://www.boursorama.com/cours/1rPMC/", LVMH_PARIS)
+        _add_mapping(session, "ZoneBourse", "https://www.zonebourse.com/cours/action/LVMH-4669/")
+
+        paris = await self._mappings(session, LVMH_PARIS)
+        xetra = await self._mappings(session, LVMH_XETRA)
+
+        assert paris["boursorama"]["scope"] == "listing"
+        assert paris["zonebourse"]["scope"] == xetra["zonebourse"]["scope"] == "asset"
+        # The mapping of the Paris listing is only a fallback for Xetra.
+        assert xetra["boursorama"]["scope"] == "other"
+
+    async def test_without_listing_the_mapping_of_no_listing_wins(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session, "ZoneBourse", "https://www.zonebourse.com/cours/action/A-1/", LVMH_PARIS
+        )
+        _add_mapping(session, "ZoneBourse", "https://www.zonebourse.com/cours/action/B-2/")
+
+        mappings = await self._mappings(session, None)
+
+        assert mappings["zonebourse"]["url"] == "https://www.zonebourse.com/cours/action/B-2/"
+
+    async def test_an_inactive_mapping_is_not_read(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session,
+            "ZoneBourse",
+            "https://www.zonebourse.com/cours/action/A-1/",
+            LVMH_PARIS,
+            is_active=False,
+        )
+
+        assert await self._mappings(session, LVMH_PARIS) == {}
+
+
+class TestNewsServiceRemembersPages:
+    async def _remember(self, session, listing_id, url, source="isin_search", name="ZoneBourse"):
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=_database(session))
+        await service._remember_provider_mapping(LVMH_ID, listing_id, name, url, source)
+
+    async def test_a_page_found_is_stored_on_the_listing(self, lvmh_session):
+        session = lvmh_session
+
+        await self._remember(
+            session, LVMH_PARIS, "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.provider_name == "ZoneBourse"
+        assert row.asset_listing_id == LVMH_PARIS
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        assert row.source == "isin_search"
+        assert row.is_active and row.confidence_score == 1.0
+        assert row.last_verified_at is not None
+
+    async def test_a_page_found_again_updates_the_row_without_doubling_it(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session,
+            "zonebourse",
+            "https://www.zonebourse.com/cours/action/OLD-1/",
+            LVMH_PARIS,
+            is_active=False,
+            failure_count=4,
+        )
+
+        await self._remember(
+            session,
+            LVMH_PARIS,
+            "https://www.zonebourse.com/cours/action/LVMH-4669/",
+            "ticker_search",
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        assert row.source == "ticker_search"
+        assert row.is_active and row.failure_count == 0
+
+    async def test_each_listing_keeps_its_own_page(self, lvmh_session):
+        session = lvmh_session
+
+        await self._remember(
+            session, LVMH_PARIS, "https://www.boursorama.com/cours/1rPMC/", name="Boursorama"
+        )
+        await self._remember(
+            session, LVMH_XETRA, "https://www.boursorama.com/cours/1zMOH/", name="Boursorama"
+        )
+
+        rows = _stored(session, "Boursorama")
+        assert {(r.asset_listing_id, r.provider_url) for r in rows} == {
+            (LVMH_PARIS, "https://www.boursorama.com/cours/1rPMC/"),
+            (LVMH_XETRA, "https://www.boursorama.com/cours/1zMOH/"),
+        }
+
+    async def test_without_listing_one_row_of_no_listing_is_kept(self, lvmh_session):
+        session = lvmh_session
+
+        await self._remember(session, None, "https://www.zonebourse.com/cours/action/A-1/")
+        await self._remember(session, None, "https://www.zonebourse.com/cours/action/B-2/")
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.asset_listing_id is None
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/B-2/"
+
+    async def test_a_mapping_written_by_hand_is_never_replaced(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session,
+            "ZoneBourse",
+            "https://www.zonebourse.com/cours/action/MANUAL-1/",
+            LVMH_PARIS,
+            source="manual",
+        )
+
+        await self._remember(
+            session, LVMH_PARIS, "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/MANUAL-1/"
+        assert row.source == "manual"
+
+    async def test_a_database_error_is_logged_and_rolled_back(self, caplog):
+        from sqlalchemy.exc import OperationalError
+
+        from news.news_service import NewsService
+
+        database = MagicMock()
+        database.execute = AsyncMock(side_effect=OperationalError("SELECT", {}, Exception("down")))
+        database.rollback = AsyncMock()
+        service = NewsService(db_session=database)
+
+        await service._remember_provider_mapping(
+            LVMH_ID,
+            LVMH_PARIS,
+            "ZoneBourse",
+            "https://www.zonebourse.com/cours/action/X-1/",
+            "isin_search",
+        )
+
+        database.rollback.assert_awaited_once()
+        assert "Could not store the ZoneBourse page" in caplog.text
+
+
+class _SearchingProvider:
+    """A news provider that finds its page by a search when no mapping gives it."""
+
+    name = "searching"
+    mapping_key = "searchsite"
+    mapping_provider_name = "SearchSite"
+
+    def __init__(self, scope: str = "company"):
+        self.mapping_scope = scope
+        self.calls = []
+
+    async def fetch(self, **kwargs):
+        self.calls.append(kwargs)
+        remember = kwargs.get("remember_mapping")
+        if not kwargs.get("provider_url") and remember:
+            remember("https://search.example/quote/MC", "isin_search")
+        return [
+            _make_raw_item(
+                title="Article of the page", url="https://search.example/a/1", provider=self.name
+            )
+        ]
+
+
+class TestNewsServiceStoresResolvedPages:
+    def _service(self, session, provider):
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [provider]
+        service._upsert_articles = AsyncMock(return_value=1)
+        return service
+
+    async def test_the_page_found_is_stored_then_read_without_a_new_search(self, lvmh_session):
+        session = lvmh_session
+        provider = _SearchingProvider()
+        service = self._service(session, provider)
+
+        await service.get_news("MC.PA")
+        [row] = _stored(session, "SearchSite")
+        await service.get_news("MC.PA", force_refresh=True)
+
+        assert row.asset_listing_id == LVMH_PARIS
+        assert row.provider_url == "https://search.example/quote/MC"
+        first, second = provider.calls
+        assert first["provider_url"] is None and first["isin"] == "FR0000121014"
+        assert second["provider_url"] == "https://search.example/quote/MC"
+        assert len(_stored(session, "SearchSite")) == 1
+
+    async def test_a_page_of_one_place_is_searched_for_another_listing(self, lvmh_session):
+        """Boursorama: the page of Paris (1rPMC) never gives the news of Xetra."""
+        session = lvmh_session
+        _add_mapping(session, "SearchSite", "https://search.example/quote/MC", LVMH_PARIS)
+        provider = _SearchingProvider(scope="listing")
+
+        await self._service(session, provider).get_news("MOH.DE")
+
+        assert provider.calls[0]["provider_url"] is None
+        rows = _stored(session, "SearchSite")
+        assert {r.asset_listing_id for r in rows} == {LVMH_PARIS, LVMH_XETRA}
+
+    async def test_a_company_page_of_another_listing_is_read_without_a_search(self, lvmh_session):
+        """ZoneBourse, Investing.com, Google Finance: a company has the same news everywhere."""
+        session = lvmh_session
+        _add_mapping(session, "SearchSite", "https://search.example/quote/MC", LVMH_PARIS)
+        provider = _SearchingProvider()
+
+        await self._service(session, provider).get_news("MOH.DE")
+
+        assert provider.calls[0]["provider_url"] == "https://search.example/quote/MC"
+        [row] = _stored(session, "SearchSite")
+        assert row.asset_listing_id == LVMH_PARIS
+
+    async def test_a_ticker_outside_the_catalogue_stores_nothing(self):
+        from news.news_service import NewsService
+
+        provider = _SearchingProvider()
+        service = NewsService(db_session=MagicMock(), redis_client=None)
+        service._providers = [provider]
+        service._resolve_asset = AsyncMock(return_value=None)
+        service._remember_provider_mapping = AsyncMock()
+
+        await service.get_news("ZZZZ")
+
+        assert "remember_mapping" not in provider.calls[0]
+        service._remember_provider_mapping.assert_not_awaited()
+
+    async def test_a_mapping_stored_under_the_provider_name_is_read_too(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(session, "searching", "https://search.example/quote/OLD", LVMH_PARIS)
+        provider = _SearchingProvider()
+
+        await self._service(session, provider).get_news("MC.PA")
+
+        assert provider.calls[0]["provider_url"] == "https://search.example/quote/OLD"

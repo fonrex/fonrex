@@ -22,5 +22,10 @@ company profile, trading information), the long business descriptions cut to the
 `msn/` holds real answers of the QuoteSummary service of MSN Finance, reduced to the quote, the
 key metrics and the sector of the company (annual statements, estimates and related stocks removed).
 
+The `*_news.html` files are extracts of the news pages read by `news/providers/` (an HTML comment
+at the top gives the page and the date of the capture); the values they hold are asserted in
+`tests/test_news_service.py`. The `search/investing_*_isin.json` answers of the search of the site
+(`pd-instruments`) keep the fields the code reads, without the prices.
+
 To refresh a fixture after a site changes its markup, capture the page again, reduce it the same
 way and update the `.json` file with the values displayed on the page that day.

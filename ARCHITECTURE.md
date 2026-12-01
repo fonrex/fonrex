@@ -284,12 +284,12 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `database/technical.py` | SQLAlchemy adapter of the technical port: resolves a ticker to its series and reads its OHLCV (per listing for end-of-day prices, per instrument for intraday). |
 | `cache/technical.py` | Redis adapter for technical result serialization and caching. |
 | `technical/errors.py` | Transport-independent business errors for invalid indicators, incompatible resolutions, and missing or insufficient data. |
-| `news/news_service.py` | Main news orchestrator: parallel fetch of the news providers, URL + title similarity deduplication (`difflib`), upsert `ON CONFLICT` in `news_articles`, Redis 30 min cache, language filter, global feed from DB. |
+| `news/news_service.py` | Main news orchestrator: listing and provider mappings of the ticker, parallel fetch of the news providers, quote pages found by a provider's search stored in `asset_mappings` for the listing, URL + title similarity deduplication (`difflib`), upsert `ON CONFLICT` in `news_articles`, Redis 30 min cache, language filter, global feed from DB. |
 | `news/providers/yfinance_news.py` | News via yfinance `Ticker.get_news(count=limit)` (native JSON, `content` shape with ISO `pubDate` → UTC datetime, old flat shape as fallback, `run_sync()`). |
 | `news/providers/google_finance_news.py` | Google Finance news: server-rendered cards of the quote page found by structure, exchange resolution (mapping, `.PA` → `EPA`, listing exchange, ISIN or bare US ticker through the search service), relative dates. |
-| `news/providers/zonebourse_news.py` | ZoneBourse news (FR): HTML BeautifulSoup, French dates, `fr` language. |
-| `news/providers/boursorama_news.py` | Boursorama news (FR): HTML BeautifulSoup, `<time datetime>` ISO, `fr` language. |
-| `news/providers/investing_news.py` | Investing.com news: browser-like headers, Cloudflare challenge page detection, `-news` slug. |
+| `news/providers/zonebourse_news.py` | ZoneBourse news (FR): share page from the mapping or the search of `ZoneBourseProvider`, `table#newsScreener` of `/actualite/`, UTC dates, `fr` language. |
+| `news/providers/boursorama_news.py` | Boursorama news (FR): symbol from the mapping of the listing or the search of `BoursoramaProvider`, `div.c-list-details-news` of `/cours/actualites/<symbol>/`, dates of Paris to UTC, `fr` language. |
+| `news/providers/investing_news.py` | Investing.com news: equity page from the `Investing` mapping or the search of `InvestingProvider`, browser-like headers, Cloudflare challenge page detection, `-news` slug, `en`/`fr` edition. |
 | `news/providers/marketwatch_news.py` | MarketWatch news: `countrycode` query param for EU tickers, `<time dateTime>`. |
 | `news/providers/msn_finance_news.py` | MSN Finance news: internal JSON endpoint + HTML fallback. |
 | `macro/__init__.py` | Macro package marker (the service is imported from `macro.fred_service`). |

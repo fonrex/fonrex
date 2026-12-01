@@ -4,8 +4,8 @@ Unit tests for InvestingComNewsProvider.
 """
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from news.providers.investing_news import InvestingComNewsProvider
@@ -100,20 +100,23 @@ def test_investing_parse_html():
     assert items[1].image_url == "https://img.com/item2.jpg"
 
 
-@pytest.mark.asyncio
-async def test_investing_cloudflare_detection():
-    p = InvestingComNewsProvider()
-    with patch.object(p, "_get", new_callable=AsyncMock, return_value=SAMPLE_CLOUDFLARE_HTML):
-        items = await p.fetch(provider_ticker="apple-computer-inc")
-        assert items == []
+NEWS_PAGE = "https://www.investing.com/equities/apple-computer-inc-news"
 
 
 @pytest.mark.asyncio
-async def test_investing_fetch_nominal():
+async def test_investing_cloudflare_detection(fake_network):
+    fake_network.get(NEWS_PAGE, httpx.Response(200, text=SAMPLE_CLOUDFLARE_HTML))
     p = InvestingComNewsProvider()
-    with patch.object(p, "_get", new_callable=AsyncMock, return_value=SAMPLE_INVESTING_HTML):
-        items = await p.fetch(provider_ticker="apple-computer-inc")
-        assert len(items) == 2
+    items = await p.fetch(provider_ticker="apple-computer-inc")
+    assert items == []
+
+
+@pytest.mark.asyncio
+async def test_investing_fetch_nominal(fake_network):
+    fake_network.get(NEWS_PAGE, httpx.Response(200, text=SAMPLE_INVESTING_HTML))
+    p = InvestingComNewsProvider()
+    items = await p.fetch(provider_ticker="apple-computer-inc")
+    assert len(items) == 2
 
 
 def test_investing_parse_current_article_item_layout():

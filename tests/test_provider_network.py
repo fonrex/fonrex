@@ -1974,6 +1974,7 @@ INVESTING_PAGE = """
 
 class TestInvesting:
     SEARCH_INNER = "investing.com/search/service/SearchInnerPage"
+    PD_SEARCH = "endpoints.investing.com/pd-instruments/v1/instruments/search"
     SEARCH = "api.investing.com/api/search/v2/search"
     PAGE = "https://www.investing.com/equities/apple-computer-inc"
 
@@ -2122,6 +2123,7 @@ class TestInvesting:
             ok_json(airbus_quotes),
         )
         fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok_json({"instruments": []}))
         fake_network.get(
             "https://www.investing.com/equities/eads",
             ok(
@@ -2249,12 +2251,93 @@ class TestInvesting:
         xetra_only = {"quotes": [self.AIRBUS_LISTINGS["quotes"][0]]}
         fake_network.post(self.SEARCH_INNER, ok_json(xetra_only), ok_json(self.AIRBUS_LISTINGS))
         fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok_json({"instruments": []}))
         fake_network.get("https://www.investing.com/equities/eads", ok(INVESTING_PAGE))
 
         metrics = await InvestingProvider().get_financials("AIR.PA", isin=AIRBUS_ISIN)
 
         assert metrics.provider_url == "https://www.investing.com/equities/eads"
         assert fake_network.calls(self.SEARCH_INNER) == 2
+
+    async def test_the_search_of_the_site_resolves_an_isin_and_its_place(self, fake_network):
+        fake_network.post(self.SEARCH_INNER, status(404))
+        fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok(fixture("search/investing_lvmh_isin.json")))
+        provider = InvestingProvider()
+
+        async with provider._session() as client:
+            paris = await provider.resolve_page_url(client, ticker="MC.PA", isin="FR0000121014")
+            xetra = await provider.resolve_page_url(client, ticker="MOH.DE", isin="FR0000121014")
+            alone = await provider.resolve_page_url(client, isin="FR0000121014")
+            elsewhere = await provider.resolve_page_url(client, ticker="MC.T", isin="FR0000121014")
+
+        page = "https://www.investing.com/equities/l.v.m.h."
+        assert paris == xetra == alone == (page, "isin_search")
+        assert elsewhere == (None, None)
+        pd_request = fake_network.requests[2]
+        assert pd_request.url.params["query"] == "FR0000121014"
+        assert pd_request.url.params["domain_id"] == "1"
+        assert pd_request.headers["Origin"] == "https://www.investing.com"
+
+    async def test_the_search_of_the_site_prefers_the_united_states_for_a_bare_ticker(
+        self, fake_network
+    ):
+        fake_network.post(self.SEARCH_INNER, ok_json({"quotes": []}))
+        fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok(fixture("search/investing_aapl_isin.json")))
+        provider = InvestingProvider()
+
+        async with provider._session() as client:
+            found = await provider.resolve_page_url(client, ticker="AAPL", isin="US0378331005")
+            by_ticker = await provider.resolve_page_url(client, ticker="https://x/y")
+
+        assert found == ("https://www.investing.com/equities/apple-computer-inc", "isin_search")
+        assert by_ticker == (None, None)
+
+    async def test_a_ticker_found_by_the_search_of_the_site(self, fake_network):
+        fake_network.post(self.SEARCH_INNER, ok_json({"quotes": []}))
+        fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok(fixture("search/investing_aapl_isin.json")))
+        provider = InvestingProvider()
+
+        async with provider._session() as client:
+            found = await provider.resolve_page_url(client, ticker="AAPL", isin="not-an-isin")
+
+        assert found == ("https://www.investing.com/equities/apple-computer-inc", "ticker_search")
+        assert fake_network.urls(self.PD_SEARCH)[0].endswith("query=AAPL&domain_id=1")
+
+    def test_cfds_and_other_instruments_of_the_search_of_the_site_are_left_out(self):
+        data = {
+            "instruments": [
+                {"link": "/equities/aapl-cfd", "symbol": "AAPL", "type": "Equities", "cfd": True},
+                {"link": "/etfs/spy", "symbol": "SPY", "type": "ETF", "cfd": False},
+                "not an instrument",
+                {
+                    "link": "/equities/apple-computer-inc",
+                    "symbol": "AAPL",
+                    "short_name": "Apple",
+                    "type": "Equities",
+                    "country": "United States",
+                    "exchange_short_name": "NASDAQ",
+                },
+            ]
+        }
+
+        quotes = InvestingProvider._pd_quotes(data)["quotes"]
+
+        assert quotes == [
+            {
+                "link": "/equities/apple-computer-inc",
+                "symbol": "AAPL",
+                "name": "Apple",
+                "exchange": "NASDAQ",
+                "flag": "united_states",
+                "pair_type": "equities",
+                "type": "Equities",
+                "isin": None,
+            }
+        ]
+        assert InvestingProvider._pd_quotes(["not", "a", "dict"]) == {"quotes": []}
 
     async def test_page_showing_another_isin_gives_none(self, fake_network):
         fake_network.post(self.SEARCH_INNER, ok_json(INVESTING_QUOTES))
@@ -2359,6 +2442,7 @@ class TestInvesting:
     async def test_unusable_search_gives_none(self, fake_network, search_response):
         fake_network.post(self.SEARCH_INNER, search_response)
         fake_network.get(self.SEARCH, search_response)
+        fake_network.get(self.PD_SEARCH, search_response)
 
         assert await InvestingProvider().get_financials("AAPL") is None
 

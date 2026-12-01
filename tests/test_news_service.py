@@ -1571,6 +1571,162 @@ class TestBoursoramaNewsProvider:
         assert await self._provider().fetch(provider_ticker="1rPMC") == []
 
 
+# ── InvestingComNewsProvider ──────────────────────────────────────────────────
+
+IN_INNER = "investing.com/search/service/SearchInnerPage"
+IN_V2 = "api.investing.com/api/search/v2/search"
+IN_PD = "endpoints.investing.com/pd-instruments/v1/instruments/search"
+IN_LVMH = "https://www.investing.com/equities/l.v.m.h."
+IN_AAPL_NEWS = "https://www.investing.com/equities/apple-computer-inc-news"
+
+
+def _in_search_misses_then(network, pd_fixture):
+    network.post(IN_INNER, httpx.Response(404, text=""))
+    network.get(IN_V2, httpx.Response(200, json={"quotes": []}))
+    network.get(IN_PD, _gf_ok(_gf_fixture(pd_fixture)))
+
+
+class TestInvestingComNewsProvider:
+    def _provider(self):
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        return InvestingComNewsProvider()
+
+    def test_articles_of_the_english_edition(self):
+        items = self._provider()._parse(_gf_fixture("investing_aapl_news.html"), 20, IN_AAPL_NEWS)
+
+        assert [i.source for i in items] == ["Investing.com"] * 3
+        assert items[0].title == (
+            "People Inc. stock rating reiterated by StoneX on Apple AI partnership"
+        )
+        assert items[0].published_at == datetime(2026, 12, 1, 14, 40, 57, tzinfo=timezone.utc)
+        assert items[2].published_at == datetime(2026, 11, 30, 15, 2, 3, tzinfo=timezone.utc)
+        assert items[1].summary.startswith("Investing.com — The Cyber Monday sale")
+        assert items[0].image_url == "https://content-media.investing.com/news/LYNXMPEB3M0XB_L.jpg"
+        assert all(i.language == "en" for i in items)
+
+    def test_articles_of_the_french_edition(self):
+        [item] = self._provider()._parse(
+            _gf_fixture("investing_lvmh_fr_news.html"),
+            20,
+            "https://fr.investing.com/equities/l.v.m.h.-news",
+        )
+
+        assert item.language == "fr"
+        assert item.source == "Investing.com"
+        assert item.url.startswith("https://fr.investing.com/news/stock-market-news/")
+
+    def test_a_relative_link_belongs_to_the_edition_read(self):
+        html = """
+        <article data-test="article-item">
+          <a data-test="article-title-link" href="/news/pro/un-article-123">Un article en français</a>
+        </article>
+        """
+        [item] = self._provider()._parse(html, 20, "https://fr.investing.com/equities/eads-news")
+
+        assert item.url == "https://fr.investing.com/news/pro/un-article-123"
+        assert item.language == "fr"
+
+    @pytest.mark.parametrize(
+        ("provider_url", "page"),
+        [
+            ("https://www.investing.com/equities/eads", "https://www.investing.com/equities/eads"),
+            (
+                "https://www.investing.com/equities/eads-news",
+                "https://www.investing.com/equities/eads",
+            ),
+            (
+                "https://fr.investing.com/equities/eads/ratios",
+                "https://fr.investing.com/equities/eads",
+            ),
+            ("https://www.investing.com/equities/l.v.m.h.?cid=29450", IN_LVMH),
+            ("https://evil.example/equities/eads", None),
+        ],
+    )
+    def test_the_equity_page_of_a_mapping(self, provider_url, page):
+        assert self._provider()._mapped_page(provider_url, None) == page
+
+    async def test_mapping_page_gives_one_request(self, fake_network):
+        fake_network.get(IN_AAPL_NEWS, _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="AAPL",
+            provider_url="https://www.investing.com/equities/apple-computer-inc",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 3
+        assert fake_network.urls() == [IN_AAPL_NEWS]
+        assert remembered == []
+
+    async def test_isin_is_resolved_by_the_search_of_the_site(self, fake_network):
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA", isin="FR0000121014", remember_mapping=lambda *a: remembered.append(a)
+        )
+
+        assert len(items) == 3
+        assert remembered == [(IN_LVMH, "isin_search")]
+        assert fake_network.urls()[-1] == IN_LVMH + "-news"
+
+    async def test_nothing_found_makes_no_news_request(self, fake_network):
+        fake_network.post(IN_INNER, httpx.Response(200, json={"quotes": []}))
+        fake_network.get(IN_V2, httpx.Response(200, json={"quotes": []}))
+        fake_network.get(IN_PD, httpx.Response(200, json={"instruments": []}))
+
+        assert await self._provider().fetch(ticker="ZZZZ") == []
+        assert fake_network.calls("-news") == 0
+
+    async def test_a_page_found_without_callback_is_read_all_the_same(self, fake_network):
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", _gf_ok(_gf_fixture("investing_aapl_news.html")))
+
+        assert len(await self._provider().fetch(isin="FR0000121014")) == 3
+
+    @pytest.mark.parametrize(
+        ("answer", "attempts"),
+        [
+            # Cloudflare's refusal is answered at once, never retried.
+            (httpx.Response(403, text="<title>Just a moment...</title>"), 1),
+            (httpx.ConnectError("reset"), 3),
+        ],
+        ids=["cloudflare-403", "unreachable"],
+    )
+    async def test_a_refused_or_unreachable_page_gives_nothing(
+        self, fake_network, answer, attempts
+    ):
+        fake_network.get(IN_AAPL_NEWS, answer)
+
+        assert await self._provider().fetch(provider_ticker="apple-computer-inc") == []
+        assert fake_network.calls(IN_AAPL_NEWS) == attempts
+
+    def test_items_without_link_or_title_and_unreadable_dates(self):
+        html = """
+        <html lang="en-US"><body>
+        <article data-test="article-item"><span>No link</span></article>
+        <article data-test="article-item"><a href="/news/x">Bad</a></article>
+        <article data-test="article-item">
+          <a data-test="article-title-link" href="/news/y-1">A title long enough</a>
+          <time datetime="yesterday">Yesterday</time>
+        </article>
+        </body></html>
+        """
+        [item] = self._provider()._parse(html, 20)
+
+        assert item.url == "https://www.investing.com/news/y-1"
+        assert item.published_at is None and item.language == "en"
+
+    def test_a_mapping_ticker_with_a_path_is_refused(self):
+        assert self._provider()._mapped_page(None, "eads/../admin") is None
+        assert (
+            self._provider()._mapped_page(None, "eads") == "https://www.investing.com/equities/eads"
+        )
+
+
 # ── NewsService ───────────────────────────────────────────────────────────────
 
 
@@ -2334,3 +2490,54 @@ class TestNewsServiceBoursoramaMapping:
             BO_NEWS + "1rPMC/",
             BO_NEWS + "1zMOH/",
         ]
+
+
+class TestNewsServiceInvestingMapping:
+    async def test_the_investing_mapping_of_the_fundamentals_is_read(self, fake_network):
+        """The "Investing" mapping of /fundamental is the one of investing_com."""
+        from news.news_service import NewsService
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        fake_network.get(IN_AAPL_NEWS, _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        service = NewsService(db_session=MagicMock(), redis_client=None)
+        service._providers = [InvestingComNewsProvider()]
+        service._resolve_asset = AsyncMock(return_value=MagicMock(id=7, isin="US0378331005"))
+        service._resolve_listing = AsyncMock(return_value=(70, "NMS"))
+        service._get_provider_mappings = AsyncMock(
+            return_value={
+                "investing": {"url": "https://www.investing.com/equities/apple-computer-inc"}
+            }
+        )
+        service._upsert_articles = AsyncMock(return_value=0)
+        service._remember_provider_mapping = AsyncMock()
+
+        result = await service.get_news("AAPL")
+
+        assert result.count == 3 and result.providers == ["investing_com"]
+        assert fake_network.urls() == [IN_AAPL_NEWS]
+        service._remember_provider_mapping.assert_not_awaited()
+
+    async def test_the_page_found_is_stored_as_the_investing_mapping(
+        self, fake_network, lvmh_session
+    ):
+        from news.news_service import NewsService
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        session = lvmh_session
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [InvestingComNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        await service.get_news("MC.PA")
+        await service.get_news("MC.PA", force_refresh=True)
+
+        [row] = _stored(session, "Investing")
+        assert (row.provider_name, row.asset_listing_id, row.provider_url) == (
+            "Investing",
+            LVMH_PARIS,
+            IN_LVMH,
+        )
+        assert fake_network.calls(IN_PD) == 1
+        assert fake_network.calls(IN_LVMH + "-news") == 2

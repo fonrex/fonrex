@@ -83,6 +83,7 @@ MODULE_THRESHOLDS = {
     "news/providers/google_finance_news.py": 95.0,
     "news/providers/zonebourse_news.py": 95.0,
     "news/providers/boursorama_news.py": 95.0,
+    "news/providers/investing_news.py": 95.0,
 }
 
 # Every module of these packages must appear in MODULE_THRESHOLDS.

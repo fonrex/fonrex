@@ -1,0 +1,58 @@
+{
+ "instruments": [
+  {
+   "active": true,
+   "cfd": false,
+   "client_type": "Stock",
+   "type": "Equities",
+   "country": "United States",
+   "currency_code": "USD",
+   "display_symbol": "AAPL",
+   "exchange_short_name": "NASDAQ",
+   "id": 6408,
+   "link": "/equities/apple-computer-inc",
+   "long_name": "Apple Inc",
+   "parent_id": 0,
+   "short_name": "Apple",
+   "symbol": "AAPL"
+  },
+  {
+   "active": true,
+   "cfd": false,
+   "client_type": "Stock",
+   "type": "Equities",
+   "ISIN": "US0378331005",
+   "country": "United Kingdom",
+   "currency_code": "USD",
+   "display_symbol": "0R2V",
+   "exchange_short_name": "London",
+   "id": 1202722,
+   "link": "/equities/apple-computer-inc?cid=1202722",
+   "long_name": "Apple Inc",
+   "parent_id": 6408,
+   "short_name": "Apple",
+   "symbol": "0R2V",
+   "ticker": "B0YQ5W0"
+  },
+  {
+   "active": true,
+   "cfd": false,
+   "client_type": "Stock",
+   "type": "Equities",
+   "ISIN": "US0378331005",
+   "country": "Germany",
+   "currency_code": "EUR",
+   "display_symbol": "AAPL",
+   "exchange_short_name": "Xetra",
+   "id": 963008,
+   "link": "/equities/apple-computer-inc?cid=963008",
+   "long_name": "Apple Inc",
+   "parent_id": 6408,
+   "short_name": "Apple",
+   "symbol": "AAPL",
+   "ticker": "865985"
+  }
+ ],
+ "next_page_cursor": null,
+ "total": 18
+}

@@ -3,8 +3,10 @@
 An equity page is found through ``/search/service/SearchInnerPage`` (ISIN first
 when given, otherwise the ticker sent without its Yahoo suffix; the listing is
 matched by the country flag and exchange of the quote;
-``api.investing.com/api/search/v2/search`` is kept as a fallback) or read
-directly when a ``provider_url`` is supplied. Only an equity page of
+``api.investing.com/api/search/v2/search`` is kept as a fallback, then
+``endpoints.investing.com/pd-instruments/v1/instruments/search``, the search the
+site uses today, which also resolves ISINs) or read directly when a
+``provider_url`` is supplied. Only an equity page of
 ``www.investing.com`` or ``fr.investing.com`` is ever read. One fixed set of
 browser headers is used for the session; the ``User-Agent`` can be overridden
 with ``INVESTING_USER_AGENT``.
@@ -13,7 +15,7 @@ with ``INVESTING_USER_AGENT``.
 import logging
 import os
 import re
-from typing import Optional
+from typing import Optional, Tuple
 from urllib.parse import urlsplit
 
 from selectolax.parser import HTMLParser, Node
@@ -48,6 +50,16 @@ SEARCH_HEADERS = {
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin",
+}
+
+# The search box of the site: a JSON answer from another host of Investing.com.
+PD_SEARCH_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Origin": "https://www.investing.com",
+    "Referer": "https://www.investing.com/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
 }
 
 # Yahoo suffix -> country flags and exchange names returned by SearchInnerPage.
@@ -175,6 +187,7 @@ class InvestingProvider(BaseProvider):
 
     SEARCH_INNER_URL = "https://www.investing.com/search/service/SearchInnerPage"
     SEARCH_API = "https://api.investing.com/api/search/v2/search"
+    PD_SEARCH_API = "https://endpoints.investing.com/pd-instruments/v1/instruments/search"
     ROOT_URL = "https://www.investing.com"
 
     def __init__(self, max_retries: int = 3, timeout: int = 15):
@@ -367,13 +380,76 @@ class InvestingProvider(BaseProvider):
         A result found by ticker does not carry the ISIN asked: only the page, or
         the runner, may tell that the instrument is the one of that ISIN.
         """
+        result, _ = await self._resolve_with_source(client, ticker=ticker, isin=isin)
+        return result
+
+    async def _resolve_with_source(
+        self,
+        client: ProviderSession,
+        *,
+        ticker: Optional[str] = None,
+        isin: Optional[str] = None,
+    ) -> Tuple[Optional[dict], Optional[str]]:
         if isin:
             result = await self._search_result(client, isin, ticker=ticker)
             if result:
-                return result
+                return result, "isin_search"
         if ticker:
-            return await self._search_result(client, ticker)
-        return None
+            result = await self._search_result(client, ticker)
+            if result:
+                return result, "ticker_search"
+        return None, None
+
+    async def resolve_page_url(
+        self,
+        client: ProviderSession,
+        *,
+        ticker: Optional[str] = None,
+        isin: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """The equity page of the listing asked and how it was found.
+
+        Returns ``(page_url, "isin_search" | "ticker_search")`` or ``(None, None)``.
+        The page is the one of the company (``/equities/l.v.m.h.``): Investing.com
+        shows every listing of a share on it.
+        """
+        isin = (isin or "").strip().upper() or None
+        if isin and not self._looks_like_isin(isin):
+            isin = None
+        ticker = (ticker or "").strip() or None
+        if ticker and _looks_like_url(ticker):
+            ticker = None
+        result, source = await self._resolve_with_source(client, ticker=ticker, isin=isin)
+        return (result["provider_url"], source) if result else (None, None)
+
+    @staticmethod
+    def _pd_quotes(data: dict) -> dict:
+        """The answer of ``pd-instruments`` in the shape ``_select_quote`` reads.
+
+        Only shares are kept (``type`` ``Equities``, never a CFD); the country becomes
+        the flag of the other searches (``United Kingdom`` -> ``united_kingdom``).
+        """
+        instruments = data.get("instruments") if isinstance(data, dict) else None
+        quotes = []
+        for item in instruments or []:
+            if not isinstance(item, dict) or item.get("cfd"):
+                continue
+            if (item.get("type") or "").strip().lower() != "equities":
+                continue
+            country = (item.get("country") or "").strip().lower().replace(" ", "_")
+            quotes.append(
+                {
+                    "link": item.get("link"),
+                    "symbol": item.get("symbol"),
+                    "name": item.get("long_name") or item.get("short_name"),
+                    "exchange": item.get("exchange_short_name"),
+                    "flag": country,
+                    "pair_type": "equities",
+                    "type": "Equities",
+                    "isin": item.get("ISIN"),
+                }
+            )
+        return {"quotes": quotes}
 
     async def _search_result(
         self, client: ProviderSession, query: str, ticker: Optional[str] = None
@@ -397,9 +473,23 @@ class InvestingProvider(BaseProvider):
             resp = await client.get(self.SEARCH_API, params={"q": term})
             if resp.status_code == 200:
                 quote = self._select_quote(resp.json(), query, ticker=ticker)
-                return self._search_result_from_quote(quote, query)
+                result = self._search_result_from_quote(quote, query)
+                if result:
+                    return result
         except Exception as e:
             logger.warning(f"Investing search error: {e}")
+
+        try:
+            resp = await client.get(
+                self.PD_SEARCH_API,
+                params={"query": term, "domain_id": "1"},
+                headers=PD_SEARCH_HEADERS,
+            )
+            if resp.status_code == 200:
+                quote = self._select_quote(self._pd_quotes(resp.json()), query, ticker=ticker)
+                return self._search_result_from_quote(quote, query)
+        except Exception as e:
+            logger.warning(f"Investing instruments search error: {e}")
         return None
 
     def _parse_page(self, parser: HTMLParser, ticker_input: str) -> FinancialMetrics:

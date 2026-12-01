@@ -103,7 +103,7 @@ The GET routes of the DCF keep the CAPM. Factor premia are estimated with a larg
 ### Supported Models Detail
 
 1. **Free Cash Flow (FCF) Model**: 
-   - Starts from the average of the free cash flows of the last three fiscal years (when none is published: operating cash flow minus capital expenditures, or net income) and projects it over $N$ years (default 5 years, configurable from 3 to 10 years). The growth rate is the historical FCF growth, failing that the revenue growth, bounded to 0–20 %, failing that 4 %.
+   - Starts from the average of the free cash flows of the last three fiscal years (when none is published: operating cash flow minus capital expenditures, or the net income of a year with no operating cash flow; a published 0 counts as a figure, and a year with an operating cash flow but no capital expenditures, or with neither an operating cash flow nor a net income, is left out; the sensitivity table follows the same rules) and projects it over $N$ years (default 5 years, configurable from 3 to 10 years). The growth rate is the historical FCF growth, failing that the revenue growth, bounded to 0–20 %, failing that 4 %.
    - Calculates terminal value applying the Gordon Growth Model (perpetual growth).
    - Deducts net debt (Total Debt - Cash) from the Enterprise Value to get the equity value, then divides by the number of outstanding shares to get the intrinsic value per share.
 

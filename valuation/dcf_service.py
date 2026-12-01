@@ -95,6 +95,29 @@ class DCFService:
             return fallback
         return num / denom
 
+    def _fallback_free_cash_flows(self, statements: List[FiscalYear]) -> List[Decimal]:
+        """The free cash flows of the last three years when none is stored, one per year kept.
+
+        Shared by the FCF model and its sensitivity table, so that both keep the same years.
+        A published figure is tested, not its value: a published 0 is a figure.
+
+        - With an operating cash flow: operating cash flow - |capex|. capex is Yahoo's
+          "Purchase Of PPE" (issue #80), narrower than the "Capital Expenditure" inside
+          Yahoo's free_cashflow, so this comes out higher than Yahoo's own free cash flow,
+          by the purchases of intangibles. A year with no capex is left out: counting it as
+          zero would make its free cash flow the whole operating cash flow.
+        - Without an operating cash flow: the net income, when there is one.
+        - A year with neither is left out.
+        """
+        fcfs = []
+        for s in statements[:3]:
+            if s.operating_cashflow is not None:
+                if s.capex is not None:
+                    fcfs.append(self._dec(s.operating_cashflow) - abs(self._dec(s.capex)))
+            elif s.net_income is not None:
+                fcfs.append(self._dec(s.net_income))
+        return fcfs
+
     @staticmethod
     def _annual_statements(session, asset_id: int) -> List[FiscalYear]:
         """The last fiscal years of an instrument, most recent first, one row per year.
@@ -588,19 +611,8 @@ class DCFService:
         # 1. Base FCF — average of the last 3 FCF values
         fcfs = [self._dec(s.free_cashflow) for s in statements[:3] if s.free_cashflow is not None]
         if not fcfs:
-            # Fallback: compute via Operating Cash Flow - CapEx, or Net Income.
-            # capex is Yahoo's "Purchase Of PPE" (issue #80), narrower than the
-            # "Capital Expenditure" inside Yahoo's free_cashflow: this fallback comes out
-            # higher than Yahoo's own free cash flow would, by the purchases of intangibles.
-            fcfs = []
-            for s in statements[:3]:
-                ni = self._dec(s.net_income)
-                ocf = self._dec(s.operating_cashflow)
-                capex = self._dec(s.capex)
-                if ocf != 0:
-                    fcfs.append(ocf - abs(capex))
-                else:
-                    fcfs.append(ni)
+            # Fallback: Operating Cash Flow - CapEx, or Net Income (see the helper).
+            fcfs = self._fallback_free_cash_flows(statements)
             warnings.append(
                 "Free cash flow not directly available; computed via Operating Cash Flow or Net Income."
             )
@@ -1012,12 +1024,8 @@ class DCFService:
                     if s.free_cashflow is not None
                 ]
                 if not fcfs:
-                    # Same fallback as _dcf_fcf: capex is Yahoo's "Purchase Of PPE",
-                    # narrower than the capex inside Yahoo's free_cashflow (issue #80).
-                    fcfs = [
-                        self._dec(s.operating_cashflow) - abs(self._dec(s.capex))
-                        for s in statements[:3]
-                    ]
+                    # The same fallback and the same years as _dcf_fcf.
+                    fcfs = self._fallback_free_cash_flows(statements)
                 base_val = sum(fcfs) / len(fcfs) if fcfs else Decimal("0")
 
                 # Historical FCF CAGR

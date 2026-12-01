@@ -1340,6 +1340,237 @@ class TestZoneBourseNewsProvider:
         assert await self._provider().fetch(provider_url=ZB_LVMH) == []
 
 
+# ── BoursoramaNewsProvider ────────────────────────────────────────────────────
+
+BO_SEARCH = "boursorama.com/recherche/ajax"
+BO_NEWS = "https://www.boursorama.com/cours/actualites/"
+
+
+class TestBoursoramaNewsProvider:
+    def _provider(self):
+        from news.providers.boursorama_news import BoursoramaNewsProvider
+
+        return BoursoramaNewsProvider()
+
+    def _items(self, limit=20):
+        return self._provider()._parse(_gf_fixture("boursorama_lvmh_news.html"), limit)
+
+    def test_items_of_the_news_list_are_read(self):
+        items = self._items()
+
+        assert [i.title for i in items] == [
+            "La Bourse de Paris dans le vert avant l'audition de Jensen Huang",
+            "LVMH remanie la direction de Louis Vuitton, dans un marché du luxe qui ralentit",
+            "LVMH : Damien Bertrand nommé directeur général de Louis Vuitton",
+            "LVMH nomme Yann Musquin DG de marque LVMH Fragrance Brands",
+        ]
+        assert items[0].url == (
+            "https://www.boursorama.com/bourse/actualites/"
+            "la-bourse-de-paris-dans-le-vert-avant-l-audition-de-jensen-huang-"
+            "f5ca249bb7cb760f98ff8293d17a81d4"
+        )
+        assert [i.source for i in items] == ["AFP", "AFP", "Zonebourse", "Reuters"]
+        assert all(i.language == "fr" and i.provider == "boursorama" for i in items)
+
+    def test_dates_are_read_in_the_time_of_paris(self):
+        items = self._items()
+
+        # Winter (UTC+1), then summer (UTC+2).
+        assert items[0].published_at == datetime(2026, 12, 1, 9, 10, tzinfo=timezone.utc)
+        assert items[2].published_at == datetime(2026, 11, 30, 17, 24, tzinfo=timezone.utc)
+        assert items[3].published_at == datetime(2026, 7, 23, 14, 8, tzinfo=timezone.utc)
+
+    def test_summary_without_the_read_more_link_and_lazy_picture(self):
+        items = self._items()
+
+        assert items[0].summary.startswith("La Bourse de Paris évolue en hausse mardi")
+        assert items[0].summary.endswith("Le CAC 40 prenait vers 09H50 ...")
+        assert "Lire la suite" not in items[0].summary
+        assert items[0].image_url == (
+            "https://www.boursorama.com/static/i/content/images/a/b/c/"
+            "abc91c03bd01645c9ceea4db0e6d89d6-235x140.jpg"
+        )
+        assert items[2].image_url is None
+
+    def test_limit_is_applied(self):
+        assert len(self._items(limit=2)) == 2
+
+    def test_items_with_partial_markup(self):
+        html = """
+        <ul>
+          <li class="c-list-details-news__line"><a href="/bourse/actualites/x">Pas de sujet</a></li>
+          <li class="c-list-details-news__line">
+            <a class="c-list-details-news__subject" href="/bourse/actualites/y" title="Bref"></a></li>
+          <li class="c-list-details-news__line">
+            <span class="c-source__time">31.02.2026</span>
+            <img class="c-list-details-news__image" src="/static/i/a.jpg">
+            <a class="c-list-details-news__subject" href="https://www.boursorama.com/z">Un titre long</a>
+            <p class="c-list-details-news__content"><a href="/z">Lire la suite</a></p></li>
+          <li class="c-list-details-news__line">
+            <span class="c-source__time">hier</span>
+            <img class="c-list-details-news__image" data-src="data:image/gif;base64,AAAA">
+            <a class="c-list-details-news__subject" href="/bourse/actualites/w">Un autre titre</a></li>
+          <li class="c-list-details-news__line">
+            <span class="c-source__time">02.12.2026</span>
+            <a class="c-list-details-news__subject" href="/bourse/actualites/v">Sans heure ici</a></li>
+        </ul>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert [i.title for i in items] == ["Un titre long", "Un autre titre", "Sans heure ici"]
+        assert items[0].published_at is None
+        assert items[0].summary is None
+        assert items[0].image_url == "https://www.boursorama.com/static/i/a.jpg"
+        assert items[0].source == "Boursorama"
+        assert items[1].published_at is not None and items[1].image_url is None
+        assert items[2].published_at == datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+
+    def test_former_layouts_are_still_read(self):
+        items = self._provider()._parse(SAMPLE_HTML_BOURSORAMA, 20)
+
+        assert len(items) == 1
+        assert items[0].published_at == datetime(2026, 5, 16, 9, 30, tzinfo=timezone.utc)
+
+    def test_former_layouts_with_other_dates(self):
+        html = """
+        <div class="c-list-info-item"><span>pas de lien</span></div>
+        <div class="c-list-info-item"><a href="https://www.boursorama.com/a">Bref</a></div>
+        <div class="c-list-info-item"><a href="/a-1"><h3>Un titre sans date</h3></a>
+          <span class="summary">Résumé</span></div>
+        <div class="c-list-info-item"><a href="/a-2"><h3>Une date naive ISO</h3></a>
+          <time datetime="2026-05-16T09:30:00">x</time></div>
+        <div class="c-list-info-item"><a href="/a-3"><h3>Une date invalide</h3></a>
+          <time datetime="demain">15 mai 2026</time></div>
+        <div class="c-list-info-item"><a href="/a-4"><h3>Une date en texte</h3></a>
+          <time>il y a 2h</time></div>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert [i.url for i in items] == [
+            "https://www.boursorama.com/a-1",
+            "https://www.boursorama.com/a-2",
+            "https://www.boursorama.com/a-3",
+            "https://www.boursorama.com/a-4",
+        ]
+        assert items[0].published_at is None and items[0].summary == "Résumé"
+        assert items[1].published_at == datetime(2026, 5, 16, 9, 30, tzinfo=timezone.utc)
+        assert items[2].published_at == datetime(2026, 5, 15, tzinfo=timezone.utc)
+        assert items[3].published_at is not None
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("", None),
+            ("2026-05-16T09:30:00+00:00", datetime(2026, 5, 16, 9, 30, tzinfo=timezone.utc)),
+            ("16/05/2026", datetime(2026, 5, 16, tzinfo=timezone.utc)),
+            ("31/02/2026", None),
+            ("31 février 2026", None),
+            ("plus tard", None),
+        ],
+    )
+    def test_french_dates(self, text, expected):
+        assert self._provider()._parse_fr_date(text) == expected
+
+    @pytest.mark.parametrize("text", ["il y a 5 min", "hier"])
+    def test_relative_french_dates(self, text):
+        result = self._provider()._parse_fr_date(text)
+
+        assert result is not None and result < datetime.now(tz=timezone.utc)
+
+    @pytest.mark.parametrize(
+        ("provider_url", "provider_ticker", "symbol"),
+        [
+            ("https://www.boursorama.com/cours/1rPMC/", None, "1rPMC"),
+            ("https://www.boursorama.com/cours/actualites/1zMOH/", None, "1zMOH"),
+            (None, "1rPAIR", "1rPAIR"),
+            ("https://evil.example/cours/1rPMC/", "FF55-AIR", "FF55-AIR"),
+            (None, "../x", None),
+            (None, None, None),
+        ],
+    )
+    def test_the_symbol_of_a_mapping(self, provider_url, provider_ticker, symbol):
+        assert self._provider()._mapped_symbol(provider_url, provider_ticker) == symbol
+
+    async def test_mapping_page_gives_one_request(self, fake_network):
+        fake_network.get(BO_NEWS + "1rPMC/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA",
+            provider_url="https://www.boursorama.com/cours/1rPMC/",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 4
+        assert fake_network.urls() == [BO_NEWS + "1rPMC/"]
+        assert remembered == []
+
+    async def test_isin_and_place_are_searched_then_the_page_is_remembered(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1zMOH/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MOH.DE",
+            isin="FR0000121014",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 4
+        assert remembered == [("https://www.boursorama.com/cours/1zMOH/", "isin_search")]
+        assert fake_network.requests[0].headers["X-Requested-With"] == "XMLHttpRequest"
+
+    async def test_a_us_ticker_never_reads_the_page_of_another_place(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_ticker.html")))
+        fake_network.get(BO_NEWS + "AIR/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        remembered = []
+
+        await self._provider().fetch(
+            ticker="AIR", remember_mapping=lambda *args: remembered.append(args)
+        )
+
+        assert remembered == [("https://www.boursorama.com/cours/AIR/", "ticker_search")]
+        assert fake_network.calls(BO_NEWS) == 1
+
+    async def test_a_refused_mapping_url_falls_back_to_the_search(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+
+        items = await self._provider().fetch(
+            ticker="MC.PA", isin="FR0000121014", provider_url="https://evil.example/cours/X/"
+        )
+
+        assert len(items) == 4
+        assert not fake_network.urls("evil.example")
+
+    async def test_a_tracker_mapping_has_no_news(self, fake_network):
+        items = await self._provider().fetch(
+            ticker="IWDA.AS",
+            provider_url="https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/",
+        )
+
+        assert items == []
+        assert fake_network.requests == []
+
+    async def test_nothing_found_makes_no_news_request(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_ticker.html")))
+
+        assert await self._provider().fetch(ticker="ZZZ") == []
+        assert fake_network.calls(BO_NEWS) == 0
+
+    async def test_a_page_found_without_callback_is_read_all_the_same(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+
+        assert len(await self._provider().fetch(isin="FR0000121014")) == 4
+
+    @pytest.mark.parametrize("answer", [httpx.Response(404, text=""), httpx.ConnectError("reset")])
+    async def test_a_missing_or_unreachable_page_gives_nothing(self, fake_network, answer):
+        fake_network.get(BO_NEWS + "1rPMC/", answer)
+
+        assert await self._provider().fetch(provider_ticker="1rPMC") == []
+
+
 # ── NewsService ───────────────────────────────────────────────────────────────
 
 
@@ -2072,3 +2303,34 @@ class TestNewsServiceZoneBourseMapping:
         assert first.count == second.count == 8
         assert fake_network.calls(ZB_SEARCH) == 1
         assert fake_network.calls("/actualite/") == 2
+
+
+class TestNewsServiceBoursoramaMapping:
+    async def test_each_listing_stores_and_reads_its_own_page(self, fake_network, lvmh_session):
+        from news.news_service import NewsService
+        from news.providers.boursorama_news import BoursoramaNewsProvider
+
+        session = lvmh_session
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS, _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [BoursoramaNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        await service.get_news("MC.PA")
+        await service.get_news("MOH.DE")
+        await service.get_news("MC.PA", force_refresh=True)
+        await service.get_news("MOH.DE", force_refresh=True)
+
+        rows = _stored(session, "Boursorama")
+        assert {(r.asset_listing_id, r.provider_url) for r in rows} == {
+            (LVMH_PARIS, "https://www.boursorama.com/cours/1rPMC/"),
+            (LVMH_XETRA, "https://www.boursorama.com/cours/1zMOH/"),
+        }
+        assert fake_network.calls(BO_SEARCH) == 2
+        assert fake_network.urls(BO_NEWS) == [
+            BO_NEWS + "1rPMC/",
+            BO_NEWS + "1zMOH/",
+            BO_NEWS + "1rPMC/",
+            BO_NEWS + "1zMOH/",
+        ]

@@ -3389,6 +3389,184 @@ class TestDowJonesSharedPolicy:
         assert fallback[1].upper() == "US"
 
 
+class TestBoursoramaResolution:
+    SEARCH = TestBoursorama.SEARCH
+
+    @staticmethod
+    def _select(fixture_name, query, ticker=None, equities_only=False):
+        return BoursoramaProvider.select_url(
+            fixture(f"search/{fixture_name}"), query, ticker=ticker, equities_only=equities_only
+        )
+
+    @pytest.mark.parametrize(
+        ("query", "page"),
+        [
+            ("AIR.PA", "https://www.boursorama.com/cours/1rPAIR/"),
+            ("AIR", "https://www.boursorama.com/cours/AIR/"),
+            ("AIR.DE", "https://www.boursorama.com/cours/1zAIR/"),
+            ("AIR.MC", "https://www.boursorama.com/cours/FF55-AIR/"),
+            ("AIR.V", "https://www.boursorama.com/cours/3vAIR/"),
+            ("AIR.SW", None),
+            # A place Boursorama is not mapped for: nothing is guessed there.
+            ("AIR.T", None),
+            ("AI.PA", "https://www.boursorama.com/cours/1rPAI/"),
+            ("ZZZ", None),
+        ],
+    )
+    def test_a_ticker_is_matched_on_its_symbol_and_place(self, query, page):
+        assert self._select("boursorama_ticker.html", query) == page
+
+    @pytest.mark.parametrize(
+        ("ticker", "page"),
+        [
+            ("MC.PA", "https://www.boursorama.com/cours/1rPMC/"),
+            ("MOH.DE", "https://www.boursorama.com/cours/1zMOH/"),
+            ("MC.SW", "https://www.boursorama.com/cours/2aMC/"),
+            ("MC", "https://www.boursorama.com/cours/1rPMC/"),
+            (None, "https://www.boursorama.com/cours/1rPMC/"),
+            ("MC.MI", None),
+        ],
+    )
+    def test_the_ticker_chooses_the_listing_of_an_isin(self, ticker, page):
+        assert self._select("boursorama_lvmh_isin.html", "FR0000121014", ticker) == page
+
+    def test_a_bare_ticker_prefers_a_united_states_listing_of_an_isin(self):
+        html = (
+            '<a class="search__list-link" href="/cours/1zAPC/"><span class="u-color-neutral">'
+            'Action</span><span class="u-color-neutral">APC</span>'
+            '<span class="search__item-content">XETRA</span></a>'
+            '<a class="search__list-link" href="/cours/AAPL/"><span class="u-color-neutral">'
+            'Action</span><span class="u-color-neutral">AAPL</span>'
+            '<span class="search__item-content">NASDAQ</span></a>'
+        )
+        page = BoursoramaProvider.select_url(html, "US0378331005", ticker="AAPL")
+
+        assert page == "https://www.boursorama.com/cours/AAPL/"
+
+    def test_derivatives_indices_and_news_are_never_taken(self):
+        html = fixture("search/boursorama_ticker.html")
+        pages = [row["url"] for row in BoursoramaProvider._search_rows(html, equities_only=False)]
+
+        assert pages == [
+            "https://www.boursorama.com/cours/1rPALAIR/",
+            "https://www.boursorama.com/cours/1rPAIR/",
+            "https://www.boursorama.com/cours/AIR/",
+            "https://www.boursorama.com/cours/1rPAI/",
+            "https://www.boursorama.com/cours/FF55-AIR/",
+            "https://www.boursorama.com/cours/1zAIR/",
+            "https://www.boursorama.com/cours/3vAIR/",
+        ]
+
+    def test_a_tracker_is_a_page_but_not_for_the_news(self):
+        html = (
+            '<a class="search__list-link" href="/bourse/trackers/cours/1rAIWDA/"></a>'
+            '<a class="search__list-link" href="/bourse/trackers/cours/1rAIWDA/"></a>'
+        )
+
+        assert BoursoramaProvider.select_url(html, "IE00B4L5Y983") == (
+            "https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/"
+        )
+        assert BoursoramaProvider.select_url(html, "IE00B4L5Y983", equities_only=True) is None
+
+    @pytest.mark.parametrize(
+        ("value", "page"),
+        [
+            ("https://www.boursorama.com/cours/1rPMC/", "https://www.boursorama.com/cours/1rPMC/"),
+            ("http://boursorama.com/cours/1rPMC", "https://www.boursorama.com/cours/1rPMC/"),
+            ("/cours/actualites/1rPMC/", "https://www.boursorama.com/cours/1rPMC/"),
+            (
+                "https://www.boursorama.com/cours/2u0HAU.LQ/",
+                "https://www.boursorama.com/cours/2u0HAU.LQ/",
+            ),
+            (
+                "https://www.boursorama.com/cours/FF55-AIR/?x=1",
+                "https://www.boursorama.com/cours/FF55-AIR/",
+            ),
+            ("https://www.boursorama.com/cours/actualites/", None),
+            ("https://www.boursorama.com/cours/inconnu/1rPMC/", None),
+            ("https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/", None),
+            ("https://www.boursorama.com/bourse/produits-de-bourse/cours/3rPDE000DC5S6P4", None),
+            ("https://www.boursorama.com/bourse/actualites/lvmh-abc/", None),
+            ("https://evil.example/cours/1rPMC/", None),
+            ("https://www.boursorama.com:8443/cours/1rPMC/", None),
+            ("https://user@www.boursorama.com/cours/1rPMC/", None),
+            ("https://www.boursorama.com:x/cours/1rPMC/", None),
+            ("//www.boursorama.com/cours/1rPMC/", None),
+            ("1rPMC", None),
+            (None, None),
+        ],
+    )
+    def test_only_share_pages_of_boursorama_are_followed(self, value, page):
+        assert BoursoramaProvider.direct_url(value) == page
+
+    def test_a_tracker_page_is_followed_for_the_figures(self):
+        assert (
+            BoursoramaProvider.direct_url(
+                "https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/", allow_trackers=True
+            )
+            == "https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/"
+        )
+
+    async def test_the_isin_and_the_place_of_the_ticker_choose_the_page(self, fake_network):
+        fake_network.get(self.SEARCH, ok(fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get("boursorama.com/cours/1zMOH/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials("MOH.DE", isin="FR0000121014")
+
+        assert metrics.provider_url == "https://www.boursorama.com/cours/1zMOH/"
+        assert fake_network.urls()[0] == (
+            "https://www.boursorama.com/recherche/ajax?query=FR0000121014&searchId="
+        )
+        assert fake_network.requests[0].headers["X-Requested-With"] == "XMLHttpRequest"
+
+    async def test_a_ticker_is_searched_without_its_suffix(self, fake_network):
+        fake_network.get(self.SEARCH, ok(fixture("search/boursorama_ticker.html")))
+        fake_network.get("boursorama.com/cours/1rPAIR/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials("AIR.PA")
+
+        assert metrics.provider_url == "https://www.boursorama.com/cours/1rPAIR/"
+        assert fake_network.urls()[0] == (
+            "https://www.boursorama.com/recherche/ajax?query=AIR&searchId="
+        )
+
+    async def test_a_listing_of_the_isin_not_found_falls_back_to_the_ticker(self, fake_network):
+        fake_network.get("query=FR0000121014", ok(fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get("query=MC&", ok("<ul></ul>"))
+
+        assert await BoursoramaProvider().get_financials("MC.MI", isin="FR0000121014") is None
+        assert fake_network.calls(self.SEARCH) == 2
+
+    async def test_a_page_url_is_read_without_a_search(self, fake_network):
+        fake_network.get("boursorama.com/cours/1rPAIR/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials(
+            "https://www.boursorama.com/cours/actualites/1rPAIR/"
+        )
+
+        assert metrics.pe_ratio == pytest.approx(31.27)
+        assert fake_network.calls(self.SEARCH) == 0
+
+    async def test_a_mapping_url_is_read_without_a_search(self, fake_network):
+        fake_network.get("boursorama.com/cours/1rPAIR/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials(
+            "AIR.PA", provider_url="https://www.boursorama.com/cours/1rPAIR/"
+        )
+
+        assert metrics.provider_url == "https://www.boursorama.com/cours/1rPAIR/"
+        assert fake_network.calls(self.SEARCH) == 0
+
+    async def test_a_refused_url_is_never_searched_nor_read(self, fake_network):
+        assert await BoursoramaProvider().get_financials("https://evil.example/cours/X/") is None
+        assert fake_network.requests == []
+
+    def test_the_runner_can_pass_the_isin(self):
+        from financials.provider_runner import FinancialProviderRunner
+
+        assert FinancialProviderRunner._accepts_isin(BoursoramaProvider().get_financials)
+
+
 class TestBoursoramaFailures:
     SEARCH = TestBoursorama.SEARCH
     PAGE = TestBoursorama.PAGE

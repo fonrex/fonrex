@@ -1,7 +1,18 @@
+"""BoursoramaProvider — the figures of a share or an ETF from its Boursorama page.
+
+The page is found through ``/recherche/ajax`` (the ISIN first when given, the place
+chosen by the Yahoo suffix of the ticker; else the ticker without its suffix, matched
+on its symbol and place), or read directly from a Boursorama URL. Only the pages of
+shares (``/cours/<symbol>/``) and trackers (``/bourse/trackers/cours/<symbol>/``) of
+``www.boursorama.com`` are read: derivatives, indices, funds and news links of the
+search are never taken.
+"""
+
 import logging
 import random
 import re
-from typing import List, Optional
+from typing import List, Optional, Tuple
+from urllib.parse import quote, urlsplit
 
 import httpx
 from selectolax.parser import HTMLParser
@@ -11,6 +22,65 @@ from financials.numbers import parse_number
 from financials.providers.base import BaseProvider, ProviderSession
 
 logger = logging.getLogger(__name__)
+
+_ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}\d")
+BOURSORAMA_HOSTS = frozenset({"www.boursorama.com", "boursorama.com"})
+_SYMBOL = r"[A-Za-z0-9][A-Za-z0-9.\-]*"
+# "/cours/1rPMC/" (share) or a tab of it ("/cours/actualites/1rPMC/").
+_SHARE_PATH = re.compile(rf"^/cours/(?:(?P<tab>[a-z-]+)/)?(?P<symbol>{_SYMBOL})/?$")
+_TRACKER_PATH = re.compile(rf"^/bourse/trackers/cours/(?P<symbol>{_SYMBOL})/?$")
+# Tabs of a quote page: never the symbol of a share.
+RESERVED_SEGMENTS = frozenset(
+    {
+        "actualites",
+        "analyses",
+        "consensus",
+        "dividende",
+        "historique",
+        "forum",
+        "societe",
+        "agenda",
+        "durabilite",
+        "derives",
+    }
+)
+
+# Yahoo suffix -> names of that place in the search results of Boursorama.
+PLACES: dict[str, frozenset[str]] = {
+    "PA": frozenset({"euronext paris"}),
+    "AS": frozenset({"euronext amsterdam"}),
+    "BR": frozenset({"euronext bruxelles", "euronext brussels"}),
+    "LS": frozenset({"euronext lisbonne", "euronext lisbon"}),
+    "IR": frozenset({"euronext dublin"}),
+    "DE": frozenset({"xetra"}),
+    "F": frozenset({"francfort", "frankfurt"}),
+    "MI": frozenset({"mil", "milan"}),
+    "MC": frozenset({"sibe", "madrid"}),
+    "L": frozenset({"lse"}),
+    "SW": frozenset({"swiss ebs stocks", "six swiss exchange"}),
+    "TO": frozenset({"tsx"}),
+    "V": frozenset({"tsx venture"}),
+}
+# A ticker without suffix is a United States listing for Yahoo.
+US_PLACES = frozenset({"nasdaq", "nyse", "nyse arca", "nyse american", "amex"})
+# Yahoo suffixes that name a place, mapped above or not (``database/ticker_suffix.py``).
+_KNOWN_SUFFIXES = frozenset(PLACES) | frozenset(
+    {"HE", "VI", "ST", "CO", "OL", "T", "HK", "AX", "SA", "NS", "BO", "KS", "SS", "SZ"}
+)
+
+
+def _ticker_and_place(ticker: str) -> Tuple[str, Optional[frozenset[str]], bool]:
+    """``"AIR.PA"`` -> ``("AIR", {"euronext paris"}, True)``; ``"AIR"`` -> ``("AIR", None, False)``.
+
+    The last value tells whether the ticker names a place. A suffix that names a place
+    Boursorama is not mapped for gives no place names: nothing may be guessed there.
+    A suffix that names no place (``BRK.B`` is a share class) stays in the symbol.
+    """
+    symbol, _, suffix = ticker.strip().upper().rpartition(".")
+    if symbol and suffix in _KNOWN_SUFFIXES:
+        return symbol, PLACES.get(suffix), True
+    return ticker.strip().upper(), None, False
+
 
 # User-Agent rotation list
 USER_AGENTS = [
@@ -33,20 +103,48 @@ class BoursoramaProvider(BaseProvider):
         self.max_retries = max_retries
         self.timeout = timeout
 
-    async def get_financials(self, ticker: str) -> Optional[FinancialMetrics]:
+    async def get_financials(
+        self,
+        ticker: Optional[str] = None,
+        *,
+        isin: Optional[str] = None,
+        provider_url: Optional[str] = None,
+    ) -> Optional[FinancialMetrics]:
         """
-        Financial data of a ticker.
+        Financial data of a share or a tracker.
+
+        ``ticker`` is a Yahoo ticker, an ISIN or a Boursorama URL. With both a ticker
+        and ``isin``, the ISIN is searched and the listing of the place the ticker
+        names is taken. A URL that is not a quote page of Boursorama is refused, never
+        searched.
         Flow:
-        1. Search for the internal Boursorama ticker
+        1. Find the page (URL given, else the search)
         2. Fetch the page
         3. Parse it
         """
+        identifier = (ticker or "").strip()
+        isin = (isin or "").strip().upper() or None
+        if identifier and _ISIN.fullmatch(identifier.upper()):
+            isin = isin or identifier.upper()
+            identifier = ""
+        page_hint = (provider_url or "").strip() or None
+        if self._looks_like_url(identifier):
+            page_hint = page_hint or identifier
+            identifier = ""
         async with self._session() as client:
             try:
                 # 1. Find the URL of the instrument page
-                url = await self._search_symbol(client, ticker)
+                if page_hint:
+                    url = self.direct_url(page_hint, allow_trackers=True)
+                    if not url:
+                        logger.warning(f"Refused Boursorama URL: {page_hint}")
+                        return None
+                else:
+                    url, _ = await self.resolve_page_url(
+                        client, ticker=identifier or None, isin=isin
+                    )
                 if not url:
-                    logger.warning(f"Ticker {ticker} not found on Boursorama")
+                    logger.warning(f"{identifier or isin} not found on Boursorama")
                     return None
 
                 # 2. Fetch the page
@@ -55,41 +153,186 @@ class BoursoramaProvider(BaseProvider):
                     return None
 
                 # 3. Parse the data
-                metrics = self._parse_page(html, ticker)
+                metrics = self._parse_page(html, identifier or isin or url)
                 if metrics:
                     metrics.provider_url = url
                 return metrics
 
             except Exception as e:
-                logger.error(f"Error for {ticker}: {e}")
+                logger.error(f"Error for {identifier or isin or page_hint}: {e}")
                 return None
 
-    async def _search_symbol(self, client: ProviderSession, symbol: str) -> Optional[str]:
-        """Search for the URL of the instrument page."""
-        url = self.SEARCH_URL.format(symbol=symbol)
+    # ── Page addresses ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _looks_like_url(value: Optional[str]) -> bool:
+        return bool(value) and value.startswith(("https://", "http://", "/"))
+
+    @classmethod
+    def direct_url(cls, value: Optional[str], *, allow_trackers: bool = False) -> Optional[str]:
+        """The canonical quote page of a Boursorama URL or path, or ``None``.
+
+        ``https://www.boursorama.com/cours/actualites/1rPMC/`` and ``/cours/1rPMC``
+        give ``https://www.boursorama.com/cours/1rPMC/``. Only ``boursorama.com`` is
+        accepted, on the default port and without credentials. Derivatives, indices,
+        funds and news pages are refused; trackers only with ``allow_trackers``.
+        """
+        value = (value or "").strip()
+        if not value or value.startswith("//"):
+            return None
+        if value.startswith("/"):
+            path = value.split("?", 1)[0].split("#", 1)[0]
+        elif value.startswith(("https://", "http://")):
+            try:
+                parts = urlsplit(value)
+                port = parts.port
+            except ValueError:
+                return None
+            host = (parts.hostname or "").lower()
+            if host not in BOURSORAMA_HOSTS or port is not None or parts.username or parts.password:
+                return None
+            path = parts.path
+        else:
+            return None
+        share = _SHARE_PATH.match(path)
+        if share:
+            symbol = share.group("symbol")
+            if symbol.lower() in RESERVED_SEGMENTS:
+                return None
+            if share.group("tab") and share.group("tab") not in RESERVED_SEGMENTS:
+                return None
+            return f"{cls.BASE_URL}/cours/{symbol}/"
+        tracker = _TRACKER_PATH.match(path)
+        if tracker and allow_trackers:
+            return f"{cls.BASE_URL}/bourse/trackers/cours/{tracker.group('symbol')}/"
+        return None
+
+    @classmethod
+    def equity_symbol(cls, value: Optional[str]) -> Optional[str]:
+        """The Boursorama symbol of a share page (``1rPMC``), or ``None``."""
+        url = cls.direct_url(value)
+        return url.rstrip("/").rsplit("/", 1)[-1] if url else None
+
+    # ── Search ────────────────────────────────────────────────────────────────
+
+    async def resolve_page_url(
+        self,
+        client: ProviderSession,
+        *,
+        ticker: Optional[str] = None,
+        isin: Optional[str] = None,
+        equities_only: bool = False,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """The quote page of the listing asked and how it was found.
+
+        The ISIN is searched first (the ticker then chooses the place among its
+        listings), then the ticker without its suffix. Returns ``(page_url,
+        "isin_search" | "ticker_search")`` or ``(None, None)``. With
+        ``equities_only`` only share pages are taken (trackers have no news tab).
+        """
+        isin = (isin or "").strip().upper() or None
+        ticker = (ticker or "").strip() or None
+        if ticker and self._looks_like_url(ticker):
+            ticker = None
+        if isin and _ISIN.fullmatch(isin):
+            url = await self._search_symbol(
+                client, isin, ticker=ticker, equities_only=equities_only
+            )
+            if url:
+                return url, "isin_search"
+        if ticker:
+            url = await self._search_symbol(
+                client, ticker, ticker=ticker, equities_only=equities_only
+            )
+            if url:
+                return url, "ticker_search"
+        return None, None
+
+    async def _search_symbol(
+        self,
+        client: ProviderSession,
+        query: str,
+        *,
+        ticker: Optional[str] = None,
+        equities_only: bool = False,
+    ) -> Optional[str]:
+        """Search Boursorama and select the quote page of the listing asked."""
+        term = query.strip().upper()
+        if not _ISIN.fullmatch(term):
+            term = _ticker_and_place(term)[0]
+        url = self.SEARCH_URL.format(symbol=quote(term, safe=""))
 
         try:
-            response = await self._fetch_with_retry(client, url)
+            response = await self._fetch_with_retry(
+                client, url, headers={"X-Requested-With": "XMLHttpRequest"}
+            )
             if not response:
                 return None
-
-            # The answer is often partial HTML or a redirection
-            # The first link of the result list is taken
-            parser = HTMLParser(response.text)
-
-            # Exact selector, from the network frames of the search
-            # Result links (share, ETF, etc.) have the class 'search__list-link'
-            link = parser.css_first("a.search__list-link")
-
-            if link:
-                href = link.attributes.get("href")
-                if href:
-                    return f"{self.BASE_URL}{href}" if href.startswith("/") else href
-
-            return None
+            return self.select_url(response.text, query, ticker=ticker, equities_only=equities_only)
         except Exception as e:
-            logger.error(f"Symbol search error {symbol}: {e}")
+            logger.error(f"Symbol search error {query}: {e}")
             return None
+
+    @classmethod
+    def _search_rows(cls, html: str, equities_only: bool) -> List[dict]:
+        """Quote pages of the search answer, in order, each once, with symbol and place."""
+        rows: List[dict] = []
+        seen = set()
+        for link in HTMLParser(html).css("a.search__list-link"):
+            url = cls.direct_url(link.attributes.get("href"), allow_trackers=not equities_only)
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            labels = [
+                node.text(strip=True)
+                for node in link.css("span.u-color-neutral")
+                if "c-source__bullet" not in (node.attributes.get("class") or "")
+            ]
+            place = link.css_first(".search__item-content")
+            rows.append(
+                {
+                    "url": url,
+                    "symbol": labels[1].upper() if len(labels) > 1 else "",
+                    "place": " ".join(place.text().split()).lower() if place else "",
+                }
+            )
+        return rows
+
+    @classmethod
+    def select_url(
+        cls,
+        html: str,
+        query: str,
+        *,
+        ticker: Optional[str] = None,
+        equities_only: bool = False,
+    ) -> Optional[str]:
+        """The page of the listing asked among the search results, or ``None``.
+
+        An ISIN query lists the listings of one company: the ticker, when given,
+        chooses the place (``MC.PA`` -> Euronext Paris; a bare ticker prefers a United
+        States listing). A ticker query keeps the rows of its symbol only (``AIR``
+        never gives ``ALAIR``), on the place of its suffix, else in the United States
+        first: ``AIR`` is AAR Corp in New York, ``AIR.PA`` Airbus in Paris.
+        """
+        rows = cls._search_rows(html, equities_only)
+        if not rows:
+            return None
+        wanted = query.strip().upper()
+        symbol, places, suffixed = _ticker_and_place(ticker or wanted)
+
+        if not _ISIN.fullmatch(wanted):
+            rows = [row for row in rows if row["symbol"] == symbol]
+        elif not ticker:
+            return rows[0]["url"]
+
+        if suffixed:
+            matches = [row for row in rows if places and row["place"] in places]
+            return matches[0]["url"] if matches else None
+        us_rows = [row for row in rows if row["place"] in US_PLACES]
+        same_symbol = [row for row in rows if row["symbol"] == symbol]
+        chosen = us_rows or same_symbol or rows
+        return chosen[0]["url"] if chosen else None
 
     async def _fetch_page(self, client: ProviderSession, url: str) -> Optional[HTMLParser]:
         """The HTML of a page."""
@@ -99,13 +342,14 @@ class BoursoramaProvider(BaseProvider):
         return None
 
     async def _fetch_with_retry(
-        self, client: ProviderSession, url: str
+        self, client: ProviderSession, url: str, headers: Optional[dict] = None
     ) -> Optional[httpx.Response]:
         """Fetch a page; retries, pauses and limits come from the shared session."""
+        extra = headers or {}
         try:
             # A new User-Agent is drawn at each attempt.
             response = await client.get(
-                url, headers=lambda: {"User-Agent": random.choice(USER_AGENTS)}
+                url, headers=lambda: {"User-Agent": random.choice(USER_AGENTS), **extra}
             )
         except Exception as e:
             logger.error(f"Network error for {url}: {e}")

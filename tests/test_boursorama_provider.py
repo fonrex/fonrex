@@ -4,8 +4,8 @@ Unit tests for BoursoramaNewsProvider.
 """
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from news.providers.boursorama_news import BoursoramaNewsProvider
@@ -34,17 +34,13 @@ SAMPLE_BOURSORAMA_HTML = """
 """
 
 
-def test_boursorama_build_url():
+def test_boursorama_news_url_and_mapping_symbol():
     p = BoursoramaNewsProvider()
-    assert (
-        p._build_url("https://www.boursorama.com/cours/AIR", None, None)
-        == "https://www.boursorama.com/cours/AIR/actualites"
-    )
-    assert (
-        p._build_url(None, "1rPAIR", None) == "https://www.boursorama.com/cours/1rPAIR/actualites"
-    )
-    assert p._build_url(None, None, "AIR.PA") == "https://www.boursorama.com/recherche/?q=AIR"
-    assert p._build_url(None, None, None) is None
+    assert p.news_url("1rPAIR") == "https://www.boursorama.com/cours/actualites/1rPAIR/"
+    assert p._mapped_symbol("https://www.boursorama.com/cours/1rPAIR/", None) == "1rPAIR"
+    assert p._mapped_symbol(None, "1rPAIR") == "1rPAIR"
+    # No mapping: the symbol is searched, never guessed from the ticker.
+    assert p._mapped_symbol(None, None) is None
 
 
 def test_boursorama_parse_fr_date():
@@ -104,12 +100,16 @@ def test_boursorama_parse_html():
 
 
 @pytest.mark.asyncio
-async def test_boursorama_fetch():
+async def test_boursorama_fetch(fake_network):
+    fake_network.get(
+        "boursorama.com/cours/actualites/1rPAIR/", httpx.Response(200, text=SAMPLE_BOURSORAMA_HTML)
+    )
     p = BoursoramaNewsProvider()
-    with patch.object(p, "_get", new_callable=AsyncMock, return_value=SAMPLE_BOURSORAMA_HTML):
-        items = await p.fetch(ticker="AIR.PA")
-        assert len(items) == 3
 
-    with patch.object(p, "_get", new_callable=AsyncMock, return_value=None):
-        items = await p.fetch(ticker="AIR.PA")
-        assert items == []
+    items = await p.fetch(ticker="AIR.PA", provider_ticker="1rPAIR")
+    assert len(items) == 3
+
+    fake_network.routes.clear()
+    fake_network.get("boursorama.com/cours/actualites/1rPAIR/", httpx.Response(503, text=""))
+    items = await p.fetch(ticker="AIR.PA", provider_ticker="1rPAIR")
+    assert items == []

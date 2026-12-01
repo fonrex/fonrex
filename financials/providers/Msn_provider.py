@@ -20,6 +20,7 @@ percentages (``1.599`` for 1.60 %); they are declared in ``monitoring/units.py``
 import json
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from financials.models import FinancialMetrics
@@ -62,6 +63,72 @@ _ZERO_MEANS_MISSING = {"pe_ratio", "pb_ratio"}
 
 def api_key() -> str:
     return (os.environ.get(API_KEY_ENV_VAR) or "").strip() or DEFAULT_API_KEY
+
+
+# Yahoo suffix -> country of the listing in the autosuggest of Bing (``RT0EC``).
+SUFFIX_COUNTRIES = {
+    "PA": "FR",
+    "AS": "NL",
+    "BR": "BE",
+    "LS": "PT",
+    "IR": "IE",
+    "DE": "DE",
+    "F": "DE",
+    "L": "GB",
+    "MI": "IT",
+    "MC": "ES",
+    "HE": "FI",
+    "ST": "SE",
+    "CO": "DK",
+    "OL": "NO",
+    "VI": "AT",
+    "SW": "CH",
+    "TO": "CA",
+}
+# The identifier of a listing in a page URL of msn.com: ``.../fi-ae7bur?id=ae7bur``.
+_SEC_ID_IN_URL = re.compile(r"/fi-([A-Za-z0-9]+)(?:[/?#]|$)")
+
+
+def listing_query(ticker: str) -> tuple[str, Optional[str]]:
+    """The symbol sent to the autosuggest and the country its listing must have.
+
+    ``"AIR.PA"`` -> ``("AIR", "FR")``: the autosuggest knows symbols, not Yahoo
+    tickers (``MC.PA`` finds a French fund). A ticker without a known suffix has
+    no required country.
+    """
+    symbol, _, suffix = ticker.strip().upper().rpartition(".")
+    if symbol and suffix in SUFFIX_COUNTRIES:
+        return symbol, SUFFIX_COUNTRIES[suffix]
+    return ticker.strip().upper(), None
+
+
+def select_listing(stocks: Any, ticker: str) -> Optional[dict]:
+    """The autosuggest entry of the listing of ``ticker``, or ``None``: never a guess.
+
+    Only an entry whose symbol is the one asked is kept; a Yahoo suffix requires
+    the country of its place (``AIR.PA`` is Airbus in Paris, never AAR Corp in New
+    York), a bare ticker prefers a United States listing.
+    """
+    symbol, country = listing_query(ticker)
+    candidates = []
+    for raw in stocks if isinstance(stocks, list) else []:
+        item = _json_object(raw)
+        listed = (_text(item.get("RT00S")) or _text(item.get("OS001Index")) or "").upper()
+        if item.get("SecId") and listed == symbol:
+            candidates.append(item)
+    if country is not None:
+        candidates = [c for c in candidates if (_text(c.get("RT0EC")) or "").upper() == country]
+        return candidates[0] if candidates else None
+    us = [c for c in candidates if (_text(c.get("RT0EC")) or "").upper() == "US"]
+    return (us or candidates or [None])[0]
+
+
+def sec_id_from_url(url: Optional[str]) -> Optional[str]:
+    """The MSN identifier written in a page URL of msn.com, or ``None``."""
+    if not url or "msn.com/" not in url:
+        return None
+    match = _SEC_ID_IN_URL.search(url)
+    return match.group(1) if match else None
 
 
 class MsnProvider(BaseProvider):
@@ -175,6 +242,16 @@ class MsnProvider(BaseProvider):
 
 def _object(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _json_object(value: Any) -> dict:
+    """An entry of the autosuggest: a JSON object, sometimes written as a string."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    return _object(value)
 
 
 def _put(metrics: FinancialMetrics, field: str, value: Any) -> None:

@@ -1,0 +1,123 @@
+{
+  "subCards": [
+    {
+      "id": "AA2iibWA",
+      "type": "video",
+      "title": "How tariff disputes could affect Apple's iPhone production in Asia",
+      "abstract": "Examine the trade tensions, tariff disputes, and geopolitical shifts discussed around Apple's manufacturing in India, US-China relations, and India-China diplomacy. The video covers Foxconn, Pegatron, and Wistron production in India, Counterpoint Research figures, rupee-yuan settlement talk, and potential US-India trade friction.",
+      "url": "https://www.msn.com/en-us/news/other/how-tariff-disputes-could-affect-apple-s-iphone-production-in-asia/vi-AA2iibWA",
+      "locale": "en-us",
+      "publishedDateTime": "2026-11-26T14:46:04Z",
+      "provider": {
+        "id": "AA2grJMW",
+        "name": "Creative Inventions"
+      },
+      "images": [
+        {
+          "url": "https://th.bing.com/th?id=ORMS.726a3046fdba254a7966bd93503be14c&pid=Wdp",
+          "width": 1920,
+          "height": 1080
+        }
+      ],
+      "financeMetadata": {
+        "stocks": [
+          {
+            "stockId": "a1mou2",
+            "score": 80000098
+          },
+          {
+            "stockId": "anbr77",
+            "score": 60000100
+          }
+        ]
+      }
+    },
+    {
+      "id": "AA2ii4mL",
+      "type": "article",
+      "title": "Mark Cuban has a blunt warning for anyone investing in Apple or Google",
+      "abstract": "Mark Cuban warns Apple, Google, and Micron are trading like meme stocks as speculation fuels a market bubble, raising risks for investors chasing AI gains.",
+      "url": "https://www.msn.com/en-us/money/top-stocks/mark-cuban-has-a-blunt-warning-for-anyone-investing-in-apple-or-google/ar-AA2ii4mL",
+      "locale": "en-us",
+      "publishedDateTime": "2026-11-26T13:25:00Z",
+      "provider": {
+        "id": "AA1pkrT2",
+        "name": "FinanceBuzz Money"
+      },
+      "images": [
+        {
+          "url": "https://th.bing.com/th?id=ORMS.90bfdc061d64cf85d5e0a04345948b1c&pid=Wdp",
+          "width": 1200,
+          "height": 628
+        }
+      ],
+      "financeMetadata": {
+        "stocks": [
+          {
+            "stockId": "a1mou2",
+            "score": 80000098
+          },
+          {
+            "stockId": "a1u3p2",
+            "score": 80000098
+          },
+          {
+            "stockId": "a1y4oc",
+            "score": 60000100
+          }
+        ]
+      }
+    },
+    {
+      "id": "AA2hMQaH",
+      "type": "article",
+      "title": "UK tribunal confirms government order demanding access to Apple data",
+      "abstract": "By Michael Holden LONDON, Nov 19 (Reuters) - The British government has issued an order to bypass encryption to access customer data held by Apple, a London tribunal confirmed on Thursday, rejecting an argument that revealing its existence could damage national security. The government had said that it could not comment on the existence of the order, known as a technical capability notice,",
+      "url": "https://www.msn.com/en-us/news/other/uk-tribunal-confirms-government-order-demanding-access-to-apple-data/ar-AA2hMQaH",
+      "locale": "en-us",
+      "publishedDateTime": "2026-11-19T14:28:05Z",
+      "provider": {
+        "id": "AAf3a78",
+        "name": "Reuters"
+      },
+      "images": [
+        {
+          "url": "https://th.bing.com/th?id=ORMS.9783fe39096ae410c06bcaac1a03e401&pid=Wdp",
+          "width": 800,
+          "height": 562
+        }
+      ],
+      "financeMetadata": {
+        "stocks": [
+          {
+            "stockId": "a1mou2",
+            "score": 80000098
+          }
+        ]
+      }
+    },
+    {
+      "id": "AA2i2MVD",
+      "type": "video",
+      "title": "China built the world's factory - now Apple, Samsung, and other manufacturers are looking for alternatives",
+      "abstract": "China's economy once grew at approximately 10% annually, transforming the country into the world's manufacturing center, but the video examines why its traditional economic model is facing growing pressure from rising wages, an aging population, a property crisis, and Western trade restrictions. The analysis cites IMF projections made in 2025 suggesting China's growth could slow to approximately 4.2% in 2026 and potentially reach 3% annually by the 2030s without major reforms, while India was projected to grow at approximately 6.4% in 2025 and 2026. As companies including Apple, Samsung, Foxconn, and Micron expand manufacturing operations in India, the country is using government incentives, digital infrastructure, and its workforce of more than 500 million people to attract investment previously concentrated in China. However, India's manufacturing sector accounts for only about 13% of GDP, and infrastructure problems, inequality, and competition from Vietnam, Mexico, and Indonesia could limit its ability to replace China's industrial capacity. The video explores whether China's economic slowdown represents a historic opportunity for India or whether Beijing's established manufacturing networks and record trade surplus will allow it to maintain its global influence.",
+      "url": "https://www.msn.com/en-us/money/economy/china-built-the-world-s-factory-now-apple-samsung-and-other-manufacturers-are-looking-for-alternatives/vi-AA2i2MVD",
+      "locale": "en-us",
+      "publishedDateTime": "2026-11-30T20:42:10Z",
+      "provider": {
+        "id": "AA1s2qoO",
+        "name": "Economics Explained"
+      },
+      "images": [
+        {
+          "url": "https://th.bing.com/th?id=ORMS.460a7a4f9f8ad747a2b9912efa02d454&pid=Wdp",
+          "width": 1920,
+          "height": 1080
+        }
+      ],
+      "financeMetadata": {
+        "stocks": []
+      }
+    }
+  ]
+}

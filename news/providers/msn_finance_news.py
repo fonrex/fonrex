@@ -1,25 +1,50 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-MSNFinanceNewsProvider — news gathered by MSN Finance.
+MSNFinanceNewsProvider — the news of a share gathered by MSN Finance.
 
-MSN Finance gathers Reuters, AP News, Bloomberg and others.
-Internal JSON endpoint first, HTML as a fallback.
+The stock page of msn.com is a JavaScript application: its server-rendered HTML
+holds no article. In the browser, the news of a listing come from a JSON service,
+which answers a script directly:
+
+* the autosuggest of ``services.bingapis.com`` turns the symbol into the MSN
+  identifier of the listing (``a1mou2`` for Apple on the Nasdaq), chosen with
+  ``select_listing`` of ``Msn_provider`` (the place of the Yahoo suffix, never
+  another company of the same symbol); a ``provider_url`` of msn.com holding
+  ``/fi-<id>`` skips the search;
+* ``assets.msn.com/service/MSN/Feed/me`` gives the feed of that listing.
+
+When MSN has few stories on a listing, the feed is padded with general market
+stories: only the cards tagged with the identifier (``financeMetadata.stocks``)
+are kept. The ``apikey`` is the public key of the finance components, shared with
+``MsnProvider`` and replaced by ``MSN_FINANCE_API_KEY``.
 """
 
 import logging
-import re
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from bs4 import BeautifulSoup
-
-from financials.providers.base import BaseFinancialProvider
+from financials.providers.base import BaseFinancialProvider, ProviderSession
+from financials.providers.Msn_provider import (
+    MsnProvider,
+    api_key,
+    listing_query,
+    sec_id_from_url,
+    select_listing,
+)
 from schemas.news import RawNewsItem
 
 logger = logging.getLogger(__name__)
 
-_MSN_JSON_URL = "https://assets.msn.com/content/query/api/v1/query"
+FEED_URL = "https://assets.msn.com/service/MSN/Feed/me"
+MARKET = "en-us"
+# The feed answers at most this many cards a page.
+MAX_CARDS = 30
+_HEADERS = {
+    "Accept": "application/json",
+    "Origin": "https://www.msn.com",
+    "Referer": "https://www.msn.com/",
+}
 
 
 class MSNFinanceNewsProvider(BaseFinancialProvider):
@@ -34,138 +59,132 @@ class MSNFinanceNewsProvider(BaseFinancialProvider):
         limit: int = 20,
         **kwargs,
     ) -> List[RawNewsItem]:
-        symbol = ticker or isin
-        if not symbol:
+        sec_id = sec_id_from_url(provider_url)
+        if not sec_id and not ticker:
+            # The autosuggest does not know ISINs: nothing to search.
             return []
 
-        # First: internal JSON endpoint
-        items = await self._fetch_json(symbol, limit)
-        if not items:
-            items = await self._fetch_html(symbol, limit)
+        async with self._session(headers=self._get_headers(_HEADERS)) as client:
+            if not sec_id:
+                sec_id = await self._search_sec_id(client, ticker)
+                if not sec_id:
+                    return []
+            cards = await self._feed(client, sec_id, limit)
 
+        items: List[RawNewsItem] = []
+        for card in cards:
+            item = self._to_item(card, sec_id)
+            if item is not None:
+                items.append(item)
+            if len(items) >= limit:
+                break
         return items
 
-    # ── JSON endpoint ─────────────────────────────────────────────────────────
+    # ── MSN services ─────────────────────────────────────────────────────────
 
-    async def _fetch_json(self, ticker: str, limit: int) -> List[RawNewsItem]:
-        base_ticker = re.sub(r"\.[A-Z]+$", "", ticker.upper())
-        params = {
-            "timeOut": "1000",
-            "market": "en-us",
-            "query": f'{{"topic":"finance/stockquote/{base_ticker}"}}',
-            "apikey": "0QfOX3Vn51YCzitbLaRkTkVuZEHd3cZw",  # public MSN key
-        }
-        headers = self._get_headers(
-            {
-                "Accept": "application/json",
-                "Origin": "https://www.msn.com",
-                "Referer": "https://www.msn.com/",
-            }
+    async def _search_sec_id(self, client: ProviderSession, ticker: str) -> Optional[str]:
+        symbol, _country = listing_query(ticker)
+        response = await client.get(
+            MsnProvider.SEARCH_API, params={"query": symbol, "count": 10, "market": MARKET}
         )
+        if response.status_code != 200:
+            logger.debug("[msn_finance] autosuggest: HTTP %s for %s", response.status_code, ticker)
+            return None
+        data = _object(_json(response))
+        listing = select_listing(_object(data.get("data")).get("stocks"), ticker)
+        if listing is None:
+            logger.debug("[msn_finance] no listing of %s in the autosuggest", ticker)
+            return None
+        return str(listing["SecId"])
 
-        data = await self._get_json(_MSN_JSON_URL, headers=headers, params=params)
-        if not data:
+    async def _feed(self, client: ProviderSession, sec_id: str, limit: int) -> list:
+        params = {
+            "$top": str(min(max(limit, 10), MAX_CARDS)),
+            "DisableTypeSerialization": "true",
+            "apikey": api_key(),
+            "cm": MARKET,
+            "contentType": "article,video",
+            "entityids": sec_id,
+            "it": "web",
+            "ocid": "finance-data-feeds",
+            "query": "finance_stock",
+            "queryType": "myfeed",
+            "responseSchema": "cardview",
+            "scn": "ANON",
+            "timeOut": "3000",
+            "wrapodata": "false",
+        }
+        response = await client.get(FEED_URL, params=params)
+        if response.status_code != 200:
+            logger.debug("[msn_finance] feed: HTTP %s for %s", response.status_code, sec_id)
             return []
+        cards = _object(_json(response)).get("subCards")
+        return cards if isinstance(cards, list) else []
 
-        # Structure MSN : {"subCards": [{"title": ..., "url": ..., ...}]}
-        sub_cards = []
-        if isinstance(data, dict):
-            sub_cards = data.get("subCards") or data.get("value") or data.get("items") or []
+    # ── Cards ────────────────────────────────────────────────────────────────
 
-        items: List[RawNewsItem] = []
-        for card in sub_cards[:limit]:
-            if not isinstance(card, dict):
-                continue
-            title = card.get("title") or card.get("headline")
-            url = card.get("url") or card.get("link") or card.get("webUrl")
-            if not title or not url:
-                continue
-
-            published_at = self._parse_msn_date(
-                card.get("publishedDateTime") or card.get("datePublished")
-            )
-            items.append(
-                RawNewsItem(
-                    title=title,
-                    url=url,
-                    source=card.get("provider") or card.get("source"),
-                    published_at=published_at,
-                    image_url=self._extract_image(card),
-                    language="en",
-                    provider=self.name,
-                )
-            )
-
-        return items
-
-    # ── HTML fallback ─────────────────────────────────────────────────────────
-
-    async def _fetch_html(self, ticker: str, limit: int) -> List[RawNewsItem]:
-        base_ticker = re.sub(r"\.[A-Z]+$", "", ticker.upper())
-        url = f"https://www.msn.com/en-us/money/stockdetails/{base_ticker}"
-        headers = self._get_headers({"Accept-Language": "en-US,en;q=0.9"})
-
-        html = await self._get(url, headers=headers)
-        if not html:
-            return []
-
-        soup = BeautifulSoup(html, "html.parser")
-        items: List[RawNewsItem] = []
-
-        for container in soup.select("div.newsitem, article, div[data-t='story']")[:limit]:
-            link_tag = container.find("a", href=True)
-            if not link_tag:
-                continue
-
-            article_url = link_tag["href"]
-            if article_url.startswith("/"):
-                article_url = "https://www.msn.com" + article_url
-
-            title_tag = container.find(
-                ["h3", "h4", "span"], class_=re.compile(r"title|headline", re.I)
-            )
-            title = title_tag.get_text(strip=True) if title_tag else link_tag.get_text(strip=True)
-            if not title or len(title) < 5:
-                continue
-
-            time_tag = container.find("time")
-            published_at = None
-            if time_tag:
-                dt_attr = time_tag.get("datetime")
-                if dt_attr:
-                    try:
-                        published_at = datetime.fromisoformat(dt_attr.replace("Z", "+00:00"))
-                        if published_at.tzinfo is None:
-                            published_at = published_at.replace(tzinfo=timezone.utc)
-                    except ValueError:
-                        pass
-
-            items.append(
-                RawNewsItem(
-                    title=title,
-                    url=article_url,
-                    source="MSN Finance",
-                    published_at=published_at,
-                    language="en",
-                    provider=self.name,
-                )
-            )
-
-        return items
-
-    # ── helpers ───────────────────────────────────────────────────────────────
+    def _to_item(self, card: Any, sec_id: str) -> Optional[RawNewsItem]:
+        """A card of the feed, or ``None`` when it is not about the listing."""
+        if not isinstance(card, dict) or not _tags(card, sec_id):
+            return None
+        title = _text(card.get("title"))
+        url = _text(card.get("url"))
+        if not title or not url:
+            return None
+        provider = card.get("provider")
+        source = _text(provider.get("name")) if isinstance(provider, dict) else _text(provider)
+        locale = _text(card.get("locale")) or MARKET
+        return RawNewsItem(
+            title=title,
+            url=url,
+            summary=_text(card.get("abstract")),
+            source=source,
+            published_at=self._parse_msn_date(card.get("publishedDateTime")),
+            image_url=self._extract_image(card),
+            language=locale.split("-")[0].lower(),
+            provider=self.name,
+        )
 
     def _parse_msn_date(self, date_str: Optional[str]) -> Optional[datetime]:
         if not date_str:
             return None
         try:
-            return datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
+            parsed = datetime.fromisoformat(str(date_str).replace("Z", "+00:00"))
+        except ValueError:
             return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
 
     def _extract_image(self, card: dict) -> Optional[str]:
-        # Try various MSN image fields
-        image = card.get("imageUrl") or card.get("image") or card.get("thumbnail")
-        if isinstance(image, dict):
-            return image.get("url") or image.get("imageUrl")
-        return image if isinstance(image, str) else None
+        images = card.get("images")
+        if isinstance(images, list):
+            for image in images:
+                if isinstance(image, dict) and _text(image.get("url")):
+                    return _text(image.get("url"))
+        return None
+
+
+def _tags(card: dict, sec_id: str) -> bool:
+    """Tell whether a card is tagged with the MSN identifier of the listing."""
+    stocks = _object(card.get("financeMetadata")).get("stocks")
+    return any(
+        isinstance(stock, dict) and stock.get("stockId") == sec_id
+        for stock in (stocks if isinstance(stocks, list) else [])
+    )
+
+
+def _json(response: Any) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _object(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value: Any) -> Optional[str]:
+    text = str(value).strip() if value is not None else ""
+    return text or None

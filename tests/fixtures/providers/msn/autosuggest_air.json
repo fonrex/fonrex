@@ -1,0 +1,12 @@
+{
+  "data": {
+    "stocks": [
+      "{\"SecId\": \"a1n6z2\", \"RT00S\": \"AIR\", \"OS001Index\": \"air\", \"RT0EC\": \"US\", \"AC040\": \"NYSE\", \"OS01W\": \"AAR CORP.\", \"RT00T\": \"1\", \"LS01Z\": \"XNYS\"}",
+      "{\"SecId\": \"a1qqbh\", \"RT00S\": \"DAL\", \"OS001Index\": \"dal\", \"RT0EC\": \"US\", \"AC040\": \"NYSE\", \"OS01W\": \"Delta Air Lines, Inc.\", \"RT00T\": \"1\", \"LS01Z\": \"XNYS\"}",
+      "{\"SecId\": \"ae7bur\", \"RT00S\": \"AIR\", \"OS001Index\": \"air\", \"RT0EC\": \"FR\", \"AC040\": \"Paris\", \"OS01W\": \"Airbus SE\", \"RT00T\": \"1\", \"LS01Z\": \"XPAR\"}",
+      "{\"SecId\": \"afqia2\", \"RT00S\": \"AIR\", \"OS001Index\": \"air\", \"RT0EC\": \"DE\", \"AC040\": \"Xetra\", \"OS01W\": \"Airbus SE\", \"RT00T\": \"1\", \"LS01Z\": \"XETR\"}",
+      "{\"SecId\": \"af46pr\", \"RT00S\": \"AIR\", \"OS001Index\": \"air\", \"RT0EC\": \"DE\", \"AC040\": \"Germany\", \"OS01W\": \"Airbus SE\", \"RT00T\": \"1\", \"LS01Z\": \"XFRA\"}",
+      "{\"SecId\": \"amfqvh\", \"RT00S\": \"AIR\", \"OS001Index\": \"air\", \"RT0EC\": \"ES\", \"AC040\": \"Madrid\", \"OS01W\": \"Airbus SE\", \"RT00T\": \"1\", \"LS01Z\": \"BMEX\"}"
+    ]
+  }
+}

@@ -99,6 +99,11 @@
    "concept": "ifrs-full:ProfitLoss",
    "period": "2020-01-01T00:00:00/2021-01-01T00:00:00",
    "value": "42138000000"
+  },
+  {
+   "concept": "ifrs-full:CurrentTradeReceivables",
+   "period": "2021-01-01T00:00:00",
+   "value": "27734000000"
   }
  ],
  "549300DAQ1CVT6CXN342-2026-06-30-ESEF-DK-0": [
@@ -106,11 +111,6 @@
    "concept": "ifrs-full:Revenue",
    "period": "2026-01-01T00:00:00/2026-07-01T00:00:00",
    "value": "175311000000.0"
-  },
-  {
-   "concept": "ifrs-full:CurrentTradeReceivables",
-   "period": "2026-07-01T00:00:00",
-   "value": "88949000000.0"
   }
  ]
 }

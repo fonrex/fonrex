@@ -30,7 +30,13 @@ from financials.esef_statements import (
     report_end_of,
 )
 from financials.providers.esef import parse_filings, parse_xbrl_json
-from financials.xbrl_mapping import COLUMNS_BY_NAME, IFRS, FactRow, annual_statements
+from financials.xbrl_mapping import (
+    COLUMNS_BY_NAME,
+    IFRS,
+    MAPPED_CONCEPTS,
+    FactRow,
+    annual_statements,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "esef"
 TOTAL = "529900S21EQ1BO4ESM68"
@@ -154,35 +160,46 @@ class TestMapping:
         assert ifrs == concepts
 
 
+def rows_of_real_filing(path: Path, lei: str) -> list[FactRow]:
+    """Every fact of a real filing kept in the fixtures, as a row of the mapping.
+
+    The true period of the filing (``report_end``) stands for its date of filing.
+    """
+    report = parse_xbrl_json(path.read_text(encoding="utf-8"), lei, path.stem)
+    end = report_end_of(report)
+    return [
+        FactRow(
+            lei,
+            fact.prefix,
+            fact.name,
+            fact.unit,
+            fact.period_end,
+            fact.duration_days,
+            fact.period_start,
+            fact.value,
+            path.stem,
+            ESEF_FORM,
+            None,
+            None,
+            end,
+            None,
+        )
+        for fact in report.facts
+    ]
+
+
 def years_of_real_filings(lei: str) -> dict:
     """The fiscal years of the two real filings of a company kept in the fixtures.
 
-    The facts are read as ``EsefStatements`` stores them: the true period of the
-    filing (``report_end``) stands for its date of filing.
+    The facts are read as ``EsefStatements.stored_rows`` gives them: the concepts Fonrex
+    reads, for a fiscal year or at a date, never a half-year or a quarter.
     """
-    rows = []
-    for path in sorted(FIXTURES.glob(f"{lei}-*-ESEF-*.json")):
-        report = parse_xbrl_json(path.read_text(encoding="utf-8"), lei, path.stem)
-        end = report_end_of(report)
-        rows += [
-            FactRow(
-                lei,
-                fact.prefix,
-                fact.name,
-                fact.unit,
-                fact.period_end,
-                fact.duration_days,
-                fact.period_start,
-                fact.value,
-                path.stem,
-                ESEF_FORM,
-                None,
-                None,
-                end,
-                None,
-            )
-            for fact in report.facts
-        ]
+    rows = [
+        row
+        for path in sorted(FIXTURES.glob(f"{lei}-*-ESEF-*.json"))
+        for row in rows_of_real_filing(path, lei)
+        if is_annual(row.duration_days) and (row.taxonomy, row.concept) in MAPPED_CONCEPTS
+    ]
     return {year.period_end: year for year in annual_statements(rows)}
 
 
@@ -332,13 +349,19 @@ class TestIfrsConceptsOfExistingColumns:
         ("lei", "end", "value"),
         [
             (TOTAL, date(2025, 12, 31), "18559000000"),
-            (NOVO, date(2026, 6, 30), "88949000000"),
+            (NOVO, date(2020, 12, 31), "27734000000"),
             (AIRBUS, date(2025, 12, 31), "5454000000"),
         ],
     )
     def test_the_trade_receivables(self, lei, end, value):
         figure = years_of_real_filings(lei)[end].figures["accounts_receivable"]
         assert (figure.concept, figure.value) == ("CurrentTradeReceivables", Decimal(value))
+
+    def test_a_half_year_is_never_a_fiscal_year(self):
+        # Every fact of the half-year report of Novo Nordisk, unfiltered: its revenue
+        # covers 91 and 181 days, so no fiscal year ends at 2026-06-30 nor 2025-06-30.
+        path = FIXTURES / f"{NOVO}-2026-06-30-ESEF-DK-0.json"
+        assert annual_statements(rows_of_real_filing(path, NOVO)) == []
 
     def test_the_trade_and_other_receivables_without_the_trade_ones(self):
         figure = years_of_real_filings(PERNOD)[date(2025, 6, 30)].figures["accounts_receivable"]

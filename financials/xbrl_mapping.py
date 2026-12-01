@@ -520,8 +520,12 @@ def _unit_for(column: Column, currency: str) -> str:
 
 
 def annual_statements(rows: Iterable[FactRow]) -> list[FiscalYear]:
-    """The fiscal years of a company, most recent first, from its stored facts."""
-    rows = list(rows)
+    """The fiscal years of a company, most recent first, from its stored facts.
+
+    Only the balances and the fiscal years are read: a half-year or a quarter given by
+    mistake never becomes a fiscal year of its own.
+    """
+    rows = [row for row in rows if row.duration_days == 0 or _is_fiscal_year(row.duration_days)]
     currency = reporting_currency(rows)
     if currency is None:
         return []

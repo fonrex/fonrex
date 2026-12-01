@@ -1303,7 +1303,11 @@ class TestZoneBourseNewsProvider:
         assert remembered == [(ZB_AIRBUS, "ticker_search")]
 
     async def test_an_etf_found_by_the_search_has_no_news_page(self, fake_network):
-        fake_network.post(ZB_SEARCH, _zb_search("/cours/etf/ISHARES-CORE-MSCI-WORLD-U-37506791/"))
+        fake_network.post(
+            ZB_SEARCH,
+            httpx.Response(200, json={"error": False, "data": ""}),
+            _gf_ok(_gf_fixture("search/zonebourse_etf_isin.json")),
+        )
         remembered = []
 
         items = await self._provider().fetch(
@@ -1318,7 +1322,8 @@ class TestZoneBourseNewsProvider:
 
         assert await self._provider().fetch(ticker="ZZZZ", isin="FR0000000000") == []
         assert fake_network.calls("/cours/") == 0
-        assert fake_network.calls(ZB_SEARCH) == 2
+        # The ISIN among the companies, then among every instrument, then the ticker.
+        assert fake_network.calls(ZB_SEARCH) == 3
 
     async def test_a_url_of_another_host_is_never_requested(self, fake_network):
         items = await self._provider().fetch(

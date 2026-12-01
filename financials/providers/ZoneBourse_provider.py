@@ -301,15 +301,36 @@ class ZoneBourseProvider(BaseProvider):
         return url
 
     async def _search_symbol(self, client: ProviderSession, symbol: str) -> Optional[str]:
-        """Searches for the symbol/ISIN via ``/async/search/quick`` and selects the profile URL."""
+        """Searches for the symbol/ISIN via ``/async/search/quick`` and selects the profile URL.
+
+        The search is limited to companies (``type=company``). An ISIN it does not
+        find is searched again among every kind of instrument (``type=""``, where
+        ZoneBourse lists its ETFs), and only a share or ETF page is taken from that
+        answer, never a derivative or an index.
+        """
+        html_content = await self._quick_search(client, symbol, "company")
+        full_url = self.select_url(html_content, symbol) if html_content else None
+        if full_url is None and _ISIN.fullmatch(symbol.strip().upper()):
+            html_content = await self._quick_search(client, symbol, "")
+            full_url = self._first_quote_page(html_content) if html_content else None
+        if full_url:
+            logger.info(f"Found URL for {symbol}: {full_url}")
+            return full_url
+        logger.warning(f"No matching symbol found in search results for {symbol}")
+        return None
+
+    async def _quick_search(
+        self, client: ProviderSession, symbol: str, search_type: str
+    ) -> Optional[str]:
+        """The HTML fragment the quick search answers, or ``None``."""
         url = f"{self.BASE_URL}/async/search/quick"
         payload = {
             "search": _search_term(symbol),
-            "type": "company",
+            "type": search_type,
         }
 
         try:
-            logger.debug(f"Searching for {symbol} via POST {url}")
+            logger.debug(f"Searching for {symbol} via POST {url} (type={search_type!r})")
             response = await client.post(url, data=payload, headers=SEARCH_HEADERS)
 
             if response.status_code != 200:
@@ -325,18 +346,20 @@ class ZoneBourseProvider(BaseProvider):
             if not html_content:
                 logger.warning("No HTML content in search response")
                 return None
-
-            full_url = self.select_url(html_content, symbol)
-            if full_url:
-                logger.info(f"Found URL for {symbol}: {full_url}")
-                return full_url
-
-            logger.warning(f"No matching symbol found in search results for {symbol}")
-            return None
+            return html_content
 
         except Exception as e:
             logger.error(f"Error searching symbol {symbol}: {e}")
             return None
+
+    @classmethod
+    def _first_quote_page(cls, html_content: str) -> Optional[str]:
+        """The first share or ETF page of a search answer (``/cours/action/``, ``/cours/etf/``)."""
+        for node in HTMLParser(html_content).css("tr[data-href]"):
+            page = cls.quote_page_url(node.attributes.get("data-href"))
+            if page:
+                return page
+        return None
 
     @classmethod
     def select_url(cls, html_content: str, identifier: str) -> Optional[str]:

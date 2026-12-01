@@ -311,6 +311,7 @@ class TestZoneBourse:
         fake_network.post(
             self.SEARCH,
             ok_json({"error": False, "data": "<table></table>"}),
+            ok_json({"error": False, "data": "<table></table>"}),
             ok_json({"error": False, "data": search_rows}),
         )
         fake_network.get(
@@ -320,14 +321,52 @@ class TestZoneBourse:
 
         metrics = await ZoneBourseProvider().get_financials("SAN.MC", isin="ES0113900J37")
 
-        assert [r.content.decode() for r in fake_network.requests[:2]] == [
+        # An ISIN the companies do not hold is searched again among every instrument.
+        assert [r.content.decode() for r in fake_network.requests[:3]] == [
             "search=ES0113900J37&type=company",
+            "search=ES0113900J37&type=",
             "search=SAN&type=company",
         ]
         assert (
             metrics.provider_url
             == "https://www.zonebourse.com/cours/action/BANCO-SANTANDER-S-A-69308/"
         )
+
+    async def test_an_etf_is_found_by_its_isin_among_every_instrument(self, fake_network):
+        fake_network.post(
+            self.SEARCH,
+            ok_json({"error": False, "data": "<table></table>"}),
+            ok(fixture("search/zonebourse_etf_isin.json")),
+        )
+        provider = ZoneBourseProvider()
+
+        async with provider._session() as client:
+            found = await provider.resolve_page_url(client, isin="IE00B4L5Y983")
+            for_news = await provider.resolve_page_url(
+                client, isin="IE00B4L5Y983", equities_only=True
+            )
+
+        assert found == (
+            "https://www.zonebourse.com/cours/etf/ISHARES-CORE-MSCI-WORLD-U-37506791/",
+            "isin_search",
+        )
+        # ZoneBourse has no news tab for an ETF.
+        assert for_news == (None, None)
+        assert [r.content.decode() for r in fake_network.requests[:2]] == [
+            "search=IE00B4L5Y983&type=company",
+            "search=IE00B4L5Y983&type=",
+        ]
+
+    def test_only_share_and_etf_pages_are_taken_among_every_instrument(self):
+        rows = (
+            '<tr data-href="/cours/indice/CAC-40-4941/"></tr>'
+            '<tr data-href="/cours/etf/AMUNDI-CAC-40-1234/cotations/55/"></tr>'
+        )
+
+        assert ZoneBourseProvider._first_quote_page(f"<table>{rows}</table>") == (
+            "https://www.zonebourse.com/cours/etf/AMUNDI-CAC-40-1234/"
+        )
+        assert ZoneBourseProvider._first_quote_page(f"<table>{rows[:45]}</table>") is None
 
     @pytest.mark.parametrize(
         ("ticker", "expected_url"),

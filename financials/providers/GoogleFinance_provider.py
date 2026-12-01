@@ -15,6 +15,9 @@ from financials.providers.base import BaseProvider, ProviderSession
 
 logger = logging.getLogger(__name__)
 
+# Title of the generic page served for an unknown SYMBOL:EXCHANGE.
+GENERIC_TITLE = re.compile(r"<title[^>]*>\s*Google Finance\s*</title>", re.IGNORECASE)
+
 # List of modern User-Agents for rotation
 USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -46,6 +49,8 @@ class GoogleFinanceProvider(BaseProvider):
     ISIN_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
     # Over-the-counter places: kept only when an ISIN has no listing on a regulated market.
     OTC_EXCHANGES = frozenset({"OTC", "OTCMKTS", "PINK"})
+    # Google codes of the US exchanges, where a bare ticker such as IBM is listed.
+    US_EXCHANGES = frozenset({"NYSE", "NASDAQ", "NYSEARCA", "NYSEAMERICAN", "BATS", "OTCMKTS"})
 
     # Yahoo suffix to Google Exchange mapping
     # Sourced from legacy ToolsBox.py and GoogleFinance.py
@@ -284,7 +289,16 @@ class GoogleFinanceProvider(BaseProvider):
     async def _search_by_isin(self, client: ProviderSession, isin: str) -> Optional[str]:
         """Resolve an ISIN to the SYMBOL:EXCHANGE of its listing (e.g. 'ACA:EPA')."""
         isin = isin.strip().upper()
-        request = json.dumps([[[self.SEARCH_RPC_ID, json.dumps([isin, None, 1]), None, "generic"]]])
+        return self._pick_listing(await self.search_listings(client, isin) or [], isin)
+
+    @classmethod
+    async def search_listings(cls, client: ProviderSession, query: str) -> Optional[list[dict]]:
+        """Listings the search service of the site gives for a ticker or an ISIN.
+
+        One light request (a few kB) instead of quote pages of more than a megabyte.
+        None when the search is refused or fails, [] when it finds nothing.
+        """
+        request = json.dumps([[[cls.SEARCH_RPC_ID, json.dumps([query, None, 1]), None, "generic"]]])
 
         def headers() -> dict:
             return {
@@ -293,16 +307,16 @@ class GoogleFinanceProvider(BaseProvider):
             }
 
         try:
-            response = await client.post(self.SEARCH_URL, headers=headers, data={"f.req": request})
+            response = await client.post(cls.SEARCH_URL, headers=headers, data={"f.req": request})
         except Exception as e:
-            logger.warning(f"Network error searching ISIN {isin} on Google Finance: {e}")
+            logger.warning(f"Network error searching {query} on Google Finance: {e}")
             return None
 
         if response.status_code != 200:
-            logger.warning(f"Error {response.status_code} searching ISIN {isin} on Google Finance")
+            logger.warning(f"Error {response.status_code} searching {query} on Google Finance")
             return None
 
-        return self._pick_listing(self._parse_search_listings(response.text), isin)
+        return cls._parse_search_listings(response.text)
 
     @classmethod
     def _parse_search_listings(cls, text: str) -> list[dict]:
@@ -366,29 +380,37 @@ class GoogleFinanceProvider(BaseProvider):
         chosen = next((item for item in candidates if item["country"] == country), candidates[0])
         return f"{chosen['symbol']}:{chosen['exchange']}"
 
+    @classmethod
+    def pick_us_listing(cls, listings: list[dict], symbol: str) -> Optional[str]:
+        """The listing of a bare US ticker: the same symbol on a US exchange.
+
+        A search for "IBM" also gives the depositary receipt IBM06:BKK, the German
+        listing IBM:FRA and ETFs whose symbol starts with IBM: none of them is IBM.
+        """
+        symbol = symbol.strip().upper()
+        for item in listings:
+            if item["symbol"].upper() == symbol and item["exchange"].upper() in cls.US_EXCHANGES:
+                return f"{item['symbol']}:{item['exchange']}"
+        return None
+
+    @staticmethod
+    def is_not_found_page(html: str) -> bool:
+        """Tell whether Google answered with its "no such quote" page.
+
+        An unknown SYMBOL:EXCHANGE is answered with HTTP 200: either a search page
+        ("did not match any finance results", "couldn't find any match") or the
+        generic home page, whose title is just "Google Finance". A real quote page
+        is titled "<Company> (<TICKER>) Stock Price & News - Google Finance".
+        """
+        if "match any finance results" in html or "couldn't find any match" in html:
+            return True
+        return bool(GENERIC_TITLE.search(html))
+
     async def _fetch_page(self, client: ProviderSession, url: str) -> Optional[HTMLParser]:
         """Fetches the page content and returns a parser."""
         response = await self._fetch_with_retry(client, url)
-        if response:
-            # Check for Soft 404
-            # Google Finance usually says "Your search - ... - did not match any finance results."
-            # or in French "Votre recherche ... ne correspond à aucun résultat financier."
-            # We should check for English and maybe generic structure?
-            # "did not match any finance results" seems robust for en-US requests.
-            # "match any finance results" covers it.
-            # Also "couldn't find any match"
-            if (
-                "match any finance results" in response.text
-                or "couldn't find any match" in response.text
-            ):
-                return None
-            parser = HTMLParser(response.text)
-            # An unknown SYMBOL:EXCHANGE is answered with HTTP 200 and the generic
-            # home page, whose title is just "Google Finance".
-            title = parser.css_first("title")
-            if title and title.text(strip=True) == "Google Finance":
-                return None
-            return parser
+        if response and not self.is_not_found_page(response.text):
+            return HTMLParser(response.text)
         return None
 
     async def _fetch_with_retry(

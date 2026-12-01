@@ -111,11 +111,13 @@ class NewsService:
             if cached:
                 return NewsResponse(**{**cached, "cached": True})
 
-        # 2. Resolve the asset
+        # 2. Resolve the asset, and the exchange of its listing for this ticker
         asset = await self._resolve_asset(ticker)
+        exchange: Optional[str] = None
         if asset:
             asset_id = asset_id or asset.id
             isin = asset.isin
+            exchange = await self._listing_exchange(asset, ticker)
         else:
             isin = None
 
@@ -125,7 +127,7 @@ class NewsService:
             mappings = await self._get_provider_mappings(asset_id)
 
         # 4. Call every provider at once
-        raw_items = await self._fetch_from_all_providers(ticker, mappings, limit * 2)
+        raw_items = await self._fetch_from_all_providers(ticker, mappings, limit * 2, isin, exchange)
 
         # 5. Filter by language when asked
         if language:
@@ -225,17 +227,26 @@ class NewsService:
         ticker: str,
         mappings: Dict,
         limit: int,
+        isin: Optional[str] = None,
+        exchange: Optional[str] = None,
     ) -> List[RawNewsItem]:
         """
         Call every provider at once with asyncio.gather.
+
+        A provider finds its stored mapping under ``mapping_key`` when the mappings
+        name its site differently from the provider (``GoogleFinance`` for
+        ``google_finance``), else under its ``name``.
         """
         tasks = []
         for provider in self._providers:
-            mapping_info = mappings.get(provider.name, {})
+            key = getattr(provider, "mapping_key", provider.name).lower()
+            mapping_info = mappings.get(key, {})
             tasks.append(
                 self._safe_fetch(
                     provider,
                     ticker=ticker,
+                    isin=isin,
+                    exchange=exchange,
                     provider_url=mapping_info.get("url"),
                     provider_ticker=mapping_info.get("ticker"),
                     limit=limit,
@@ -462,6 +473,32 @@ class NewsService:
         except Exception as exc:
             logger.warning("[NewsService] _resolve_asset(%s) error: %s", ticker, exc)
             return None
+
+    async def _listing_exchange(self, asset: Asset, ticker: str) -> Optional[str]:
+        """Exchange of the listing the ticker names (``NYQ`` for IBM), else of the asset.
+
+        The listing is looked up like in ``_resolve_asset``: ``AIR.PA`` only takes
+        the bare ``AIR`` listed in Paris.
+        """
+        try:
+            async with self._session() as db:
+                for lookup in ticker_lookups(ticker):
+                    stmt = (
+                        select(AssetListing.exchange)
+                        .where(AssetListing.asset_id == asset.id)
+                        .where(AssetListing.ticker == lookup.symbol)
+                        .where(AssetListing.is_active == True)  # noqa: E712
+                        .limit(1)
+                    )
+                    if lookup.place is not None:
+                        stmt = stmt.where(listing_on(lookup.place))
+                    exchange = (await db.execute(stmt)).scalars().first()
+                    if isinstance(exchange, str) and exchange.strip():
+                        return exchange.strip()
+        except Exception as exc:
+            logger.warning("[NewsService] _listing_exchange(%s) error: %s", ticker, exc)
+        fallback = getattr(asset, "exchange", None)
+        return fallback.strip() if isinstance(fallback, str) and fallback.strip() else None
 
     async def _get_provider_mappings(self, asset_id: int) -> Dict:
         """

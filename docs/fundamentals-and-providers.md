@@ -169,14 +169,16 @@ The articles are written to `news_articles` only when the ticker is known to the
 
 ### Provider Mappings
 
-The `NewsService` loads the active mappings of the instrument and hands each provider the one whose `provider_name`, in lower case, equals the name of the news provider. Three providers read it: ZoneBourse (`zonebourse`), Boursorama (`boursorama`) and Investing.com (`investing_com`). The first two share the mapping of the fundamental provider of the same name; Investing.com needs a mapping named `investing_com` — the `Investing` mapping of the fundamentals is not read — and returns nothing without it. The four other providers build their request from the ticker alone (exchange suffix, etc.).
+The `NewsService` loads the active mappings of the instrument and hands each provider the one whose `provider_name`, in lower case, equals the `mapping_key` of the news provider, or its name when it has none. Four providers read it: ZoneBourse (`zonebourse`), Boursorama (`boursorama`), Google Finance (`mapping_key = "googlefinance"`, the `GoogleFinance` mapping created by the CSV import) and Investing.com (`investing_com`). The first three share the mapping of the fundamental provider of the same name; Investing.com needs a mapping named `investing_com` — the `Investing` mapping of the fundamentals is not read — and returns nothing without it. Every provider also receives the ISIN of the instrument and the exchange of the listing the ticker names (`AssetListing.exchange`, else `Asset.exchange`); the three other providers build their request from the ticker alone (exchange suffix, etc.).
+
+`GoogleFinanceNewsProvider` resolves the `SYMBOL:EXCHANGE` of the quote page in this order: the mapping URL (only `http(s)://(www.)google.com/finance/quote/SYMBOL:EXCHANGE`, any other URL is ignored without a request), a mapping ticker written `SYMBOL:EXCHANGE` or `EXCHANGE:SYMBOL`, the exchange of the listing (MIC, Yahoo or Google code: `NYQ` → `NYSE`, `NMS` → `NASDAQ`, `PCX` → `NYSEARCA`, `XPAR` → `EPA`…), the Yahoo suffix of the ticker (`.PA` → `EPA`, `.TO` → `TSE`, `.HK` → `HKG`; `BRK.B` is a share class), then the ISIN through the search service of the site (RPC `XB3kn`). A bare ticker left unresolved is tried on NASDAQ; only Google's "no such quote" page (HTTP 200, title `Google Finance`) leads to the search, which names its US exchange (NYSE, NYSEARCA, NYSEAMERICAN, BATS, OTCMKTS), or to NYSE when the search does not answer. A real quote page without news gives no article and no other request.
 
 ### News Providers
 
 | Provider | Source | Method | Language |
 | --- | --- | --- | --- |
 | `YFinanceNewsProvider` | Yahoo Finance | Native JSON `Ticker.get_news(count=limit)` via `run_sync()` (`content` shape of yfinance 1.8, old flat shape as fallback; articles without a URL are skipped); asked with the ticker as typed | `en` |
-| `GoogleFinanceNewsProvider` | Google Finance | HTML embedded JSON + BS4 fallback, relative dates | deduced from the ticker suffix |
+| `GoogleFinanceNewsProvider` | Google Finance | Server-rendered news cards of the quote page (`?hl=en`), found by structure (external link next to a publisher and date header), English relative dates | `en` |
 | `ZoneBourseNewsProvider` | ZoneBourse | HTML BeautifulSoup, FR dates | `fr` |
 | `BoursoramaNewsProvider` | Boursorama | HTML BeautifulSoup, `<time datetime>` ISO | `fr` |
 | `InvestingComNewsProvider` | Investing.com | browser-like headers, Cloudflare challenge detection, `-news` slug | `en` |

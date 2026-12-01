@@ -169,3 +169,33 @@ class TestNews:
     async def test_news_of_the_company_in_paris(self):
         _, Session = _catalogue(("XPAR", "EUR"))
         assert await self._asset(Session, "AIR.PA") == AIRBUS
+
+    async def _exchange(self, Session, ticker):
+        session = Session()
+        database = MagicMock()
+        database.execute = AsyncMock(side_effect=session.execute)
+        service = NewsService(db_session=database)
+        asset = await service._resolve_asset(ticker)
+        return await service._listing_exchange(asset, ticker)
+
+    async def test_news_providers_get_the_exchange_of_the_listing_in_paris(self):
+        _, Session = _catalogue(("XPAR", "EUR"))
+        assert await self._exchange(Session, "AIR.PA") == "XPAR"
+
+    async def test_news_providers_get_the_exchange_of_the_bare_ticker(self):
+        _, Session = _catalogue(("XPAR", "EUR"))
+        assert await self._exchange(Session, "AIR") == "NYSE"
+
+    async def test_without_listing_the_exchange_of_the_asset_is_given(self):
+        asset = Asset(id=99, ticker="ZZZ", exchange=" NYQ ")
+        _, Session = _catalogue()
+        session = Session()
+        database = MagicMock()
+        database.execute = AsyncMock(side_effect=session.execute)
+        assert await NewsService(db_session=database)._listing_exchange(asset, "ZZZ") == "NYQ"
+
+    async def test_a_database_error_gives_the_exchange_of_the_asset(self):
+        database = MagicMock()
+        database.execute = AsyncMock(side_effect=RuntimeError("database down"))
+        asset = Asset(id=99, ticker="ZZZ", exchange=None)
+        assert await NewsService(db_session=database)._listing_exchange(asset, "ZZZ") is None

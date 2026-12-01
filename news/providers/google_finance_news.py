@@ -3,269 +3,339 @@
 """
 GoogleFinanceNewsProvider — News aggregated by Google Finance.
 
-Google Finance aggregates articles from Reuters, Bloomberg, AP,
-Barron's, WSJ and others without a paywall.
+Google Finance (the "FinHubUi" application) renders the "News stories" of a quote
+page on the server: the cards are in the HTML document itself, no data request
+carries them. Each card is an external link (``target="_blank"``) next to a header
+holding the favicon of the publisher, its name and a relative date.
+
+The quote page is ``/finance/quote/SYMBOL:EXCHANGE``. The exchange is resolved,
+in order, from the stored mapping (URL or ``SYMBOL:EXCHANGE`` ticker), the exchange
+of the listing, the Yahoo suffix of the ticker, the ISIN (search service of the
+site), and for a bare US ticker NASDAQ then the search service.
 """
 
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from typing import List, Optional
+from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup
+from selectolax.parser import HTMLParser, Node
 
-from financials.providers.base import BaseFinancialProvider
+from database.ticker_suffix import PLACES
+from financials.providers.base import BaseFinancialProvider, ProviderSession
+from financials.providers.GoogleFinance_provider import GoogleFinanceProvider
 from schemas.news import RawNewsItem
 
 logger = logging.getLogger(__name__)
 
-# Mapping Yahoo suffix -> Google Finance exchange code
+# Yahoo suffix -> Google Finance exchange code.
 GOOGLE_EXCHANGE_MAP: dict = {
-    ".PA": "EPA",
-    ".AS": "AMS",
-    ".BR": "EBR",
-    ".DE": "ETR",
-    ".F": "FRA",
-    ".L": "LON",
-    ".MI": "BIT",
-    ".MC": "BME",
-    ".ST": "STO",
-    ".HE": "HEL",
-    ".SW": "SWX",
-    ".TO": "TSX",
-    ".AX": "ASX",
-    ".HK": "HKEX",
-    ".T": "TYO",
+    "PA": "EPA",
+    "AS": "AMS",
+    "BR": "EBR",
+    "LS": "ELI",
+    "DE": "ETR",
+    "F": "FRA",
+    "L": "LON",
+    "MI": "BIT",
+    "MC": "BME",
+    "ST": "STO",
+    "HE": "HEL",
+    "VI": "VIE",
+    "CO": "CPH",
+    "OL": "OSL",
+    "SW": "SWX",
+    "TO": "TSE",
+    "AX": "ASX",
+    "HK": "HKG",
+    "T": "TYO",
 }
 
-# Mapping suffix -> language
-SUFFIX_LANGUAGE_MAP: dict = {
-    ".PA": "fr",
-    ".AS": "nl",
-    ".BR": "fr",
-    ".DE": "de",
-    ".F": "de",
-    ".L": "en",
-    ".MI": "it",
-    ".MC": "es",
-    ".ST": "sv",
-    ".HE": "fi",
-    ".SW": "de",
-    ".TO": "en",
+# Exchange of a listing (MIC, Yahoo or Google code) -> Google Finance exchange code.
+# The codes of each suffixed place come from database/ticker_suffix.py.
+LISTING_EXCHANGE_TO_GOOGLE: dict = {
+    code: GOOGLE_EXCHANGE_MAP[suffix]
+    for suffix, place in PLACES.items()
+    if suffix in GOOGLE_EXCHANGE_MAP
+    for code in place.exchanges
 }
+LISTING_EXCHANGE_TO_GOOGLE.update(
+    {
+        **{code: "NYSE" for code in ("NYSE", "NYQ", "XNYS")},
+        **{code: "NASDAQ" for code in ("NASDAQ", "NMS", "NGM", "NCM", "NAS", "XNAS")},
+        **{code: "NYSEARCA" for code in ("NYSEARCA", "PCX", "ARCX", "ARCA")},
+        **{code: "NYSEAMERICAN" for code in ("NYSEAMERICAN", "ASE", "XASE", "AMEX")},
+        **{code: "BATS" for code in ("BATS", "BTS", "BZX")},
+        **{code: "OTCMKTS" for code in ("OTCMKTS", "OTC", "PNK", "PINK")},
+    }
+)
+
+# Hosts whose links are never news: Google itself and the reference sources of a page.
+_INTERNAL_HOSTS = ("google.", "gstatic.com", "googleapis.com", "youtube.com", "wikipedia.org")
+_QUOTE_PATH = re.compile(r"^/finance/quote/([A-Za-z0-9.\-_^]+):([A-Za-z0-9]+)/?$")
+_SYMBOL_EXCHANGE = re.compile(r"^[A-Za-z0-9.\-_^]+:[A-Za-z0-9]+$")
+
+_MONTHS = {
+    name: index
+    for index, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
+_UNITS = {
+    "minute": timedelta(minutes=1),
+    "min": timedelta(minutes=1),
+    "hour": timedelta(hours=1),
+    "heure": timedelta(hours=1),
+    "h": timedelta(hours=1),
+    "day": timedelta(days=1),
+    "jour": timedelta(days=1),
+    "week": timedelta(weeks=1),
+    "semaine": timedelta(weeks=1),
+    "month": timedelta(days=30),
+    "mois": timedelta(days=30),
+}
+_ENGLISH_AGO = re.compile(r"^(\d+|an?|one)\s+(minute|min|hour|day|week|month)s?\s+ago$")
+_FRENCH_AGO = re.compile(r"^il y a\s+(\d+|une?)\s+(minute|min|heure|h|jour|semaine|mois)s?$")
 
 
 class GoogleFinanceNewsProvider(BaseFinancialProvider):
     name = "google_finance"
+    # The stored mappings of this site are named "GoogleFinance" (import_assets.py).
+    mapping_key = "googlefinance"
     timeout = 10.0
-    BASE_URL = "https://www.google.com/finance/quote"
+    QUOTE_URL = "https://www.google.com/finance/quote/{quote}?hl=en"
 
     async def fetch(
         self,
         ticker: str = None,
         isin: str = None,
         provider_url: str = None,
+        provider_ticker: str = None,
+        exchange: str = None,
         limit: int = 20,
         **kwargs,
     ) -> List[RawNewsItem]:
-        symbol = ticker or isin
-        if not symbol:
+        async with self._session(headers=self._get_headers(self._english())) as client:
+            quote = self._known_quote(ticker, provider_url, provider_ticker, exchange)
+            if quote is None and isin and GoogleFinanceProvider._is_isin(isin):
+                isin = isin.strip().upper()
+                listings = await GoogleFinanceProvider.search_listings(client, isin)
+                quote = GoogleFinanceProvider._pick_listing(listings or [], isin)
+                if quote is None and not isin.startswith("US"):
+                    # A bare ticker of a non-US instrument must not be read as a US one.
+                    return []
+            if quote is None:
+                html = await self._us_page(client, ticker)
+            else:
+                html = await self._quote_page(client, quote)
+
+        if not html or GoogleFinanceProvider.is_not_found_page(html):
             return []
+        return self._parse_html(html)[:limit]
 
-        goog_symbol, exchange = self._resolve_google_symbol(symbol)
-        language = self._detect_language(symbol)
-        url = f"{self.BASE_URL}/{goog_symbol}:{exchange}"
-
-        headers = self._get_headers(
-            {
-                "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7"
-                if language == "fr"
-                else "en-US,en;q=0.9",
-            }
-        )
-
-        html = await self._get(url, headers=headers)
-        if not html:
-            return []
-
-        # JSON first, HTML as a fallback
-        items = self._parse_json(html, language)
-        if not items:
-            items = self._parse_html(html, language)
-
-        return items[:limit]
+    @staticmethod
+    def _english() -> dict:
+        # English dates ("3 hours ago") whatever the market: the articles are the same.
+        return {"Accept-Language": "en-US,en;q=0.9"}
 
     # ── symbol resolution ─────────────────────────────────────────────────────
 
-    def _resolve_google_symbol(self, ticker: str) -> Tuple[str, str]:
-        """Convertit un ticker Yahoo en (symbol, exchange) Google Finance."""
-        for suffix, exchange in GOOGLE_EXCHANGE_MAP.items():
-            if ticker.upper().endswith(suffix.upper()):
-                symbol = ticker[: -len(suffix)].upper()
-                return symbol, exchange
-        # US ticker — try NASDAQ by default
-        return ticker.upper(), "NASDAQ"
+    def _known_quote(
+        self,
+        ticker: Optional[str],
+        provider_url: Optional[str],
+        provider_ticker: Optional[str],
+        exchange: Optional[str],
+    ) -> Optional[str]:
+        """SYMBOL:EXCHANGE known without a request, or None."""
+        quote = self._quote_from_url(provider_url)
+        if quote:
+            return quote
+        if provider_ticker and _SYMBOL_EXCHANGE.match(provider_ticker.strip()):
+            # IBM:NYSE, or NYSE:IBM (the format of get_google_ticker).
+            return GoogleFinanceProvider()._normalize_ticker(provider_ticker.strip())
+        if not ticker:
+            return None
+        symbol, google_exchange = self._resolve_suffix(ticker)
+        if google_exchange is None and exchange:
+            google_exchange = LISTING_EXCHANGE_TO_GOOGLE.get(exchange.strip().upper())
+        return f"{symbol}:{google_exchange}" if google_exchange else None
 
-    def _detect_language(self, ticker: str) -> str:
-        ticker_upper = ticker.upper()
-        for suffix, lang in SUFFIX_LANGUAGE_MAP.items():
-            if ticker_upper.endswith(suffix.upper()):
-                return lang
-        return "en"
+    @staticmethod
+    def _quote_from_url(provider_url: Optional[str]) -> Optional[str]:
+        """SYMBOL:EXCHANGE of a Google Finance quote URL; any other URL is ignored."""
+        if not provider_url:
+            return None
+        try:
+            parts = urlsplit(provider_url.strip())
+        except ValueError:
+            return None
+        if parts.scheme not in ("http", "https") or parts.hostname not in (
+            "www.google.com",
+            "google.com",
+        ):
+            return None
+        if parts.port is not None or parts.username or parts.password:
+            return None
+        match = _QUOTE_PATH.match(parts.path)
+        return f"{match.group(1)}:{match.group(2)}" if match else None
 
-    # ── parsing JSON embedded ─────────────────────────────────────────────────
+    @staticmethod
+    def _resolve_suffix(ticker: str) -> tuple:
+        """(symbol, Google exchange) of a Yahoo ticker; the exchange is None without a known suffix.
 
-    def _parse_json(self, html: str, language: str) -> List[RawNewsItem]:
+        ``AIR.PA`` -> ("AIR", "EPA"). ``BRK.B`` keeps its share class: ("BRK.B", None).
         """
-        Try to read the news from the JSON blocks embedded in the page.
-        Google Finance encodes its data in JS arrays.
+        normalized = ticker.strip().upper()
+        symbol, dot, suffix = normalized.rpartition(".")
+        if dot and symbol and suffix in GOOGLE_EXCHANGE_MAP:
+            return symbol, GOOGLE_EXCHANGE_MAP[suffix]
+        return normalized, None
+
+    # ── requests ──────────────────────────────────────────────────────────────
+
+    async def _quote_page(self, client: ProviderSession, quote: str) -> Optional[str]:
+        response = await client.get(self.QUOTE_URL.format(quote=quote))
+        if response.status_code != 200:
+            logger.warning("[%s] %s → HTTP %d", self.name, quote, response.status_code)
+            return None
+        return response.text
+
+    async def _us_page(self, client: ProviderSession, ticker: Optional[str]) -> Optional[str]:
+        """Page of a bare ticker without exchange: NASDAQ, else the search service.
+
+        A real quote page without news stops here. Only Google's "no such quote"
+        page leads to the search, which names the US exchange of the symbol (NYSE,
+        NYSEARCA, BATS…); when the search does not answer, NYSE is tried.
         """
-        items: List[RawNewsItem] = []
-
-        # Pattern: arrays of objects {title, url, time, source}
-        # Google Finance news data is often in AF_initDataCallback scripts
-        pattern = re.compile(
-            r'\["([^"]{10,500})",\s*"(https?://[^"]+)",\s*"([^"]*)",\s*"([^"]*)"',
-            re.DOTALL,
-        )
-        for match in pattern.finditer(html):
-            title, url, source, time_str = match.groups()
-            if not url.startswith("http"):
-                continue
-            # Filter out false positives (CSS, JS, image links)
-            if any(ext in url for ext in (".css", ".js", ".png", ".jpg", ".svg")):
-                continue
-            published_at = self._parse_relative_date(time_str) if time_str else None
-            items.append(
-                RawNewsItem(
-                    title=title,
-                    url=url,
-                    source=source or None,
-                    published_at=published_at,
-                    language=language,
-                    provider=self.name,
-                )
-            )
-
-        return items
+        if not ticker:
+            return None
+        symbol = ticker.strip().upper()
+        html = await self._quote_page(client, f"{symbol}:NASDAQ")
+        if not html or not GoogleFinanceProvider.is_not_found_page(html):
+            return html
+        listings = await GoogleFinanceProvider.search_listings(client, symbol)
+        if listings is None:
+            # The search did not answer: NYSE holds most of the other US stocks.
+            return await self._quote_page(client, f"{symbol}:NYSE")
+        quote = GoogleFinanceProvider.pick_us_listing(listings, symbol)
+        # No US listing of this exact symbol: an unknown ticker stops here.
+        return await self._quote_page(client, quote) if quote else None
 
     # ── parsing HTML ──────────────────────────────────────────────────────────
 
-    def _parse_html(self, html: str, language: str) -> List[RawNewsItem]:
-        """Fallback: scrape the article blocks of the DOM."""
-        soup = BeautifulSoup(html, "html.parser")
+    def _parse_html(self, html: str) -> List[RawNewsItem]:
+        """News cards of a quote page, in the order of the page, without duplicates.
+
+        A card is anchored on its structure rather than on its obfuscated classes:
+        an external article link whose parent also holds a header with the
+        publisher (favicon ``img[alt]`` or name) and the date after a "·".
+        """
         items: List[RawNewsItem] = []
-
-        # Usual Google Finance selectors (may change)
-        for container in soup.select("div.yY3Lee, div.Yfwt5, div[data-article-id]"):
-            link_tag = container.find("a", href=True)
-            title_tag = container.find(
-                ["h3", "h4", "span", "div"], class_=re.compile(r"title|headline", re.I)
-            )
-            time_tag = container.find("time") or container.find(
-                class_=re.compile(r"time|date|ago", re.I)
-            )
-            source_tag = container.find(class_=re.compile(r"source|publisher", re.I))
-
-            if not link_tag:
+        seen: set = set()
+        for link in HTMLParser(html).css('a[href][target="_blank"]'):
+            url = (link.attributes.get("href") or "").strip()
+            if url in seen or not self._is_article_url(url):
                 continue
-
-            url = link_tag.get("href", "")
-            if url.startswith("/"):
-                url = "https://www.google.com" + url
-
-            title = title_tag.get_text(strip=True) if title_tag else link_tag.get_text(strip=True)
-            if not title or len(title) < 5:
+            header = self._card_header(link)
+            title = " ".join(link.text(separator=" ").split())
+            if header is None or len(title) < 5:
                 continue
-
-            time_str = time_tag.get_text(strip=True) if time_tag else ""
-            published_at = self._parse_relative_date(time_str) if time_str else None
-            source = source_tag.get_text(strip=True) if source_tag else None
-
+            seen.add(url)
+            source, date_text = self._read_header(header)
             items.append(
                 RawNewsItem(
                     title=title,
                     url=url,
                     source=source,
-                    published_at=published_at,
-                    language=language,
+                    published_at=self._parse_relative_date(date_text),
+                    language="en",
                     provider=self.name,
                 )
             )
-
         return items
+
+    @staticmethod
+    def _is_article_url(url: str) -> bool:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return False
+        host = (parts.hostname or "").lower()
+        if parts.scheme not in ("http", "https") or not host:
+            return False
+        if any(marker in host for marker in _INTERNAL_HOSTS):
+            return False
+        return parts.path not in ("", "/")
+
+    @staticmethod
+    def _card_header(link: Node) -> Optional[Node]:
+        """The header next to the link: the sibling holding a favicon or a "·"."""
+        parent = link.parent
+        for sibling in parent.iter() if parent is not None else ():
+            if sibling.mem_id == link.mem_id:
+                continue
+            if sibling.css_first('img[src*="faviconV2"]') is not None or "·" in sibling.text():
+                return sibling
+        return None
+
+    @staticmethod
+    def _read_header(header: Node) -> tuple:
+        """(publisher, date text) of a card header: "Benzinga · 13 hours ago"."""
+        texts = [text for text in (node.text(strip=True) for node in header.iter()) if text]
+        if "·" in texts:
+            dot = texts.index("·")
+            before, after = texts[:dot], texts[dot + 1 :]
+        else:
+            before, after = texts, []
+        source = before[0] if before else None
+        if source is None:
+            favicon = header.css_first("img[alt]")
+            alt = (favicon.attributes.get("alt") or "").strip() if favicon is not None else ""
+            source = alt or None
+        return source, (after[-1] if after else "")
 
     # ── date parsing ──────────────────────────────────────────────────────────
 
-    def _parse_relative_date(self, time_str: str) -> Optional[datetime]:
+    def _parse_relative_date(
+        self, time_str: str, now: Optional[datetime] = None
+    ) -> Optional[datetime]:
         """
-        Parse the relative dates of Google Finance into UTC datetimes.
+        Parse the dates of Google Finance into UTC datetimes.
 
-        "1 hour ago"    → now - 1h
-        "3 hours ago"   → now - 3h
-        "1 day ago"     → now - 1d
-        "2 days ago"    → now - 2d
-        "May 16"        → 2026-05-16
-        "Jan 15, 2025"  → 2025-01-15
+        "just now", "1 minute ago", "3 hours ago", "yesterday", "2 days ago",
+        "1 week ago", "2 months ago", "May 16" (the last May 16), "Jan 15, 2025",
+        and the French forms ("il y a 13 heures", "hier") should a page come in French.
         """
         if not time_str:
             return None
+        now = now or datetime.now(tz=timezone.utc)
+        s = " ".join(time_str.strip().lower().split())
 
-        now = datetime.now(tz=timezone.utc)
-        s = time_str.strip().lower()
+        if s in ("just now", "now", "à l'instant"):
+            return now
+        if s in ("yesterday", "hier"):
+            return now - timedelta(days=1)
 
-        # "X hour(s) ago"
-        m = re.match(r"(\d+)\s+hours?\s+ago", s)
-        if m:
-            return now - timedelta(hours=int(m.group(1)))
+        match = _ENGLISH_AGO.match(s) or _FRENCH_AGO.match(s)
+        if match:
+            count = int(match.group(1)) if match.group(1).isdigit() else 1
+            return now - count * _UNITS[match.group(2)]
 
-        # "X minute(s) ago"
-        m = re.match(r"(\d+)\s+minutes?\s+ago", s)
-        if m:
-            return now - timedelta(minutes=int(m.group(1)))
-
-        # "X day(s) ago"
-        m = re.match(r"(\d+)\s+days?\s+ago", s)
-        if m:
-            return now - timedelta(days=int(m.group(1)))
-
-        # "X week(s) ago"
-        m = re.match(r"(\d+)\s+weeks?\s+ago", s)
-        if m:
-            return now - timedelta(weeks=int(m.group(1)))
-
-        # "Jan 15, 2025" or "Jan 15 2025"
-        month_map = {
-            "jan": 1,
-            "feb": 2,
-            "mar": 3,
-            "apr": 4,
-            "may": 5,
-            "jun": 6,
-            "jul": 7,
-            "aug": 8,
-            "sep": 9,
-            "oct": 10,
-            "nov": 11,
-            "dec": 12,
-        }
-        m = re.match(r"([a-z]+)\s+(\d{1,2}),?\s*(\d{4})", s)
-        if m:
-            month = month_map.get(m.group(1)[:3])
-            if month:
-                try:
-                    return datetime(int(m.group(3)), month, int(m.group(2)), tzinfo=timezone.utc)
-                except ValueError:
-                    pass
-
-        # "May 16" (current year)
-        m = re.match(r"([a-z]+)\s+(\d{1,2})$", s)
-        if m:
-            month = month_map.get(m.group(1)[:3])
-            if month:
-                try:
-                    return datetime(now.year, month, int(m.group(2)), tzinfo=timezone.utc)
-                except ValueError:
-                    pass
-
-        return None
+        match = re.match(r"([a-z]+)\.?\s+(\d{1,2}),?\s*(\d{4})?$", s)
+        month = _MONTHS.get(match.group(1)[:3]) if match else None
+        if not match or not month:
+            return None
+        year = int(match.group(3)) if match.group(3) else now.year
+        try:
+            date = datetime(year, month, int(match.group(2)), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        if not match.group(3) and date > now:
+            # "Dec 30" read on January 2 is last year's.
+            try:
+                date = date.replace(year=year - 1)
+            except ValueError:
+                return None
+        return date

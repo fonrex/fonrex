@@ -358,6 +358,39 @@ class TestOutboundProxy:
         assert configured_proxy_url("WallStreetJournal") == "http://proxy.test:8888"
         assert configured_proxy_url("Boursorama") is None
 
+    @pytest.mark.parametrize(
+        ("named", "news_provider", "fundamentals_provider"),
+        [
+            ("Investing", "investing_com", "Investing"),
+            ("investing_com", "investing_com", "Investing"),
+            ("Msn", "msn_finance", "Msn"),
+            ("msn_finance", "msn_finance", "Msn"),
+            ("GoogleFinance", "google_finance", "GoogleFinance"),
+            ("google_finance", "google_finance", "GoogleFinance"),
+        ],
+    )
+    def test_one_name_selects_both_providers_of_a_site(
+        self, clean_proxy_env, named, news_provider, fundamentals_provider
+    ):
+        clean_proxy_env.setenv("FONREX_PROXY_URL", "http://proxy.test:8888")
+        clean_proxy_env.setenv("FONREX_PROXY_PROVIDERS", named)
+
+        assert configured_proxy_url(news_provider) == "http://proxy.test:8888"
+        assert configured_proxy_url(fundamentals_provider) == "http://proxy.test:8888"
+        assert configured_proxy_url("zonebourse") is None
+        assert configured_proxy_url("marketwatch") is None
+
+    def test_news_providers_follow_the_names_of_their_site(self, clean_proxy_env):
+        from news.providers.investing_news import InvestingComNewsProvider
+        from news.providers.marketwatch_news import MarketWatchNewsProvider
+        from news.providers.msn_finance_news import MSNFinanceNewsProvider
+
+        clean_proxy_env.setenv("FONREX_PROXY_URL", "http://proxy.test:8888")
+        clean_proxy_env.setenv("FONREX_PROXY_PROVIDERS", "Investing,Marketwatch,Msn")
+
+        for provider in (InvestingComNewsProvider, MarketWatchNewsProvider, MSNFinanceNewsProvider):
+            assert configured_proxy_url(provider.provider_key()) == "http://proxy.test:8888"
+
     def test_provider_list_without_proxy_changes_nothing(self, clean_proxy_env):
         clean_proxy_env.setenv("FONREX_PROXY_PROVIDERS", "Investing")
 

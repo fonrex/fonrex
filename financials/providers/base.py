@@ -51,6 +51,24 @@ _LIMITERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[type, async
 HeadersArg = Union[dict, Callable[[], dict], None]
 
 
+# Names of one website: the fundamentals provider and the news provider of a site
+# are selected together by FONREX_PROXY_PROVIDERS, whichever of the two is named.
+_SAME_SITE_NAMES = (
+    frozenset({"investing", "investing_com"}),
+    frozenset({"msn", "msn_finance"}),
+    frozenset({"googlefinance", "google_finance"}),
+)
+
+
+def _site_names(provider_name: str) -> frozenset[str]:
+    """The lower-case names that select a provider in FONREX_PROXY_PROVIDERS."""
+    key = provider_name.lower()
+    for names in _SAME_SITE_NAMES:
+        if key in names:
+            return names
+    return frozenset({key})
+
+
 def configured_proxy_url(provider_name: str) -> Optional[str]:
     """Return the outbound proxy URL for a provider, or None for a direct connection."""
     url = (os.environ.get(PROXY_URL_ENV_VAR) or "").strip()
@@ -61,7 +79,7 @@ def configured_proxy_url(provider_name: str) -> Optional[str]:
         for name in (os.environ.get(PROXY_PROVIDERS_ENV_VAR) or "").split(",")
         if name.strip()
     }
-    if only and provider_name.lower() not in only:
+    if only and not _site_names(provider_name) & only:
         return None
     return url
 

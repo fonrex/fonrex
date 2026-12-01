@@ -5,20 +5,34 @@ ZoneBourseNewsProvider — EU/FR financial news from ZoneBourse.
 
 ZoneBourse is the best source for French and European assets.
 Clean HTML, no JavaScript needed.
+
+The news of a share are on the "Actualités" tab of its quote page,
+``/cours/action/<slug>/actualite/`` (singular: the plural redirects to the
+synthesis page), rendered by the server in ``table#newsScreener``. The quote page
+comes from the mapping, else from the search of ``ZoneBourseProvider`` (ISIN first),
+in the same session; a page found that way is handed to ``remember_mapping``.
 """
 
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Callable, List, Optional
+from zoneinfo import ZoneInfo
 
-from bs4 import BeautifulSoup
+import httpx
+from bs4 import BeautifulSoup, Tag
 
 from financials.providers.base import BaseFinancialProvider
 from financials.providers.ZoneBourse_provider import ZoneBourseProvider, session_headers
 from schemas.news import RawNewsItem
 
 logger = logging.getLogger(__name__)
+
+PARIS = ZoneInfo("Europe/Paris")
+# Slug of a share page given as mapping ticker: "LVMH-4669".
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# "11:26:14 01/12/2026": the title of a date cell, in the time of Paris.
+_TITLE_DATE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s+(\d{1,2})/(\d{1,2})/(\d{4})")
 
 _MONTHS_FR = {
     "janvier": 1,
@@ -49,6 +63,7 @@ _MONTHS_FR = {
 
 class ZoneBourseNewsProvider(BaseFinancialProvider):
     name = "zonebourse"
+    mapping_provider_name = "ZoneBourse"
     timeout = 8.0
     BASE_URL = "https://www.zonebourse.com"
 
@@ -59,53 +74,129 @@ class ZoneBourseNewsProvider(BaseFinancialProvider):
         provider_url: str = None,
         provider_ticker: str = None,
         limit: int = 20,
+        remember_mapping: Optional[Callable[[str, str], None]] = None,
         **kwargs,
     ) -> List[RawNewsItem]:
         """
-        News from ZoneBourse.
+        News from ZoneBourse: the "Actualités" tab of the quote page of the share.
         """
-        url = self._build_url(ticker, provider_url, provider_ticker)
-        if not url:
-            logger.debug("[zonebourse] Cannot build the URL of %s", ticker)
-            return []
-
+        page = self._mapped_page(provider_url, provider_ticker)
         # A navigation typed in the address bar (``Sec-Fetch-Site: none``) carries no
         # Referer: sending both would be a combination no browser produces.
-        headers = self._get_headers(session_headers())
+        async with self._session(headers=self._get_headers(session_headers())) as client:
+            if page is None:
+                page, source = await ZoneBourseProvider().resolve_page_url(
+                    client, ticker=ticker, isin=isin, equities_only=True
+                )
+                if page is None:
+                    logger.debug("[zonebourse] No share page found for %s", ticker or isin)
+                    return []
+                if remember_mapping is not None and source:
+                    remember_mapping(page, source)
 
-        html = await self._get(url, headers=headers)
-        if not html:
-            return []
-
-        return self._parse(html, limit)
+            url = self.news_url(page)
+            try:
+                response = await client.get(url)
+            except httpx.HTTPError as exc:
+                logger.warning("[zonebourse] %s unreachable: %s", url, exc)
+                return []
+            if response.status_code != 200:
+                logger.warning("[zonebourse] HTTP %d for %s", response.status_code, url)
+                return []
+            return self._parse(response.text, limit)
 
     # ── URL building ──────────────────────────────────────────────────────────
 
-    def _build_url(
-        self,
-        ticker: Optional[str],
-        provider_url: Optional[str],
-        provider_ticker: Optional[str],
-    ) -> Optional[str]:
-        # Only a quote page of zonebourse.com is followed (same rule as ZoneBourseProvider).
-        page = ZoneBourseProvider.direct_url(provider_url) if provider_url else None
-        if page:
-            base = page.rstrip("/")
-            if not base.endswith("/actualites"):
-                base += "/actualites/"
-            return base
-        if provider_ticker:
-            return f"{self.BASE_URL}/cours/action/{provider_ticker}/actualites/"
-        if ticker:
-            # Remove the Yahoo suffix for the search
-            symbol = re.sub(r"\.[A-Z]+$", "", ticker.upper())
-            return f"{self.BASE_URL}/recherche/?q={symbol}"
+    @staticmethod
+    def _mapped_page(provider_url: Optional[str], provider_ticker: Optional[str]) -> Optional[str]:
+        """The share page a mapping gives: a ZoneBourse URL, else a page slug."""
+        # Only a share page of zonebourse.com is followed (same rule as ZoneBourseProvider).
+        if provider_url:
+            page = ZoneBourseProvider.quote_page_url(provider_url, equities_only=True)
+            if page:
+                return page
+        slug = (provider_ticker or "").strip().strip("/")
+        if slug and _SLUG.fullmatch(slug):
+            return f"{ZoneBourseProvider.BASE_URL}/cours/action/{slug}/"
         return None
+
+    @staticmethod
+    def news_url(page: str) -> str:
+        """The "Actualités" tab of a share page: ``.../cours/action/LVMH-4669/actualite/``."""
+        return page.rstrip("/") + "/actualite/"
 
     # ── parsing ───────────────────────────────────────────────────────────────
 
     def _parse(self, html: str, limit: int) -> List[RawNewsItem]:
         soup = BeautifulSoup(html, "html.parser")
+        rows = soup.select("table#newsScreener tr")
+        if rows:
+            return self._parse_news_screener(rows, limit)
+        return self._parse_legacy(soup, limit)
+
+    def _parse_news_screener(self, rows: List[Tag], limit: int) -> List[RawNewsItem]:
+        """The rows of ``table#newsScreener``: date (UTC), title link, publisher badge."""
+        items: List[RawNewsItem] = []
+        for row in rows:
+            if len(items) >= limit:
+                break
+            link = row.select_one('a[href*="/actualite-bourse/"]') or row.select_one(
+                "td.w-100 a[href]"
+            )
+            if link is None:
+                continue
+            title = " ".join(link.get_text(" ").split())
+            if len(title) < 5:
+                continue
+            url = link["href"]
+            if url.startswith("/"):
+                url = self.BASE_URL + url
+
+            published_at = None
+            date_tag = row.select_one("[data-utc-date]")
+            if date_tag is not None:
+                published_at = self._parse_zonebourse_date(date_tag.get("data-utc-date", ""))
+                if published_at is None:
+                    published_at = self._paris_title_date(date_tag.get("title", ""))
+
+            badge = row.select_one(".badge[title]")
+            source = (badge.get("title") or "").strip() if badge is not None else ""
+
+            items.append(
+                RawNewsItem(
+                    title=title,
+                    url=url,
+                    source=source or "ZoneBourse",
+                    published_at=published_at,
+                    language="fr",
+                    provider=self.name,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _paris_title_date(text: str) -> Optional[datetime]:
+        """``"11:26:14 01/12/2026"`` (time of Paris) in UTC, or ``None``."""
+        match = _TITLE_DATE.search(text or "")
+        if not match:
+            return None
+        hour, minute, second, day, month, year = match.groups()
+        try:
+            local = datetime(
+                int(year),
+                int(month),
+                int(day),
+                int(hour),
+                int(minute),
+                int(second or 0),
+                tzinfo=PARIS,
+            )
+        except ValueError:
+            return None
+        return local.astimezone(timezone.utc)
+
+    def _parse_legacy(self, soup: BeautifulSoup, limit: int) -> List[RawNewsItem]:
+        """Layouts ZoneBourse used before ``table#newsScreener``."""
         items: List[RawNewsItem] = []
 
         # Possible ZoneBourse selectors

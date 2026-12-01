@@ -31,6 +31,8 @@ _ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}\d")
 _CURRENCY = re.compile(r"[A-Z]{3}")
 _FLAG = re.compile(r"\bflag__([a-z]{2})\b", re.IGNORECASE)
 _COTATIONS_SUFFIX = re.compile(r"/cotations/\d+/?$")
+# Quote page of a share or an ETF, whatever sub-page follows ("/actualite/", "/cotations/12/").
+_QUOTE_PATH = re.compile(r"^/cours/(action|etf)/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:/|$)")
 
 USER_AGENT_ENV_VAR = "ZONEBOURSE_USER_AGENT"
 DEFAULT_USER_AGENT = (
@@ -237,14 +239,39 @@ class ZoneBourseProvider(BaseProvider):
         clean_href = _COTATIONS_SUFFIX.sub("/", href.strip())
         return f"{cls.BASE_URL}{clean_href}" if clean_href.startswith("/") else clean_href
 
-    async def _resolve_url(
+    @classmethod
+    def quote_page_url(
+        cls, identifier: Optional[str], *, equities_only: bool = False
+    ) -> Optional[str]:
+        """The canonical synthesis page of a ZoneBourse quote URL, or ``None``.
+
+        A sub-page (``/actualite/``, ``/cotations/437426``) gives the synthesis page of
+        its share: ``https://www.zonebourse.com/cours/action/LVMH-4669/``. Only
+        ``zonebourse.com`` is accepted (``direct_url``); with ``equities_only`` an ETF
+        page is refused (ZoneBourse has no news tab for ETFs).
+        """
+        url = cls.direct_url(identifier)
+        if not url:
+            return None
+        match = _QUOTE_PATH.match(urlsplit(url).path)
+        if not match or (equities_only and match.group(1) != "action"):
+            return None
+        return f"{cls.BASE_URL}/cours/{match.group(1)}/{match.group(2)}/"
+
+    async def resolve_page_url(
         self,
         client: ProviderSession,
         *,
         ticker: Optional[str] = None,
         isin: Optional[str] = None,
-    ) -> Optional[str]:
-        """Search by ISIN first when available, then fall back to the ticker."""
+        equities_only: bool = False,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """The synthesis page of the share and how it was found.
+
+        The ISIN is searched first when available, then the ticker. Returns
+        ``(page_url, "isin_search" | "ticker_search")``, or ``(None, None)``. With
+        ``equities_only`` a result that is not a share page is not taken.
+        """
         candidates: list[str] = []
         for candidate in (isin, ticker):
             cleaned = (candidate or "").strip()
@@ -255,9 +282,23 @@ class ZoneBourseProvider(BaseProvider):
 
         for candidate in candidates:
             url = await self._search_symbol(client, candidate)
+            if url and equities_only:
+                url = self.quote_page_url(url, equities_only=True)
             if url:
-                return url
-        return None
+                source = "isin_search" if _ISIN.fullmatch(candidate.upper()) else "ticker_search"
+                return url, source
+        return None, None
+
+    async def _resolve_url(
+        self,
+        client: ProviderSession,
+        *,
+        ticker: Optional[str] = None,
+        isin: Optional[str] = None,
+    ) -> Optional[str]:
+        """Search by ISIN first when available, then fall back to the ticker."""
+        url, _ = await self.resolve_page_url(client, ticker=ticker, isin=isin)
+        return url
 
     async def _search_symbol(self, client: ProviderSession, symbol: str) -> Optional[str]:
         """Searches for the symbol/ISIN via ``/async/search/quick`` and selects the profile URL."""

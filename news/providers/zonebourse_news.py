@@ -10,7 +10,7 @@ The news of a share are on the "Actualités" tab of its quote page,
 ``/cours/action/<slug>/actualite/`` (singular: the plural redirects to the
 synthesis page), rendered by the server in ``table#newsScreener``. The quote page
 comes from the mapping, else from the search of ``ZoneBourseProvider`` (ISIN first),
-in the same session; a page found that way is handed to ``remember_mapping``.
+in the same session; a page found that way is handed to ``remember_mapping`` once its news page answered.
 """
 
 import logging
@@ -83,6 +83,7 @@ class ZoneBourseNewsProvider(BaseFinancialProvider):
         page = self._mapped_page(provider_url, provider_ticker)
         # A navigation typed in the address bar (``Sec-Fetch-Site: none``) carries no
         # Referer: sending both would be a combination no browser produces.
+        source: Optional[str] = None  # set when the page comes from a search
         async with self._session(headers=self._get_headers(session_headers())) as client:
             if page is None:
                 page, source = await ZoneBourseProvider().resolve_page_url(
@@ -91,8 +92,6 @@ class ZoneBourseNewsProvider(BaseFinancialProvider):
                 if page is None:
                     logger.debug("[zonebourse] No share page found for %s", ticker or isin)
                     return []
-                if remember_mapping is not None and source:
-                    remember_mapping(page, source)
 
             url = self.news_url(page)
             try:
@@ -103,6 +102,9 @@ class ZoneBourseNewsProvider(BaseFinancialProvider):
             if response.status_code != 200:
                 logger.warning("[zonebourse] HTTP %d for %s", response.status_code, url)
                 return []
+            if remember_mapping is not None and source:
+                # Stored once its news page answered: a refused page is searched again.
+                remember_mapping(page, source)
             return self._parse(response.text, limit)
 
     # ── URL building ──────────────────────────────────────────────────────────

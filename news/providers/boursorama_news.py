@@ -9,7 +9,7 @@ The news of a share are on ``/cours/actualites/<symbol>/`` (``1rPMC`` for LVMH i
 Paris, ``AAPL`` for Apple on the NASDAQ), rendered by the server in
 ``div.c-list-details-news``. The symbol comes from the mapping, else from the search
 of ``BoursoramaProvider`` (ISIN first, the listing of the place the ticker names), in
-the same session; a page found that way is handed to ``remember_mapping``. Trackers
+the same session; a page found that way is handed to ``remember_mapping`` once its news page answered. Trackers
 have no news tab on Boursorama.
 """
 
@@ -84,6 +84,7 @@ class BoursoramaNewsProvider(BaseFinancialProvider):
                 "Referer": self.BASE_URL + "/",
             }
         )
+        source: Optional[str] = None  # set when the page comes from a search
         async with self._session(headers=headers) as client:
             if symbol is None:
                 page, source = await BoursoramaProvider().resolve_page_url(
@@ -93,8 +94,6 @@ class BoursoramaNewsProvider(BaseFinancialProvider):
                 if symbol is None:
                     logger.debug("[boursorama] No share page found for %s", ticker or isin)
                     return []
-                if remember_mapping is not None and source:
-                    remember_mapping(page, source)
 
             url = self.news_url(symbol)
             try:
@@ -105,6 +104,9 @@ class BoursoramaNewsProvider(BaseFinancialProvider):
             if response.status_code != 200:
                 logger.warning("[boursorama] HTTP %d for %s", response.status_code, url)
                 return []
+            if remember_mapping is not None and source:
+                # Stored once its news page answered: a refused page is searched again.
+                remember_mapping(page, source)
             return self._parse(response.text, limit)
 
     # ── URL building ──────────────────────────────────────────────────────────

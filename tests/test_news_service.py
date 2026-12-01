@@ -1291,6 +1291,18 @@ class TestZoneBourseNewsProvider:
 
         assert len(await self._provider().fetch(isin="FR0000121014")) == 8
 
+    @pytest.mark.parametrize("answer", [httpx.Response(404, text=""), httpx.ConnectError("x")])
+    async def test_a_page_whose_news_tab_fails_is_not_remembered(self, fake_network, answer):
+        fake_network.post(ZB_SEARCH, _zb_search("/cours/action/LVMH-4669/"))
+        fake_network.get(ZB_LVMH + "actualite/", answer)
+        remembered = []
+
+        items = await self._provider().fetch(
+            isin="FR0000121014", remember_mapping=lambda *args: remembered.append(args)
+        )
+
+        assert items == [] and remembered == []
+
     async def test_ticker_is_searched_without_isin(self, fake_network):
         fake_network.post(ZB_SEARCH, _gf_ok(_gf_fixture("search/zonebourse_isin.json")))
         fake_network.get(ZB_AIRBUS + "actualite/", _gf_ok(_gf_fixture("zonebourse_lvmh_news.html")))
@@ -1525,6 +1537,20 @@ class TestBoursoramaNewsProvider:
         assert remembered == [("https://www.boursorama.com/cours/1zMOH/", "isin_search")]
         assert fake_network.requests[0].headers["X-Requested-With"] == "XMLHttpRequest"
 
+    @pytest.mark.parametrize("answer", [httpx.Response(404, text=""), httpx.ConnectError("x")])
+    async def test_a_page_whose_news_tab_fails_is_not_remembered(self, fake_network, answer):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", answer)
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA",
+            isin="FR0000121014",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert items == [] and remembered == []
+
     async def test_a_us_ticker_never_reads_the_page_of_another_place(self, fake_network):
         fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_ticker.html")))
         fake_network.get(BO_NEWS + "AIR/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
@@ -1677,6 +1703,25 @@ class TestInvestingComNewsProvider:
         assert len(items) == 3
         assert remembered == [(IN_LVMH, "isin_search")]
         assert fake_network.urls()[-1] == IN_LVMH + "-news"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            httpx.Response(403, text="<title>Just a moment...</title>"),
+            httpx.Response(200, text="<title>Just a moment...</title>"),
+        ],
+        ids=["refused", "challenge"],
+    )
+    async def test_a_page_whose_news_are_refused_is_not_remembered(self, fake_network, answer):
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", answer)
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA", isin="FR0000121014", remember_mapping=lambda *a: remembered.append(a)
+        )
+
+        assert items == [] and remembered == []
 
     async def test_nothing_found_makes_no_news_request(self, fake_network):
         fake_network.post(IN_INNER, httpx.Response(200, json={"quotes": []}))
@@ -2546,3 +2591,25 @@ class TestNewsServiceInvestingMapping:
         )
         assert fake_network.calls(IN_PD) == 1
         assert fake_network.calls(IN_LVMH + "-news") == 2
+
+
+class TestNewsServiceRefusedPages:
+    async def test_a_refused_news_page_writes_no_mapping_and_is_searched_again(
+        self, fake_network, lvmh_session
+    ):
+        from news.news_service import NewsService
+        from news.providers.boursorama_news import BoursoramaNewsProvider
+
+        session = lvmh_session
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", httpx.Response(500, text=""))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [BoursoramaNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        first = await service.get_news("MC.PA")
+        second = await service.get_news("MC.PA", force_refresh=True)
+
+        assert first.count == second.count == 0
+        assert _stored(session, "Boursorama") == []
+        assert fake_network.calls(BO_SEARCH) == 2

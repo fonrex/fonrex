@@ -10,7 +10,7 @@ The news of a share are on ``/equities/<slug>-news`` of the edition of its equit
 page (``www`` in English, ``fr`` in French). The equity page comes from the
 ``Investing`` mapping (the one ``/fundamental`` reads), else from the search of
 ``InvestingProvider`` (ISIN first, the listing of the place the ticker names), in the
-same session; a page found that way is handed to ``remember_mapping``. Without
+same session; a page found that way is handed to ``remember_mapping`` once its news page answered. Without
 ``FONREX_PROXY_URL`` Cloudflare may refuse a server's address (HTTP 403): nothing is
 returned then.
 """
@@ -55,6 +55,7 @@ class InvestingComNewsProvider(BaseFinancialProvider):
     ) -> List[RawNewsItem]:
         page = self._mapped_page(provider_url, provider_ticker)
         headers = self._get_headers({**session_headers(), "Cache-Control": "no-cache"})
+        source: Optional[str] = None  # set when the page comes from a search
         async with self._session(headers=headers) as client:
             if page is None:
                 page, source = await InvestingProvider().resolve_page_url(
@@ -64,8 +65,6 @@ class InvestingComNewsProvider(BaseFinancialProvider):
                 if page is None:
                     logger.debug("[investing_com] No equity page found for %s", ticker or isin)
                     return []
-                if remember_mapping is not None and source:
-                    remember_mapping(page, source)
 
             url = self.news_url(page)
             try:
@@ -83,6 +82,9 @@ class InvestingComNewsProvider(BaseFinancialProvider):
             logger.warning("[investing_com] Cloudflare detected for %s", url)
             return []
 
+        if remember_mapping is not None and source:
+            # Stored once its news page answered: a refused page is searched again.
+            remember_mapping(page, source)
         return self._parse(html, limit, url)
 
     # ── URL building ──────────────────────────────────────────────────────────

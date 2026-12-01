@@ -176,7 +176,13 @@ class TestNews:
         database.execute = AsyncMock(side_effect=session.execute)
         service = NewsService(db_session=database)
         asset = await service._resolve_asset(ticker)
-        return await service._listing_exchange(asset, ticker)
+        return await self._exchange_of(service, asset, ticker)
+
+    @staticmethod
+    async def _exchange_of(service, asset, ticker):
+        """The exchange the providers receive: of the listing the ticker names, else of the asset."""
+        listing = await service._resolve_listing(asset, ticker)
+        return service._listing_exchange(asset, listing)
 
     async def test_news_providers_get_the_exchange_of_the_listing_in_paris(self):
         _, Session = _catalogue(("XPAR", "EUR"))
@@ -192,10 +198,12 @@ class TestNews:
         session = Session()
         database = MagicMock()
         database.execute = AsyncMock(side_effect=session.execute)
-        assert await NewsService(db_session=database)._listing_exchange(asset, "ZZZ") == "NYQ"
+        service = NewsService(db_session=database)
+        assert await self._exchange_of(service, asset, "ZZZ") == "NYQ"
 
     async def test_a_database_error_gives_the_exchange_of_the_asset(self):
         database = MagicMock()
         database.execute = AsyncMock(side_effect=RuntimeError("database down"))
         asset = Asset(id=99, ticker="ZZZ", exchange=None)
-        assert await NewsService(db_session=database)._listing_exchange(asset, "ZZZ") is None
+        service = NewsService(db_session=database)
+        assert await self._exchange_of(service, asset, "ZZZ") is None

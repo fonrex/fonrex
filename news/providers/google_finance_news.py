@@ -9,9 +9,11 @@ carries them. Each card is an external link (``target="_blank"``) next to a head
 holding the favicon of the publisher, its name and a relative date.
 
 The quote page is ``/finance/quote/SYMBOL:EXCHANGE``. The exchange is resolved,
-in order, from the stored mapping (URL or ``SYMBOL:EXCHANGE`` ticker), the exchange
-of the listing, the Yahoo suffix of the ticker, the ISIN (search service of the
-site), and for a bare US ticker NASDAQ then the search service.
+in order, from the stored mapping (URL or ``SYMBOL:EXCHANGE`` ticker), the Yahoo
+suffix of the ticker, the exchange of the listing, the ISIN (search service of the
+site), and for a bare US ticker NASDAQ then the search service. The suffix comes
+before the exchange: the exchange may be the one of the asset rather than of the
+listing, and ``SAP.DE`` must stay in Frankfurt.
 """
 
 import logging
@@ -20,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from urllib.parse import urlsplit
 
+import httpx
 from selectolax.parser import HTMLParser, Node
 
 from database.ticker_suffix import PLACES
@@ -74,7 +77,14 @@ LISTING_EXCHANGE_TO_GOOGLE.update(
 # Hosts whose links are never news: Google itself and the reference sources of a page.
 _INTERNAL_HOSTS = ("google.", "gstatic.com", "googleapis.com", "youtube.com", "wikipedia.org")
 _QUOTE_PATH = re.compile(r"^/finance/quote/([A-Za-z0-9.\-_^]+):([A-Za-z0-9]+)/?$")
-_SYMBOL_EXCHANGE = re.compile(r"^[A-Za-z0-9.\-_^]+:[A-Za-z0-9]+$")
+_SYMBOL_EXCHANGE = re.compile(r"[A-Za-z0-9.\-_^]+:[A-Za-z0-9]+")
+# A symbol put in the path of the quote page: no "/", "?", "#" or "%" can reach the URL.
+_SYMBOL = re.compile(r"[A-Za-z0-9.\-_^]+")
+# A mapping ticker in either order (IBM:NYSE, NYSE:BRK.B), checked again once ordered.
+_EITHER_ORDER = re.compile(r"[A-Za-z0-9.\-_^]+:[A-Za-z0-9.\-_^]+")
+
+# Only its ticker normalization is used: one instance, not one per call.
+_QUOTES = GoogleFinanceProvider()
 
 _MONTHS = {
     name: index
@@ -152,15 +162,30 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         quote = self._quote_from_url(provider_url)
         if quote:
             return quote
-        if provider_ticker and _SYMBOL_EXCHANGE.match(provider_ticker.strip()):
-            # IBM:NYSE, or NYSE:IBM (the format of get_google_ticker).
-            return GoogleFinanceProvider()._normalize_ticker(provider_ticker.strip())
-        if not ticker:
+        quote = self._quote_from_mapping_ticker(provider_ticker)
+        if quote:
+            return quote
+        if not ticker or not _SYMBOL.fullmatch(ticker.strip()):
             return None
         symbol, google_exchange = self._resolve_suffix(ticker)
         if google_exchange is None and exchange:
             google_exchange = LISTING_EXCHANGE_TO_GOOGLE.get(exchange.strip().upper())
         return f"{symbol}:{google_exchange}" if google_exchange else None
+
+    @staticmethod
+    def _quote_from_mapping_ticker(provider_ticker: Optional[str]) -> Optional[str]:
+        """SYMBOL:EXCHANGE of a mapping ticker written in either order, or None.
+
+        ``IBM:NYSE`` and ``NYSE:IBM`` (the format of get_google_ticker) give
+        ``IBM:NYSE``; ``NYSE:BRK.B`` gives ``BRK.B:NYSE``. A plain ticker is not one.
+        """
+        if not provider_ticker:
+            return None
+        candidate = provider_ticker.strip().upper()
+        if not _EITHER_ORDER.fullmatch(candidate):
+            return None
+        quote = _QUOTES._normalize_ticker(candidate)
+        return quote if _SYMBOL_EXCHANGE.fullmatch(quote) else None
 
     @staticmethod
     def _quote_from_url(provider_url: Optional[str]) -> Optional[str]:
@@ -169,6 +194,8 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
             return None
         try:
             parts = urlsplit(provider_url.strip())
+            # urlsplit reads the port only when asked: ":bad" or ":99999" raise here.
+            port = parts.port
         except ValueError:
             return None
         if parts.scheme not in ("http", "https") or parts.hostname not in (
@@ -176,7 +203,7 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
             "google.com",
         ):
             return None
-        if parts.port is not None or parts.username or parts.password:
+        if port is not None or parts.username or parts.password:
             return None
         match = _QUOTE_PATH.match(parts.path)
         return f"{match.group(1)}:{match.group(2)}" if match else None
@@ -196,7 +223,12 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
     # ── requests ──────────────────────────────────────────────────────────────
 
     async def _quote_page(self, client: ProviderSession, quote: str) -> Optional[str]:
-        response = await client.get(self.QUOTE_URL.format(quote=quote))
+        try:
+            response = await client.get(self.QUOTE_URL.format(quote=quote))
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            # Every retry failed: no news, like the providers reading through _get.
+            logger.warning("[%s] %s → network error: %s", self.name, quote, exc)
+            return None
         if response.status_code != 200:
             logger.warning("[%s] %s → HTTP %d", self.name, quote, response.status_code)
             return None
@@ -209,7 +241,7 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         page leads to the search, which names the US exchange of the symbol (NYSE,
         NYSEARCA, BATS…); when the search does not answer, NYSE is tried.
         """
-        if not ticker:
+        if not ticker or not _SYMBOL.fullmatch(ticker.strip()):
             return None
         symbol = ticker.strip().upper()
         html = await self._quote_page(client, f"{symbol}:NASDAQ")
@@ -282,11 +314,24 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
 
     @staticmethod
     def _read_header(header: Node) -> tuple:
-        """(publisher, date text) of a card header: "Benzinga · 13 hours ago"."""
-        texts = [text for text in (node.text(strip=True) for node in header.iter()) if text]
+        """(publisher, date text) of a card header: "Benzinga · 13 hours ago".
+
+        The text nodes are read too: the name or the date may sit right in the
+        header, next to a favicon or a ``<span>·</span>``. When the "·" is not a
+        node of its own ("Reuters · 2 hours ago" in one node), the text is split
+        around it.
+        """
+        texts = [
+            text
+            for text in (node.text(strip=True) for node in header.iter(include_text=True))
+            if text
+        ]
         if "·" in texts:
             dot = texts.index("·")
             before, after = texts[:dot], texts[dot + 1 :]
+        elif "·" in " ".join(texts):
+            pieces = [piece.strip() for piece in " ".join(texts).split("·")]
+            before, after = [p for p in pieces[:1] if p], [p for p in pieces[1:] if p]
         else:
             before, after = texts, []
         source = before[0] if before else None

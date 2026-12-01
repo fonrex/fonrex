@@ -466,6 +466,31 @@ class TestGoogleFinanceNewsParsing:
         assert [(item.source, item.published_at) for item in items] == [("Reuters", None)]
 
     @pytest.mark.parametrize(
+        "header",
+        [
+            # The whole header in one text node.
+            "<div>Reuters · 2 hours ago</div>",
+            # The whole header in one child element.
+            "<div><span>Reuters · 2 hours ago</span></div>",
+            # Name and date as text nodes around the favicon and the "·".
+            '<div><img src="https://t.gstatic.com/faviconV2?url=x" alt="Reuters">'
+            "Reuters<span>·</span>2 hours ago</div>",
+        ],
+    )
+    def test_publisher_and_date_survive_a_merged_header(self, header):
+        html = (
+            f"<div>{header}"
+            '<a href="https://www.reuters.com/markets/a" target="_blank">A long enough title</a>'
+            "</div>"
+        )
+
+        items = self._items(html)
+
+        assert [(item.source, item.published_at) for item in items] == [
+            ("Reuters", self.NOW - timedelta(hours=2))
+        ]
+
+    @pytest.mark.parametrize(
         "card",
         [
             # No header next to the link: an external link of another section.
@@ -590,6 +615,9 @@ class TestGoogleFinanceNewsSymbols:
             "https://www.google.com.evil.test/finance/quote/AAPL:NASDAQ",
             "https://user@www.google.com/finance/quote/AAPL:NASDAQ",
             "https://www.google.com:8443/finance/quote/AAPL:NASDAQ",
+            # urlsplit accepts them and fails only when the port is read.
+            "https://www.google.com:bad/finance/quote/IBM:NYSE",
+            "https://www.google.com:99999/finance/quote/IBM:NYSE",
             "ftp://www.google.com/finance/quote/AAPL:NASDAQ",
             "https://www.google.com/finance/markets/indexes",
             "https://www.google.com/finance/quote/../../search?q=AAPL:NASDAQ",
@@ -623,13 +651,44 @@ class TestGoogleFinanceNewsNetwork:
 
         assert len(await _gf_provider().fetch(ticker="AAPL", limit=2)) == 2
 
-    @pytest.mark.parametrize("provider_ticker", ["IBM:NYSE", "NYSE:IBM"])
+    @pytest.mark.parametrize("provider_ticker", ["IBM:NYSE", "NYSE:IBM", " nyse:ibm "])
     async def test_mapping_ticker_in_both_orders(self, fake_network, provider_ticker):
         fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
 
         await _gf_provider().fetch(ticker="IBM", provider_ticker=provider_ticker)
 
         assert _gf_quotes(fake_network) == ["IBM:NYSE"]
+
+    @pytest.mark.parametrize("provider_ticker", ["BRK.B:NYSE", "NYSE:BRK.B", "nyse:brk.b"])
+    async def test_mapping_ticker_of_a_share_class_in_both_orders(
+        self, fake_network, provider_ticker
+    ):
+        fake_network.get(GF_QUOTE + "BRK.B:NYSE", _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        await _gf_provider().fetch(ticker="BRK-B", provider_ticker=provider_ticker)
+
+        assert _gf_quotes(fake_network) == ["BRK.B:NYSE"]
+
+    @pytest.mark.parametrize("ticker", ["AAPL?hl=fr&x=", "AAPL#top", "../../search.PA", "A/B"])
+    async def test_ticker_that_would_change_the_url_is_never_requested(self, fake_network, ticker):
+        assert await _gf_provider().fetch(ticker=ticker, exchange="NMS") == []
+        assert fake_network.requests == []
+
+    @pytest.mark.parametrize("provider_ticker", ["IBM", "IBM?x=1:NYSE", "../IBM:NYSE"])
+    async def test_mapping_ticker_that_is_not_a_quote_falls_back_to_the_ticker(
+        self, fake_network, provider_ticker
+    ):
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        await _gf_provider().fetch(ticker="IBM", exchange="NYQ", provider_ticker=provider_ticker)
+
+        assert _gf_quotes(fake_network) == ["IBM:NYSE"]
+
+    async def test_network_failure_gives_no_news(self, fake_network):
+        fake_network.get(GF_QUOTE, httpx.ConnectError("connection refused"))
+
+        assert await _gf_provider().fetch(ticker="AIR.PA") == []
+        assert _gf_quotes(fake_network)
 
     async def test_url_of_another_host_is_never_requested(self, fake_network):
         items = await _gf_provider().fetch(
@@ -740,7 +799,7 @@ class TestNewsServiceGoogleFinanceMapping:
         )
         svc = NewsService(db_session=MagicMock(), redis_client=None)
         svc._resolve_asset = AsyncMock(return_value=MagicMock(id=7, isin="US0378331005"))
-        svc._listing_exchange = AsyncMock(return_value="NMS")
+        svc._resolve_listing = AsyncMock(return_value=MagicMock(id=3, exchange="NMS"))
         svc._get_provider_mappings = AsyncMock(
             return_value={
                 "googlefinance": {
@@ -762,6 +821,113 @@ class TestNewsServiceGoogleFinanceMapping:
         others[0].fetch.assert_awaited_once()
         assert others[0].fetch.await_args.kwargs["isin"] == "US0378331005"
         assert others[0].fetch.await_args.kwargs["exchange"] == "NMS"
+        # The mappings are read for the listing the ticker names.
+        svc._get_provider_mappings.assert_awaited_once_with(7, 3)
+
+
+class _AsyncSession:
+    """The async face NewsService expects, over a real synchronous SQLite session."""
+
+    def __init__(self, session):
+        self._session = session
+
+    async def execute(self, statement):
+        return self._session.execute(statement)
+
+
+class TestNewsServiceListingMappings:
+    """Mapping and exchange of the listing the ticker names, on a real SQLite database.
+
+    Airbus is listed in Paris (primary) and on Xetra, each listing with its own
+    GoogleFinance mapping; the ZoneBourse mapping belongs to the whole asset.
+    """
+
+    @pytest.fixture
+    def svc(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        from models import Asset, AssetListing, AssetMapping
+        from news.news_service import NewsService
+
+        engine = create_engine("sqlite://")
+        tables = [Asset.__table__, AssetListing.__table__, AssetMapping.__table__]
+        Asset.metadata.create_all(engine, tables=tables)
+        with Session(engine) as session:
+            airbus = Asset(id=1, ticker="AIR", exchange="PAR", isin="NL0000235190")
+            session.add(airbus)
+            session.flush()
+            # Xetra is inserted first: the primary listing must win by is_primary, not by id.
+            xetra = AssetListing(id=10, asset_id=1, ticker="AIR", exchange="XETR", currency="EUR")
+            paris = AssetListing(
+                id=11, asset_id=1, ticker="AIR", exchange="XPAR", currency="EUR", is_primary=True
+            )
+            session.add_all([xetra, paris])
+            session.flush()
+            session.add_all(
+                [
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=10,
+                        provider_name="GoogleFinance",
+                        provider_ticker="ETR:AIR",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=11,
+                        provider_name="GoogleFinance",
+                        provider_ticker="EPA:AIR",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=None,
+                        provider_name="GoogleFinance",
+                        provider_ticker="AIR:EPA",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=None,
+                        provider_name="zonebourse",
+                        provider_url="https://www.zonebourse.com/cours/action/AIRBUS-4637/",
+                    ),
+                ]
+            )
+            session.commit()
+            yield NewsService(db_session=_AsyncSession(session))
+
+    async def _context(self, svc, ticker):
+        asset = await svc._resolve_asset(ticker)
+        listing = await svc._resolve_listing(asset, ticker)
+        mappings = await svc._get_provider_mappings(asset.id, getattr(listing, "id", None))
+        return listing.id, svc._listing_exchange(asset, listing), mappings
+
+    @pytest.mark.parametrize(
+        "ticker, listing_id, exchange, google",
+        [
+            ("AIR.DE", 10, "XETR", "ETR:AIR"),
+            ("AIR.PA", 11, "XPAR", "EPA:AIR"),
+            # The bare ticker names both listings: the primary one wins.
+            ("AIR", 11, "XPAR", "EPA:AIR"),
+        ],
+    )
+    async def test_mapping_of_the_listing_wins(self, svc, ticker, listing_id, exchange, google):
+        found_listing, found_exchange, mappings = await self._context(svc, ticker)
+
+        assert (found_listing, found_exchange) == (listing_id, exchange)
+        assert mappings["googlefinance"]["ticker"] == google
+        # A mapping of the whole asset is read for every listing.
+        assert mappings["zonebourse"]["url"].endswith("AIRBUS-4637/")
+
+    async def test_without_listing_the_mapping_of_the_asset_wins(self, svc):
+        mappings = await svc._get_provider_mappings(1)
+
+        assert mappings["googlefinance"]["ticker"] == "AIR:EPA"
+
+    async def test_without_listing_the_exchange_of_the_asset_is_kept(self, svc):
+        from models import Asset
+
+        assert svc._listing_exchange(Asset(exchange=" PAR "), None) == "PAR"
+        assert svc._listing_exchange(Asset(exchange=""), None) is None
 
 
 # ── ZoneBourseNewsProvider ────────────────────────────────────────────────────

@@ -286,7 +286,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `technical/errors.py` | Transport-independent business errors for invalid indicators, incompatible resolutions, and missing or insufficient data. |
 | `news/news_service.py` | Main news orchestrator: parallel fetch of the news providers, URL + title similarity deduplication (`difflib`), upsert `ON CONFLICT` in `news_articles`, Redis 30 min cache, language filter, global feed from DB. |
 | `news/providers/yfinance_news.py` | News via yfinance `Ticker.get_news(count=limit)` (native JSON, `content` shape with ISO `pubDate` → UTC datetime, old flat shape as fallback, `run_sync()`). |
-| `news/providers/google_finance_news.py` | Google Finance news: server-rendered cards of the quote page found by structure, exchange resolution (mapping, listing exchange, `.PA` → `EPA`, ISIN or bare US ticker through the search service), relative dates. |
+| `news/providers/google_finance_news.py` | Google Finance news: server-rendered cards of the quote page found by structure, exchange resolution (mapping, `.PA` → `EPA`, listing exchange, ISIN or bare US ticker through the search service), relative dates. |
 | `news/providers/zonebourse_news.py` | ZoneBourse news (FR): HTML BeautifulSoup, French dates, `fr` language. |
 | `news/providers/boursorama_news.py` | Boursorama news (FR): HTML BeautifulSoup, `<time datetime>` ISO, `fr` language. |
 | `news/providers/investing_news.py` | Investing.com news: browser-like headers, Cloudflare challenge page detection, `-news` slug. |

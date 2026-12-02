@@ -13,7 +13,9 @@ in order, from the stored mapping (URL or ``SYMBOL:EXCHANGE`` ticker), the Yahoo
 suffix of the ticker, the exchange of the listing, the ISIN (search service of the
 site), and for a bare US ticker NASDAQ then the search service. The suffix comes
 before the exchange: the exchange may be the one of the asset rather than of the
-listing, and ``SAP.DE`` must stay in Frankfurt.
+listing, and ``SAP.DE`` must stay in Frankfurt. A mapping Google does not know is
+resolved again from the ticker; a listing on a non-US place the table does not
+know is never read as a US ticker.
 """
 
 import logging
@@ -74,8 +76,9 @@ LISTING_EXCHANGE_TO_GOOGLE.update(
     }
 )
 
-# Hosts whose links are never news: Google itself and the reference sources of a page.
-_INTERNAL_HOSTS = ("google.", "gstatic.com", "googleapis.com", "youtube.com", "wikipedia.org")
+# Hosts whose links are never news: Google itself (any country domain) and the
+# reference sources of a page. A host matches a domain or one of its subdomains.
+_INTERNAL_DOMAINS = ("gstatic.com", "googleapis.com", "youtube.com", "wikipedia.org")
 _QUOTE_PATH = re.compile(r"^/finance/quote/([A-Za-z0-9.\-_^]+):([A-Za-z0-9]+)/?$")
 _SYMBOL_EXCHANGE = re.compile(r"[A-Za-z0-9.\-_^]+:[A-Za-z0-9]+")
 # A symbol put in the path of the quote page: no "/", "?", "#" or "%" can reach the URL.
@@ -104,9 +107,22 @@ _UNITS = {
     "semaine": timedelta(weeks=1),
     "month": timedelta(days=30),
     "mois": timedelta(days=30),
+    "year": timedelta(days=365),
+    "an": timedelta(days=365),
 }
-_ENGLISH_AGO = re.compile(r"^(\d+|an?|one)\s+(minute|min|hour|day|week|month)s?\s+ago$")
-_FRENCH_AGO = re.compile(r"^il y a\s+(\d+|une?)\s+(minute|min|heure|h|jour|semaine|mois)s?$")
+_ENGLISH_AGO = re.compile(r"^(\d+|an?|one)\s+(minute|min|hour|day|week|month|year)s?\s+ago$")
+_FRENCH_AGO = re.compile(r"^il y a\s+(\d+|une?)\s+(minute|min|heure|h|jour|semaine|mois|an)s?$")
+
+
+def _is_internal_host(host: str) -> bool:
+    """Google (www.google.com, news.google.fr…) or a reference domain, not a publisher.
+
+    Read label by label: ``notgoogle.com`` is a publisher, ``google.fr`` is not.
+    """
+    labels = host.split(".")
+    if "google" in labels[:-1]:
+        return True
+    return any(host == domain or host.endswith("." + domain) for domain in _INTERNAL_DOMAINS)
 
 
 class GoogleFinanceNewsProvider(BaseFinancialProvider):
@@ -127,22 +143,50 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         **kwargs,
     ) -> List[RawNewsItem]:
         async with self._session(headers=self._get_headers(self._english())) as client:
-            quote = self._known_quote(ticker, provider_url, provider_ticker, exchange)
-            if quote is None and isin and GoogleFinanceProvider._is_isin(isin):
-                isin = isin.strip().upper()
-                listings = await GoogleFinanceProvider.search_listings(client, isin)
-                quote = GoogleFinanceProvider._pick_listing(listings or [], isin)
-                if quote is None and not isin.startswith("US"):
-                    # A bare ticker of a non-US instrument must not be read as a US one.
-                    return []
-            if quote is None:
-                html = await self._us_page(client, ticker)
-            else:
-                html = await self._quote_page(client, quote)
+            mapped = self._mapped_quote(provider_url, provider_ticker)
+            html = await self._quote_page(client, mapped) if mapped else None
+            if mapped is None or (html and GoogleFinanceProvider.is_not_found_page(html)):
+                if mapped is not None:
+                    # A wrong or stale mapping (BRK:NYSE for BRK.B) must not hide the news.
+                    logger.info(
+                        "[%s] mapping %s unknown to Google, resolving %s", self.name, mapped, ticker
+                    )
+                html = await self._resolved_page(client, ticker, isin, exchange, tried=mapped)
 
         if not html or GoogleFinanceProvider.is_not_found_page(html):
             return []
         return self._parse_html(html)[:limit]
+
+    async def _resolved_page(
+        self,
+        client: ProviderSession,
+        ticker: Optional[str],
+        isin: Optional[str],
+        exchange: Optional[str],
+        tried: Optional[str] = None,
+    ) -> Optional[str]:
+        """Quote page found from the ticker, the exchange of the listing and the ISIN.
+
+        ``tried`` is a quote already requested (the mapping): it is not asked twice.
+        """
+        quote = self._ticker_quote(ticker, exchange)
+        us_isin = bool(isin) and isin.strip().upper().startswith("US")
+        if quote is None and isin and GoogleFinanceProvider._is_isin(isin):
+            isin = isin.strip().upper()
+            listings = await GoogleFinanceProvider.search_listings(client, isin)
+            quote = GoogleFinanceProvider._pick_listing(listings or [], isin)
+            if quote is None and not us_isin:
+                # A bare ticker of a non-US instrument must not be read as a US one.
+                return None
+        if quote is None:
+            if exchange and exchange.strip() and not us_isin:
+                # A listing on a place this table does not know (Dublin, Warsaw…) is
+                # not a US one: its bare ticker may name another company in New York.
+                return None
+            return await self._us_page(client, ticker, tried=tried)
+        if quote == tried:
+            return None
+        return await self._quote_page(client, quote)
 
     @staticmethod
     def _english() -> dict:
@@ -151,20 +195,16 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
 
     # ── symbol resolution ─────────────────────────────────────────────────────
 
-    def _known_quote(
-        self,
-        ticker: Optional[str],
-        provider_url: Optional[str],
-        provider_ticker: Optional[str],
-        exchange: Optional[str],
+    def _mapped_quote(
+        self, provider_url: Optional[str], provider_ticker: Optional[str]
     ) -> Optional[str]:
-        """SYMBOL:EXCHANGE known without a request, or None."""
-        quote = self._quote_from_url(provider_url)
-        if quote:
-            return quote
-        quote = self._quote_from_mapping_ticker(provider_ticker)
-        if quote:
-            return quote
+        """SYMBOL:EXCHANGE of the stored mapping (URL, then ticker), or None."""
+        return self._quote_from_url(provider_url) or self._quote_from_mapping_ticker(
+            provider_ticker
+        )
+
+    def _ticker_quote(self, ticker: Optional[str], exchange: Optional[str]) -> Optional[str]:
+        """SYMBOL:EXCHANGE from the Yahoo suffix, else the exchange of the listing, or None."""
         if not ticker or not _SYMBOL.fullmatch(ticker.strip()):
             return None
         symbol, google_exchange = self._resolve_suffix(ticker)
@@ -209,7 +249,7 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         return f"{match.group(1)}:{match.group(2)}" if match else None
 
     @staticmethod
-    def _resolve_suffix(ticker: str) -> tuple:
+    def _resolve_suffix(ticker: str) -> tuple[str, Optional[str]]:
         """(symbol, Google exchange) of a Yahoo ticker; the exchange is None without a known suffix.
 
         ``AIR.PA`` -> ("AIR", "EPA"). ``BRK.B`` keeps its share class: ("BRK.B", None).
@@ -234,26 +274,34 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
             return None
         return response.text
 
-    async def _us_page(self, client: ProviderSession, ticker: Optional[str]) -> Optional[str]:
+    async def _us_page(
+        self, client: ProviderSession, ticker: Optional[str], tried: Optional[str] = None
+    ) -> Optional[str]:
         """Page of a bare ticker without exchange: NASDAQ, else the search service.
 
         A real quote page without news stops here. Only Google's "no such quote"
         page leads to the search, which names the US exchange of the symbol (NYSE,
-        NYSEARCA, BATS…); when the search does not answer, NYSE is tried.
+        NYSEARCA, BATS…); when the search does not answer, NYSE is tried. A quote
+        already requested (``tried``, the mapping) is not asked again.
         """
         if not ticker or not _SYMBOL.fullmatch(ticker.strip()):
             return None
         symbol = ticker.strip().upper()
-        html = await self._quote_page(client, f"{symbol}:NASDAQ")
-        if not html or not GoogleFinanceProvider.is_not_found_page(html):
-            return html
+        nasdaq = f"{symbol}:NASDAQ"
+        if nasdaq != tried:
+            html = await self._quote_page(client, nasdaq)
+            if not html or not GoogleFinanceProvider.is_not_found_page(html):
+                return html
         listings = await GoogleFinanceProvider.search_listings(client, symbol)
         if listings is None:
             # The search did not answer: NYSE holds most of the other US stocks.
-            return await self._quote_page(client, f"{symbol}:NYSE")
-        quote = GoogleFinanceProvider.pick_us_listing(listings, symbol)
-        # No US listing of this exact symbol: an unknown ticker stops here.
-        return await self._quote_page(client, quote) if quote else None
+            quote: Optional[str] = f"{symbol}:NYSE"
+        else:
+            # No US listing of this exact symbol: an unknown ticker stops here.
+            quote = GoogleFinanceProvider.pick_us_listing(listings, symbol)
+        if quote is None or quote == tried:
+            return None
+        return await self._quote_page(client, quote)
 
     # ── parsing HTML ──────────────────────────────────────────────────────────
 
@@ -265,7 +313,7 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         publisher (favicon ``img[alt]`` or name) and the date after a "·".
         """
         items: List[RawNewsItem] = []
-        seen: set = set()
+        seen: set[str] = set()
         for link in HTMLParser(html).css('a[href][target="_blank"]'):
             url = (link.attributes.get("href") or "").strip()
             if url in seen or not self._is_article_url(url):
@@ -297,7 +345,7 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         host = (parts.hostname or "").lower()
         if parts.scheme not in ("http", "https") or not host:
             return False
-        if any(marker in host for marker in _INTERNAL_HOSTS):
+        if _is_internal_host(host):
             return False
         return parts.path not in ("", "/")
 
@@ -313,7 +361,7 @@ class GoogleFinanceNewsProvider(BaseFinancialProvider):
         return None
 
     @staticmethod
-    def _read_header(header: Node) -> tuple:
+    def _read_header(header: Node) -> tuple[Optional[str], str]:
         """(publisher, date text) of a card header: "Benzinga · 13 hours ago".
 
         The text nodes are read too: the name or the date may sit right in the

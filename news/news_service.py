@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from database.ticker_suffix import listing_on, ticker_lookups
@@ -102,7 +102,7 @@ class NewsService:
         """
         if language and language.lower() == "all":
             language = None
-            
+
         cache_key = REDIS_NEWS_KEY.format(ticker=ticker, limit=limit, language=language or "all")
 
         # 1. Cache Redis
@@ -130,7 +130,9 @@ class NewsService:
             mappings = await self._get_provider_mappings(asset_id, listing_id)
 
         # 4. Call every provider at once
-        raw_items = await self._fetch_from_all_providers(ticker, mappings, limit * 2, isin, exchange)
+        raw_items = await self._fetch_from_all_providers(
+            ticker, mappings, limit * 2, isin, exchange
+        )
 
         # 5. Filter by language when asked
         if language:
@@ -525,25 +527,22 @@ class NewsService:
         Format: {"zonebourse": {"url": "...", "ticker": "..."}, ...}
 
         A mapping is bound to a listing (``asset_listing_id``) or to the whole asset
-        (NULL). With a listing, only its own mappings and those of the asset are
-        read, and its own win: the news of AIR.PA must not read the page of the
-        Frankfurt listing. Without a listing, the mappings of the asset win, then
-        those of the oldest listing.
+        (NULL). For each provider, the mapping of the listing the ticker names wins,
+        then the one of the asset, then the one of another listing (the primary
+        listing first, then the oldest mapping). The import binds every mapping to
+        a listing: the news of AIR.DE still read the ZoneBourse page that the
+        import attached to the Paris listing, since a company has the same news on
+        every place.
         """
         try:
             stmt = (
                 select(AssetMapping)
+                .outerjoin(AssetListing, AssetListing.id == AssetMapping.asset_listing_id)
                 .where(AssetMapping.asset_id == asset_id)
                 .where(AssetMapping.is_active == True)  # noqa: E712
-                .order_by(AssetMapping.id.asc())
+                # Within each rank below, the primary listing first, then the oldest mapping.
+                .order_by(AssetListing.is_primary.desc(), AssetMapping.id.asc())
             )
-            if listing_id is not None:
-                stmt = stmt.where(
-                    or_(
-                        AssetMapping.asset_listing_id.is_(None),
-                        AssetMapping.asset_listing_id == listing_id,
-                    )
-                )
             async with self._session() as db:
                 result = await db.execute(stmt)
                 mappings_rows = result.scalars().all()
@@ -554,7 +553,7 @@ class NewsService:
                 return 1 if row.asset_listing_id is None else 2
 
             mappings: Dict = {}
-            # sorted() is stable: rows of the same rank keep the order of their id.
+            # sorted() is stable: rows of the same rank keep the order of the query.
             for row in sorted(mappings_rows, key=rank):
                 mappings.setdefault(
                     row.provider_name.lower(),

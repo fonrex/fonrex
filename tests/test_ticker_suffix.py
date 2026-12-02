@@ -204,6 +204,6 @@ class TestNews:
     async def test_a_database_error_gives_the_exchange_of_the_asset(self):
         database = MagicMock()
         database.execute = AsyncMock(side_effect=RuntimeError("database down"))
-        asset = Asset(id=99, ticker="ZZZ", exchange=None)
+        asset = Asset(id=99, ticker="ZZZ", exchange="NYQ")
         service = NewsService(db_session=database)
-        assert await self._exchange_of(service, asset, "ZZZ") is None
+        assert await self._exchange_of(service, asset, "ZZZ") == "NYQ"

@@ -117,6 +117,7 @@ async def test_investing_fetch_nominal(fake_network):
     p = InvestingComNewsProvider()
     items = await p.fetch(provider_ticker="apple-computer-inc")
     assert len(items) == 2
+    assert fake_network.urls() == [NEWS_PAGE]
 
 
 def test_investing_parse_current_article_item_layout():

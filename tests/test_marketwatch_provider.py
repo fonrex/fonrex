@@ -37,21 +37,22 @@ SAMPLE_MARKETWATCH_HTML = """
 
 
 def test_marketwatch_build_url():
+    """The stories are in the stock page itself: /news redirects to it."""
     p = MarketWatchNewsProvider()
 
     # US stock
     url, params = p._build_url("AAPL")
-    assert url == "https://www.marketwatch.com/investing/stock/aapl/news"
+    assert url == "https://www.marketwatch.com/investing/stock/aapl"
     assert params is None
 
     # EU stock with suffix PA (France)
     url_fr, params_fr = p._build_url("AIR.PA")
-    assert url_fr == "https://www.marketwatch.com/investing/stock/air/news"
+    assert url_fr == "https://www.marketwatch.com/investing/stock/air"
     assert params_fr == {"countrycode": "fr"}
 
     # EU stock with suffix DE (Germany)
     url_de, params_de = p._build_url("SAP.DE")
-    assert url_de == "https://www.marketwatch.com/investing/stock/sap/news"
+    assert url_de == "https://www.marketwatch.com/investing/stock/sap"
     assert params_de == {"countrycode": "de"}
 
 

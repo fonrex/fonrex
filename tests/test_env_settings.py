@@ -17,7 +17,7 @@ import valuation.dcf_service as dcf_service_module
 from models import FinancialStatement, FundamentalsHighlights
 from schemas.dcf import DCFRequest, WACCInput
 from schemas.technical import TechnicalRequest
-from settings import env_decimal, env_int
+from settings import env_csv_subset, env_decimal, env_int
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_EXAMPLE = PROJECT_ROOT / ".env.example"
@@ -126,6 +126,45 @@ class TestEnvDecimal:
         assert "outside the accepted range" in caplog.text
 
 
+class TestEnvCsvSubset:
+    NAMES = ("yfinance", "google_finance", "zonebourse")
+    ALIASES = {"yahoo": "yfinance", "googlefinance": "google_finance"}
+
+    def test_unset_empty_or_blank_gives_none(self, monkeypatch):
+        monkeypatch.delenv("SETTING_UNDER_TEST", raising=False)
+        assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES) is None
+        monkeypatch.setenv("SETTING_UNDER_TEST", "  ")
+        assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES) is None
+        monkeypatch.setenv("SETTING_UNDER_TEST", " , ,")
+        assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES) is None
+
+    def test_names_are_read_in_any_case_with_their_aliases(self, monkeypatch):
+        monkeypatch.setenv("SETTING_UNDER_TEST", " Yahoo, ZONEBOURSE ,GoogleFinance")
+        assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES, self.ALIASES) == (
+            "yfinance",
+            "zonebourse",
+            "google_finance",
+        )
+
+    def test_a_name_given_twice_is_kept_once(self, monkeypatch):
+        monkeypatch.setenv("SETTING_UNDER_TEST", "yahoo,yfinance")
+        assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES, self.ALIASES) == ("yfinance",)
+
+    def test_an_unknown_name_is_logged_and_left_out(self, monkeypatch, caplog):
+        monkeypatch.setenv("SETTING_UNDER_TEST", "zonebourse,nope")
+        with caplog.at_level(logging.WARNING, logger="settings"):
+            assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES) == ("zonebourse",)
+        assert "nope" in caplog.text
+        assert "yfinance, google_finance, zonebourse" in caplog.text
+
+    def test_only_unknown_names_fall_back_to_the_default(self, monkeypatch, caplog):
+        monkeypatch.setenv("SETTING_UNDER_TEST", "invalid_name")
+        with caplog.at_level(logging.WARNING, logger="settings"):
+            assert env_csv_subset("SETTING_UNDER_TEST", self.NAMES) is None
+        assert "invalid_name" in caplog.text
+        assert "using the default" in caplog.text
+
+
 class TestDcfSettings:
     def test_defaults_are_unchanged_without_configuration(self):
         request = DCFRequest()
@@ -191,6 +230,16 @@ class TestDcfSettings:
 
 
 class TestNewsSettings:
+    def test_cache_lifetime_follows_the_environment(self, monkeypatch):
+        service = _load_copy(monkeypatch, "news/news_service.py", {"NEWS_CACHE_TTL": "60"})
+        assert service.REDIS_NEWS_TTL == 60
+
+    def test_cache_lifetime_default_and_invalid_value(self, monkeypatch):
+        monkeypatch.delenv("NEWS_CACHE_TTL", raising=False)
+        assert _load_copy(monkeypatch, "news/news_service.py", {}).REDIS_NEWS_TTL == 1800
+        service = _load_copy(monkeypatch, "news/news_service.py", {"NEWS_CACHE_TTL": "soon"})
+        assert service.REDIS_NEWS_TTL == 1800
+
     def test_limits_follow_the_environment(self, monkeypatch):
         router = _load_copy(
             monkeypatch, "routers/news.py", {"NEWS_DEFAULT_LIMIT": "5", "NEWS_MAX_LIMIT": "30"}

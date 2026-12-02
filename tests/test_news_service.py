@@ -11,6 +11,7 @@ Strategy:
 """
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2653,10 +2654,12 @@ class TestNewsServiceBoursoramaMapping:
 
 
 class TestNewsServiceInvestingMapping:
-    async def test_the_investing_mapping_of_the_fundamentals_is_read(self, fake_network):
+    async def test_the_investing_mapping_of_the_fundamentals_is_read(self, fake_network, news_env):
         """The "Investing" mapping of /fundamental is the one of investing_com."""
         from news.news_service import NewsService
         from news.providers.investing_news import InvestingComNewsProvider
+
+        news_env.setenv("NEWS_PROVIDERS", "investing_com")  # proxy-only by default
 
         fake_network.get(IN_AAPL_NEWS, _gf_ok(_gf_fixture("investing_aapl_news.html")))
         service = NewsService(db_session=MagicMock(), redis_client=None)
@@ -2678,10 +2681,12 @@ class TestNewsServiceInvestingMapping:
         service._remember_provider_mapping.assert_not_awaited()
 
     async def test_the_page_found_is_stored_as_the_investing_mapping(
-        self, fake_network, lvmh_session
+        self, fake_network, lvmh_session, news_env
     ):
         from news.news_service import NewsService
         from news.providers.investing_news import InvestingComNewsProvider
+
+        news_env.setenv("NEWS_PROVIDERS", "investing_com")  # proxy-only by default
 
         session = lvmh_session
         _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
@@ -2723,3 +2728,462 @@ class TestNewsServiceRefusedPages:
         assert first.count == second.count == 0
         assert _stored(session, "Boursorama") == []
         assert fake_network.calls(BO_SEARCH) == 2
+
+
+# ── MarketWatchNewsProvider ───────────────────────────────────────────────────
+
+# Reduced from the page https://www.marketwatch.com/investing/stock/aapl: the stories are
+# ``div.element--article`` carrying their time in milliseconds (UTC) in ``data-timestamp``.
+SAMPLE_HTML_MARKETWATCH = """
+<div class="collection__elements">
+  <div class="element element--article" data-timestamp="1764538980000">
+    <div class="article__content">
+      <h3 class="article__headline"><a class="link" href="/story/apple-stock-rises-123">
+        Apple stock rises after results</a></h3>
+      <div class="article__details">
+        <span class="article__author">by Barron's</span>
+        <span class="article__timestamp" data-est="2025-11-30T16:43:00">Nov. 30, 2025</span>
+      </div>
+    </div>
+  </div>
+  <div class="element element--article" data-timestamp="1764542000000">
+    <div class="article__content">
+      <h3 class="article__headline"><a class="link" href="https://www.marketwatch.com/story/b-2">
+        Another look at Apple shares</a></h3>
+      <div class="article__details">
+        <span class="article__provider">on GuruFocus.com</span>
+        <span class="article__timestamp attention">38 minutes ago</span>
+      </div>
+    </div>
+  </div>
+  <div class="element element--article">
+    <div class="article__content">
+      <h3 class="article__headline"><a class="link" href="/story/no-timestamp-3">
+        A story without a container time</a></h3>
+      <span class="article__timestamp" data-est="2025-11-30T16:43:00">Nov. 30, 2025</span>
+    </div>
+  </div>
+  <div class="element element--article"><div class="ad"></div></div>
+</div>
+"""
+
+
+class TestMarketWatchNewsProvider:
+    def _provider(self):
+        from news.providers.marketwatch_news import MarketWatchNewsProvider
+
+        return MarketWatchNewsProvider()
+
+    def test_the_time_is_the_utc_epoch_of_the_container(self):
+        items = self._provider()._parse(SAMPLE_HTML_MARKETWATCH, 20)
+
+        assert len(items) == 3
+        assert items[0].published_at == datetime.fromtimestamp(1764538980, tz=timezone.utc)
+        # No data-est on a story of the last hour: the container still has its time.
+        assert items[1].published_at == datetime.fromtimestamp(1764542000, tz=timezone.utc)
+
+    def test_data_est_is_us_eastern_time_not_utc(self):
+        items = self._provider()._parse(SAMPLE_HTML_MARKETWATCH, 20)
+
+        # 16:43 in New York on 30 November (EST, UTC-5) is 21:43 UTC.
+        assert items[2].published_at == datetime(2025, 11, 30, 21, 43, tzinfo=timezone.utc)
+
+    def test_source_and_author_are_read_from_the_story(self):
+        items = self._provider()._parse(SAMPLE_HTML_MARKETWATCH, 20)
+
+        assert items[0].title == "Apple stock rises after results"
+        assert items[0].url == "https://www.marketwatch.com/story/apple-stock-rises-123"
+        assert (items[0].source, items[0].author) == ("MarketWatch", "Barron's")
+        assert (items[1].source, items[1].author) == ("GuruFocus.com", None)
+        assert items[1].url == "https://www.marketwatch.com/story/b-2"
+
+    def test_the_limit_is_respected(self):
+        assert len(self._provider()._parse(SAMPLE_HTML_MARKETWATCH, 1)) == 1
+
+    @pytest.mark.parametrize(
+        ("markup", "expected"),
+        [
+            ('<div data-timestamp="abc"></div>', None),
+            ('<div data-timestamp="9' + "9" * 30 + '"></div>', None),
+            ('<div><time datetime="2026-01-02T03:04:05Z"></time></div>', (2026, 1, 2, 3, 4)),
+            ('<div><time datetime="2026-01-02T03:04:05"></time></div>', (2026, 1, 2, 3, 4)),
+            ('<div><time datetime="soon"></time></div>', None),
+            ('<div><span class="article__timestamp">2 hours ago</span></div>', None),
+            ("<div></div>", None),
+        ],
+    )
+    def test_the_fallbacks_of_the_time(self, markup, expected):
+        from bs4 import BeautifulSoup
+
+        container = BeautifulSoup(markup, "html.parser").div
+        published_at = self._provider()._published_at(container)
+
+        if expected is None:
+            assert published_at is None
+        else:
+            assert published_at == datetime(*expected, 5, tzinfo=timezone.utc)
+
+    def test_the_page_has_no_news_suffix(self):
+        url, params = self._provider()._build_url("AAPL")
+        assert (url, params) == ("https://www.marketwatch.com/investing/stock/aapl", None)
+
+        url, params = self._provider()._build_url("AIR.PA")
+        assert url == "https://www.marketwatch.com/investing/stock/air"
+        assert params == {"countrycode": "fr"}
+
+    def test_a_mapped_page_of_marketwatch_is_used_as_it_is(self):
+        build = self._provider()._build_url
+
+        url, params = build(
+            "AAPL", "http://www.marketwatch.com/investing/stock/aapl?countrycode=fr"
+        )
+        assert url == "https://www.marketwatch.com/investing/stock/aapl?countrycode=fr"
+        assert params is None
+        url, _ = build("SPY", "https://www.marketwatch.com/investing/fund/spy/")
+        assert url == "https://www.marketwatch.com/investing/fund/spy/"
+
+    @pytest.mark.parametrize(
+        "provider_url",
+        [
+            "https://evil.test/investing/stock/aapl",
+            "https://www.marketwatch.com.evil.test/investing/stock/aapl",
+            "https://user@www.marketwatch.com/investing/stock/aapl",
+            "https://www.marketwatch.com:8443/investing/stock/aapl",
+            "https://www.marketwatch.com/story/apple",
+            "https://www.marketwatch.com/investing/stock/aapl/news",
+            "ftp://www.marketwatch.com/investing/stock/aapl",
+            "https://www.marketwatch.com:bad/investing/stock/aapl",
+        ],
+    )
+    def test_a_foreign_url_is_never_followed(self, provider_url):
+        url, _ = self._provider()._build_url("AAPL", provider_url)
+
+        assert url == "https://www.marketwatch.com/investing/stock/aapl"
+
+    @pytest.mark.asyncio
+    async def test_fetch_reads_the_page(self, fake_network):
+        fake_network.get(
+            "marketwatch.com/investing/stock/aapl", httpx_response(SAMPLE_HTML_MARKETWATCH)
+        )
+
+        items = await self._provider().fetch(ticker="AAPL", limit=2)
+
+        assert len(items) == 2
+        assert fake_network.urls() == ["https://www.marketwatch.com/investing/stock/aapl"]
+
+    @pytest.mark.asyncio
+    async def test_datadome_refusal_gives_an_empty_list(self, fake_network):
+        fake_network.get("marketwatch.com", httpx_response("", 401))
+        provider = self._provider()
+
+        assert await provider.fetch(ticker="AAPL") == []
+        assert provider.last_refusal_status == 401
+        assert await provider.fetch() == []
+
+
+def httpx_response(body: str = "", code: int = 200):
+    import httpx
+
+    return httpx.Response(code, text=body)
+
+
+# ── InvestingComNewsProvider ──────────────────────────────────────────────────
+
+SAMPLE_HTML_INVESTING = """
+<div id="leftColumn">
+  <article data-test="article-item">
+    <a data-test="article-title-link" href="/news/stock-market-news/apple-rises-123">
+      Apple rises on iPhone demand</a>
+    <span data-test="news-provider-name">Reuters</span>
+    <time data-test="article-publish-date" datetime="2026-11-30 16:43:00">2 hours ago</time>
+  </article>
+  <article data-test="article-item">
+    <a data-test="article-title-link" href="/analysis/apple-outlook-456">
+      Apple outlook for the new year</a>
+    <a data-test="article-provider-link" href="/members/contributors/1">Investing.com</a>
+    <time data-test="article-publish-date" datetime="2026-11-29T08:00:00Z">yesterday</time>
+  </article>
+  <article data-test="article-item">
+    <a data-test="article-title-link" href="/news/no-source-789">A story without a signature</a>
+  </article>
+</div>
+"""
+
+
+class TestInvestingComNewsSessionAndSource:
+    """Headers of the Investing session, refusals and contributor sources (#69)."""
+
+    PAGE = "https://www.investing.com/equities/apple-computer-inc"
+
+    def _provider(self):
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        return InvestingComNewsProvider()
+
+    def test_the_source_of_a_contributor_is_read(self):
+        items = self._provider()._parse(SAMPLE_HTML_INVESTING, 20)
+
+        assert [item.source for item in items] == ["Reuters", "Investing.com", "Investing.com"]
+        assert items[0].url == "https://www.investing.com/news/stock-market-news/apple-rises-123"
+        assert items[0].published_at == datetime(2026, 11, 30, 16, 43, tzinfo=timezone.utc)
+        assert items[1].published_at == datetime(2026, 11, 29, 8, 0, tzinfo=timezone.utc)
+        assert items[2].published_at is None
+
+    @pytest.mark.asyncio
+    async def test_the_request_has_the_headers_of_the_investing_session(self, fake_network):
+        fake_network.get("apple-computer-inc-news", httpx_response(SAMPLE_HTML_INVESTING))
+
+        items = await self._provider().fetch(ticker="AAPL", provider_url=self.PAGE)
+
+        assert len(items) == 3
+        sent = fake_network.requests[0].headers
+        assert sent["sec-fetch-site"] == "none"
+        assert "dnt" not in sent
+        assert "cache-control" not in sent
+        assert "referer" not in sent
+        assert str(fake_network.requests[0].url) == self.PAGE + "-news"
+
+    @pytest.mark.asyncio
+    async def test_a_mapped_slug_gives_the_news_page(self, fake_network):
+        fake_network.get("apple-computer-inc-news", httpx_response(SAMPLE_HTML_INVESTING))
+
+        items = await self._provider().fetch(ticker="AAPL", provider_ticker="apple-computer-inc")
+
+        assert len(items) == 3
+
+    @pytest.mark.asyncio
+    async def test_cloudflare_refusal_gives_an_empty_list(self, fake_network):
+        fake_network.get("investing.com", httpx_response("", 403))
+        provider = self._provider()
+
+        assert await provider.fetch(ticker="AAPL", provider_url=self.PAGE) == []
+        assert provider.last_refusal_status == 403
+
+    @pytest.mark.asyncio
+    async def test_a_challenge_page_gives_an_empty_list(self, fake_network):
+        fake_network.get("investing.com", httpx_response("<title>Just a moment...</title>"))
+
+        assert await self._provider().fetch(ticker="AAPL", provider_url=self.PAGE) == []
+
+
+# ── NewsService: NEWS_PROVIDERS, proxy-only providers, pauses ─────────────────
+
+SETTING_NAMES = ("NEWS_PROVIDERS", "FONREX_PROXY_URL", "FONREX_PROXY_PROVIDERS")
+PROXY_ONLY = {"marketwatch", "investing_com"}
+
+
+@pytest.fixture
+def news_env(monkeypatch):
+    """No proxy, no NEWS_PROVIDERS, and no pause or log left by another test."""
+    import news.news_service as module
+
+    for name in SETTING_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    module._PAUSES.reset()
+    monkeypatch.setattr(module, "_proxy_only_logged", False)
+    yield monkeypatch
+    module._PAUSES.reset()
+
+
+def _service_with_fakes(refusal=None):
+    """A NewsService whose providers return nothing; ``refusal`` makes them look refused."""
+    from news.news_service import NewsService
+
+    service = NewsService(db_session=MagicMock(), redis_client=None)
+    for provider in service._providers:
+
+        async def fetch(*, _provider=provider, **kwargs):
+            if refusal is not None and _provider.name == "marketwatch":
+                _provider.last_refusal_status = refusal
+            return []
+
+        provider.fetch = AsyncMock(side_effect=fetch)
+    return service
+
+
+def _called(service) -> set:
+    return {p.name for p in service._providers if p.fetch.await_count}
+
+
+class TestNewsServiceProviderSelection:
+    @pytest.mark.asyncio
+    async def test_by_default_proxy_only_providers_are_not_called(self, news_env, caplog):
+        service = _service_with_fakes()
+
+        with caplog.at_level(logging.INFO, logger="news.news_service"):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert _called(service) == {p.name for p in service._providers} - PROXY_ONLY
+        messages = [r.getMessage() for r in caplog.records if "proxy-only" in r.getMessage()]
+        assert len(messages) == 1
+        assert "investing_com, marketwatch" in messages[0]
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_a_proxy_for_everyone_enables_them(self, news_env):
+        news_env.setenv("FONREX_PROXY_URL", "http://proxy:8888")
+        service = _service_with_fakes()
+
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert _called(service) == {p.name for p in service._providers}
+
+    @pytest.mark.asyncio
+    async def test_a_proxy_for_some_providers_enables_those_only(self, news_env):
+        news_env.setenv("FONREX_PROXY_URL", "http://proxy:8888")
+        news_env.setenv("FONREX_PROXY_PROVIDERS", "Marketwatch")
+        service = _service_with_fakes()
+
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert "marketwatch" in _called(service)
+        assert "investing_com" not in _called(service)
+
+    @pytest.mark.asyncio
+    async def test_the_name_of_the_fundamentals_provider_covers_the_news_provider(self, news_env):
+        news_env.setenv("FONREX_PROXY_URL", "http://proxy:8888")
+        news_env.setenv("FONREX_PROXY_PROVIDERS", "Investing")
+        service = _service_with_fakes()
+
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert "investing_com" in _called(service)
+        assert "marketwatch" not in _called(service)
+
+    @pytest.mark.asyncio
+    async def test_news_providers_chooses_the_providers(self, news_env):
+        news_env.setenv("NEWS_PROVIDERS", "yfinance,zonebourse")
+        service = _service_with_fakes()
+
+        assert [p.name for p in service._providers] == ["yfinance", "zonebourse"]
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+        assert _called(service) == {"yfinance", "zonebourse"}
+
+    @pytest.mark.asyncio
+    async def test_a_named_proxy_only_provider_is_called_without_a_proxy(self, news_env):
+        news_env.setenv("NEWS_PROVIDERS", "Yahoo,MSN,Investing,marketwatch")
+        service = _service_with_fakes()
+
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert _called(service) == {"yfinance", "msn_finance", "investing_com", "marketwatch"}
+
+    def test_an_invalid_news_providers_keeps_every_provider(self, news_env, caplog):
+        news_env.setenv("NEWS_PROVIDERS", "invalid_name")
+
+        with caplog.at_level(logging.WARNING, logger="settings"):
+            service = _service_with_fakes()
+
+        assert len(service._providers) == 7
+        assert "invalid_name" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_the_dedup_threshold_follows_the_environment(self, news_env):
+        service = _service_with_fakes()
+        items = [
+            _make_raw_item("Apple posts record profit", "https://a.test/1", "p"),
+            _make_raw_item("Apple posts record profits", "https://a.test/2", "p"),
+        ]
+        assert len(service._deduplicate(items)) == 1
+
+        news_env.setenv("NEWS_DEDUP_SIMILARITY", "1")
+        assert len(service._deduplicate(items)) == 2
+
+
+class TestNewsServiceRefusedProviderPause:
+    @pytest.fixture
+    def clock(self, news_env):
+        import news.news_service as module
+
+        now = [1000.0]
+        news_env.setattr(module, "time", MagicMock(monotonic=lambda: now[0]))
+        return now
+
+    @pytest.mark.asyncio
+    async def test_three_refusals_pause_the_provider_with_one_warning(
+        self, news_env, clock, caplog
+    ):
+        news_env.setenv("FONREX_PROXY_URL", "http://proxy:8888")
+        service = _service_with_fakes(refusal=403)
+        market_watch = next(p for p in service._providers if p.name == "marketwatch")
+
+        with caplog.at_level(logging.WARNING, logger="news.news_service"):
+            for _ in range(5):
+                await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        # Called for the first three requests, then paused: no request, no more log.
+        assert market_watch.fetch.await_count == 3
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "marketwatch refused 3 times in a row (HTTP 403)" in warnings[0]
+        assert "30 minutes" in warnings[0]
+        assert "FONREX_PROXY_URL" in warnings[0]
+
+    @pytest.mark.asyncio
+    async def test_the_provider_is_probed_again_after_the_pause(self, news_env, clock, caplog):
+        news_env.setenv("FONREX_PROXY_URL", "http://proxy:8888")
+        service = _service_with_fakes(refusal=401)
+        market_watch = next(p for p in service._providers if p.name == "marketwatch")
+        for _ in range(3):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        clock[0] += 1799
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+        assert market_watch.fetch.await_count == 3
+
+        clock[0] += 2
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="news.news_service"):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+        # The probe is refused again: paused again, without a second warning.
+        assert market_watch.fetch.await_count == 4
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.asyncio
+    async def test_an_answer_resets_the_count(self, news_env, clock):
+        news_env.setenv("FONREX_PROXY_URL", "http://proxy:8888")
+        service = _service_with_fakes(refusal=403)
+        market_watch = next(p for p in service._providers if p.name == "marketwatch")
+        for _ in range(2):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        async def answer(**kwargs):
+            return [_make_raw_item("Apple answers", "https://a.test/1", "marketwatch")]
+
+        market_watch.fetch = AsyncMock(side_effect=answer)
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        async def refuse(**kwargs):
+            market_watch.last_refusal_status = 403
+            return []
+
+        market_watch.fetch = AsyncMock(side_effect=refuse)
+        for _ in range(2):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+        # Two refusals after the answer: not three in a row, still called.
+        assert market_watch.fetch.await_count == 2
+        await service._fetch_from_all_providers("AAPL", {}, 10)
+        assert market_watch.fetch.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_an_empty_answer_without_refusal_is_not_a_failure(self, news_env, clock):
+        service = _service_with_fakes()
+        zonebourse = next(p for p in service._providers if p.name == "zonebourse")
+
+        for _ in range(6):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert zonebourse.fetch.await_count == 6
+
+    @pytest.mark.asyncio
+    async def test_a_crash_is_not_a_refusal(self, news_env, clock):
+        service = _service_with_fakes()
+        zonebourse = next(p for p in service._providers if p.name == "zonebourse")
+        zonebourse.fetch = AsyncMock(side_effect=RuntimeError("crash"))
+
+        for _ in range(5):
+            await service._fetch_from_all_providers("AAPL", {}, 10)
+
+        assert zonebourse.fetch.await_count == 5

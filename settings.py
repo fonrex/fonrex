@@ -102,3 +102,46 @@ def env_decimal(
         None if minimum is None else Decimal(minimum),
         None if maximum is None else Decimal(maximum),
     )
+
+
+def env_csv_subset(
+    name: str,
+    allowed: tuple[str, ...],
+    aliases: dict[str, str] | None = None,
+) -> tuple[str, ...] | None:
+    """Return the names of a comma-separated setting, among ``allowed``.
+
+    The names are read case-insensitively and ``aliases`` maps a spelling to an
+    allowed name. A name that is not known is logged and left out. ``None`` (the
+    default behaviour of the caller) when the setting is unset, empty, or holds no
+    known name: a mistyped value never leaves the application without any choice.
+    """
+    raw = _raw(name)
+    if raw is None:
+        return None
+    known = {value.lower(): value for value in allowed}
+    known.update({alias.lower(): target for alias, target in (aliases or {}).items()})
+    selected: list[str] = []
+    unknown: list[str] = []
+    for part in raw.split(","):
+        key = part.strip().lower()
+        if not key:
+            continue
+        target = known.get(key)
+        if target is None:
+            unknown.append(part.strip())
+        elif target not in selected:
+            selected.append(target)
+    if unknown:
+        logger.warning(
+            "%s: unknown name(s) %s ignored; accepted values: %s",
+            name,
+            ", ".join(unknown),
+            ", ".join(allowed),
+        )
+    if not selected:
+        if not unknown:
+            return None
+        logger.warning("%s holds no known name: using the default", name)
+        return None
+    return tuple(selected)

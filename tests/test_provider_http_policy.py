@@ -466,3 +466,65 @@ class TestProviderKey:
         clean_proxy_env.setenv("FONREX_PROXY_PROVIDERS", name)
 
         assert configured_proxy_url(provider_class.provider_key()) == "http://proxy.test:8888"
+
+
+class TestRefusals:
+    """A provider remembers that a website refused it (HTTP 401/403)."""
+
+    def test_proxy_only_providers_follow_the_proxy_settings(self, clean_proxy_env):
+        from news.providers.investing_news import InvestingComNewsProvider
+        from news.providers.marketwatch_news import MarketWatchNewsProvider
+        from news.providers.zonebourse_news import ZoneBourseNewsProvider
+
+        assert MarketWatchNewsProvider.requires_proxy_by_default is True
+        assert InvestingComNewsProvider.requires_proxy_by_default is True
+        assert ZoneBourseNewsProvider.requires_proxy_by_default is False
+        assert MarketWatchNewsProvider.uses_proxy() is False
+
+        clean_proxy_env.setenv("FONREX_PROXY_URL", "http://proxy.test:8888")
+        clean_proxy_env.setenv("FONREX_PROXY_PROVIDERS", "Investing")
+
+        assert InvestingComNewsProvider.uses_proxy() is True
+        assert MarketWatchNewsProvider.uses_proxy() is False
+
+    def test_a_new_provider_has_seen_no_refusal(self):
+        assert SampleProvider().last_refusal_status is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [401, 403])
+    async def test_session_notes_a_refusal(self, fake_network, code):
+        fake_network.get(URL, text("denied", code))
+        provider = SampleProvider()
+
+        async with provider._session() as client:
+            response = await client.get(URL)
+
+        assert response.status_code == code
+        assert provider.last_refusal_status == code
+        assert fake_network.calls(URL) == 1
+
+    @pytest.mark.asyncio
+    async def test_other_statuses_are_not_refusals(self, fake_network):
+        fake_network.get(URL, text("missing", 404))
+        provider = SampleProvider()
+
+        async with provider._session() as client:
+            await client.get(URL)
+
+        assert provider.last_refusal_status is None
+
+    @pytest.mark.asyncio
+    async def test_get_notes_a_refusal(self, fake_network):
+        fake_network.get(URL, text("denied", 403))
+        provider = SampleProvider()
+
+        assert await provider._get(URL) is None
+        assert provider.last_refusal_status == 403
+
+    @pytest.mark.asyncio
+    async def test_post_json_notes_a_refusal(self, fake_network):
+        fake_network.post(URL, text("denied", 401))
+        provider = SampleProvider()
+
+        assert await provider._post_json(URL, {"q": 1}) is None
+        assert provider.last_refusal_status == 401

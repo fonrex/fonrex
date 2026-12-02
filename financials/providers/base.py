@@ -50,6 +50,11 @@ _LIMITERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[type, async
 
 HeadersArg = Union[dict, Callable[[], dict], None]
 
+# A website that answers with one of these statuses refuses the request itself
+# (anti-bot protection, missing credentials): ``last_refusal_status`` keeps it so
+# that a caller can pause a provider that is refused every time.
+REFUSAL_STATUSES = frozenset({401, 403})
+
 
 # Names of one website: the fundamentals provider and the news provider of a site
 # are selected together by FONREX_PROXY_PROVIDERS, whichever of the two is named.
@@ -191,6 +196,8 @@ class ProviderSession:
                 await asyncio.sleep(provider.retry_delay * (2**attempt))
                 continue
 
+            if response.status_code in REFUSAL_STATUSES:
+                provider.last_refusal_status = response.status_code
             if response.status_code not in provider._RETRY_STATUSES or last_attempt:
                 return response
 
@@ -246,6 +253,11 @@ class BaseFinancialProvider(ABC):
     max_retries: int = 3
     retry_delay: float = 1.0  # seconds, multiplied by 2^attempt
     _semaphore: Optional[asyncio.Semaphore] = None  # shared between instances of the same provider
+    # A website that refuses every direct connection: the provider is useful behind
+    # FONREX_PROXY_URL only, and a news aggregator skips it otherwise.
+    requires_proxy_by_default: bool = False
+    # Status (401/403) of the last refusal seen by this instance, ``None`` if none.
+    last_refusal_status: Optional[int] = None
 
     # HTTP status codes that trigger a retry
     _RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -272,6 +284,11 @@ class BaseFinancialProvider(ABC):
         if cls.name != BaseFinancialProvider.name:
             return cls.name
         return cls.__name__.removesuffix("Provider") or cls.__name__
+
+    @classmethod
+    def uses_proxy(cls) -> bool:
+        """Tell whether FONREX_PROXY_URL and FONREX_PROXY_PROVIDERS cover this provider."""
+        return configured_proxy_url(cls.provider_key()) is not None
 
     @classmethod
     def _limit(cls) -> asyncio.Semaphore:
@@ -395,6 +412,9 @@ class BaseFinancialProvider(ABC):
             if response.status_code == 200:
                 logger.debug("[%s] GET %s → 200 (%dms)", self.name, url, latency)
                 return response.text
+
+            if response.status_code in REFUSAL_STATUSES:
+                self.last_refusal_status = response.status_code
 
             if response.status_code in self._TERMINAL_STATUSES:
                 logger.warning(
@@ -531,6 +551,8 @@ class BaseFinancialProvider(ABC):
                     return resp.json()
                 except Exception:
                     return resp.text
+            if resp.status_code in REFUSAL_STATUSES:
+                self.last_refusal_status = resp.status_code
             if resp.status_code in self._TERMINAL_STATUSES:
                 logger.warning("[%s] POST %s → %d (terminal)", self.name, url, resp.status_code)
                 return None

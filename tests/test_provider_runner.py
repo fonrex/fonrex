@@ -29,6 +29,16 @@ class IsinAwareProvider:
         return StandardFinancials(isin=isin or "NL0000235190", revenue=1.0)
 
 
+class PageAwareProvider:
+    """Takes the page of a mapping besides the ticker, like ZoneBourseProvider."""
+
+    calls: list = []
+
+    async def get_financials(self, ticker=None, isin=None, provider_url=None):
+        type(self).calls.append((ticker, isin, provider_url))
+        return StandardFinancials(revenue=1.0, provider_url=provider_url)
+
+
 class ParallelProbeProvider:
     active = 0
     max_active = 0
@@ -186,6 +196,59 @@ class FinancialProviderRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             IsinAwareProvider.calls, [("https://www.investing.com/equities/eads", None)]
         )
+
+    async def test_mapping_page_keeps_the_ticker_of_the_listing(self):
+        """A page stored by /news for AZN.ST still reaches the provider with AZN.ST."""
+        PageAwareProvider.calls = []
+        page = "https://www.zonebourse.com/cours/action/ASTRAZENECA-PLC-4000930/"
+        mapping = SimpleNamespace(provider_url=page, provider_ticker=None)
+        runner = FinancialProviderRunner(
+            {"ZoneBourse": {"type": "async", "class": PageAwareProvider}}
+        )
+
+        _, raw_providers = await runner.run(
+            ticker="AZN.ST",
+            isin="GB0009895292",
+            provider_params=[],
+            asset_mappings={"zonebourse": mapping},
+        )
+
+        self.assertEqual(PageAwareProvider.calls, [("AZN.ST", None, page)])
+        self.assertEqual(raw_providers["ZoneBourse"], page)
+
+    async def test_mapping_page_uses_the_default_ticker_of_the_provider(self):
+        PageAwareProvider.calls = []
+        page = "https://www.zonebourse.com/cours/action/CREDIT-AGRICOLE-4618/"
+        runner = FinancialProviderRunner(
+            {"ZoneBourse": {"type": "async", "class": PageAwareProvider}}
+        )
+
+        await runner.run(
+            ticker="XCA",
+            isin=None,
+            provider_params=[],
+            asset_mappings={"zonebourse": SimpleNamespace(provider_url=page, provider_ticker=None)},
+            provider_default_tickers={"zonebourse": "ACA.PA"},
+        )
+
+        self.assertEqual(PageAwareProvider.calls, [("ACA.PA", None, page)])
+
+    async def test_mapping_ticker_is_not_given_as_a_page(self):
+        PageAwareProvider.calls = []
+        runner = FinancialProviderRunner(
+            {"ZoneBourse": {"type": "async", "class": PageAwareProvider}}
+        )
+
+        await runner.run(
+            ticker="AZN.ST",
+            isin=None,
+            provider_params=[],
+            asset_mappings={
+                "zonebourse": SimpleNamespace(provider_url=None, provider_ticker="ASTRAZENECA")
+            },
+        )
+
+        self.assertEqual(PageAwareProvider.calls, [("ASTRAZENECA", None, None)])
 
     def test_accepts_isin_reads_the_signature(self):
         accepts = FinancialProviderRunner._accepts_isin

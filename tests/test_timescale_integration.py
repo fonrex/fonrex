@@ -3938,3 +3938,81 @@ class TestCotScriptOnPostgres:
         assert fake_network.calls("fut_fin_txt") == 1
         assert second_output.splitlines()[0].startswith("legacy        fresh")
         assert fake_network.calls("deacot") == 2
+
+
+class TestSingleAssetMappingOnPostgres:
+    """Revision 031: one mapping of no listing per instrument and provider."""
+
+    MAPPINGS = """
+        INSERT INTO assets (id, ticker, name, currency, is_active, isin) VALUES
+         (9101, 'TWICE', 'Doubled mappings', 'EUR', true, 'FR00TEST0311');
+        INSERT INTO asset_listings
+         (id, asset_id, ticker, exchange, currency, source, is_primary, is_active,
+          created_at, updated_at)
+        VALUES (9111, 9101, 'TWICE', 'PAR', 'EUR', 'csv_import', true, true, now(), now());
+        INSERT INTO asset_mappings
+         (id, asset_id, asset_listing_id, provider_name, provider_url, source, is_active,
+          failure_count, created_at, updated_at)
+        VALUES
+         (9121, 9101, NULL, 'ZoneBourse', 'zb-old', 'isin_search', true, 0, now(), now()),
+         (9122, 9101, NULL, 'ZoneBourse', 'zb-new', 'isin_search', true, 0, now(), now()),
+         (9123, 9101, NULL, 'Boursorama', 'bo-old', 'isin_search', false, 0, now(), now()),
+         (9124, 9101, NULL, 'Boursorama', 'bo-active', 'isin_search', true, 0, now(), now()),
+         (9125, 9101, NULL, 'Investing', 'in-found', 'isin_search', true, 0, now(), now()),
+         (9126, 9101, NULL, 'Investing', 'in-manual', 'manual', true, 0, now(), now()),
+         (9127, 9101, 9111, 'ZoneBourse', 'zb-listing', 'isin_search', true, 0, now(), now());
+    """
+
+    @staticmethod
+    def _kept(engine) -> list[int]:
+        with engine.connect() as connection:
+            return (
+                connection.execute(
+                    text("SELECT id FROM asset_mappings WHERE asset_id = 9101 ORDER BY id")
+                )
+                .scalars()
+                .all()
+            )
+
+    @staticmethod
+    def _index(engine) -> str | None:
+        with engine.connect() as connection:
+            return connection.execute(
+                text("SELECT to_regclass('uq_asset_mappings_asset_provider')")
+            ).scalar()
+
+    def test_one_mapping_of_no_listing_is_kept_and_a_second_one_is_refused(
+        self, database_url, engine
+    ):
+        _alembic(database_url, "downgrade", "030")
+        try:
+            assert self._index(engine) is None
+            with engine.begin() as connection:
+                connection.execute(text(self.MAPPINGS))
+            _alembic(database_url, "upgrade", "head")
+
+            # The oldest, then the active one, then the one written by hand; the
+            # mapping of a listing is left alone.
+            assert self._kept(engine) == [9121, 9124, 9126, 9127]
+            assert self._index(engine)
+            with pytest.raises(IntegrityError, match="uq_asset_mappings_asset_provider"):
+                with engine.begin() as connection:
+                    connection.execute(
+                        text("""
+                            INSERT INTO asset_mappings
+                             (asset_id, provider_name, provider_url, source, is_active,
+                              failure_count, created_at, updated_at)
+                            VALUES (9101, 'ZoneBourse', 'zb-again', 'isin_search', true, 0,
+                                    now(), now())
+                        """)
+                    )
+
+            _alembic(database_url, "downgrade", "030")
+            assert self._index(engine) is None
+            assert self._kept(engine) == [9121, 9124, 9126, 9127]
+            _alembic(database_url, "upgrade", "head")
+        finally:
+            _alembic(database_url, "upgrade", "head")
+            with engine.begin() as connection:
+                connection.execute(text("DELETE FROM asset_mappings WHERE asset_id = 9101"))
+                connection.execute(text("DELETE FROM assets WHERE id = 9101"))

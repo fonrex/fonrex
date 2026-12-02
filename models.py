@@ -221,6 +221,16 @@ class AssetMapping(Base):
         Index("idx_asset_mappings_asset_provider", "asset_id", "provider_name"),
         Index("idx_asset_mappings_provider_ticker", "provider_name", "provider_ticker"),
         Index("idx_asset_mappings_active", "provider_name", "is_active"),
+        # NULL listings are never equal in the constraint above: one mapping of the
+        # whole asset per provider (migration 031).
+        Index(
+            "uq_asset_mappings_asset_provider",
+            "asset_id",
+            "provider_name",
+            unique=True,
+            postgresql_where=text("asset_listing_id IS NULL"),
+            sqlite_where=text("asset_listing_id IS NULL"),
+        ),
     )
 
 

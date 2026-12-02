@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database.ticker_suffix import listing_on, ticker_lookups
 from models import Asset, AssetListing, AssetMapping, NewsArticle
@@ -621,8 +621,10 @@ class NewsService:
         """Store the quote page a provider found by its search, for the listing asked.
 
         One row per (listing, provider) — the ``uq_asset_listing_provider`` constraint —
-        or per (asset, provider) without listing; an existing row is updated, never
-        doubled. A mapping written by hand (``source == "manual"``) is never replaced.
+        or per (asset, provider) without listing — ``uq_asset_mappings_asset_provider``;
+        an existing row is updated, never doubled. Two requests can both find no row:
+        the one whose insert is refused reads the row of the other and updates it. A
+        mapping written by hand (``source == "manual"``) is never replaced.
         ``/fundamental`` reads the same row (``AssetRepository.get_asset_context``). A
         database error is logged: the news are answered all the same.
         """
@@ -634,37 +636,50 @@ class NewsService:
             stmt = stmt.where(AssetMapping.asset_id == asset_id).where(
                 AssetMapping.asset_listing_id.is_(None)
             )
-        now = datetime.now(timezone.utc)
+        stmt = stmt.order_by(AssetMapping.id)
         async with self._session() as db:
-            try:
-                existing = (await db.execute(stmt.order_by(AssetMapping.id))).scalars().first()
-                if existing is None:
-                    db.add(
-                        AssetMapping(
-                            asset_id=asset_id,
-                            asset_listing_id=listing_id,
-                            provider_name=provider_name,
-                            provider_url=page_url,
-                            source=source,
-                            confidence_score=1.0,
-                            is_active=True,
-                            failure_count=0,
-                            last_verified_at=now,
-                            created_at=now,
-                            updated_at=now,
+            # A second pass only after an insert lost the race to a concurrent request.
+            for attempt in range(2):
+                now = datetime.now(timezone.utc)
+                try:
+                    existing = (await db.execute(stmt)).scalars().first()
+                    if existing is None:
+                        db.add(
+                            AssetMapping(
+                                asset_id=asset_id,
+                                asset_listing_id=listing_id,
+                                provider_name=provider_name,
+                                provider_url=page_url,
+                                source=source,
+                                confidence_score=1.0,
+                                is_active=True,
+                                failure_count=0,
+                                last_verified_at=now,
+                                created_at=now,
+                                updated_at=now,
+                            )
                         )
-                    )
-                elif existing.source == "manual":
+                    elif existing.source == "manual":
+                        return
+                    else:
+                        existing.provider_url = page_url
+                        existing.source = source
+                        existing.confidence_score = 1.0
+                        existing.is_active = True
+                        existing.failure_count = 0
+                        existing.last_verified_at = now
+                        existing.updated_at = now
+                    await db.commit()
+                except IntegrityError as exc:
+                    await db.rollback()
+                    if attempt == 0:
+                        continue
+                    self._log_unstored(provider_name, asset_id, exc)
                     return
-                else:
-                    existing.provider_url = page_url
-                    existing.source = source
-                    existing.confidence_score = 1.0
-                    existing.is_active = True
-                    existing.failure_count = 0
-                    existing.last_verified_at = now
-                    existing.updated_at = now
-                await db.commit()
+                except SQLAlchemyError as exc:
+                    await db.rollback()
+                    self._log_unstored(provider_name, asset_id, exc)
+                    return
                 logger.info(
                     "[NewsService] %s page of asset %d stored (%s): %s",
                     provider_name,
@@ -672,14 +687,16 @@ class NewsService:
                     source,
                     page_url,
                 )
-            except SQLAlchemyError as exc:
-                logger.warning(
-                    "[NewsService] Could not store the %s page of asset %d: %s",
-                    provider_name,
-                    asset_id,
-                    exc,
-                )
-                await db.rollback()
+                return
+
+    @staticmethod
+    def _log_unstored(provider_name: str, asset_id: int, exc: SQLAlchemyError) -> None:
+        logger.warning(
+            "[NewsService] Could not store the %s page of asset %d: %s",
+            provider_name,
+            asset_id,
+            exc,
+        )
 
     # ── Stats ─────────────────────────────────────────────────────────────────
 

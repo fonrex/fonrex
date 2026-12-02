@@ -2224,6 +2224,80 @@ def _stored(session, provider_name):
     )
 
 
+class TestNewsPageReadByTheFundamentals:
+    """A page stored by /news is read by /fundamental for the listing asked."""
+
+    PAGE = "https://www.zonebourse.com/cours/action/ASTRAZENECA-PLC-4000930/"
+    HTML = (
+        "<html><body><h1>Cours AstraZeneca PLC</h1>"
+        '<div class="is__realtime-last"><span class="js-last">11 234,0</span>'
+        "<sup>GBP</sup></div>"
+        '<div class="grid py-5"><div class="c">Objectif de cours Moyen</div>'
+        '<div class="c-auto"><span class="last">12 500,00</span>GBP</div></div>'
+        "<table><tr><td>Chiffre d'affaires</td><td>45,8 Md</td></tr></table>"
+        "</body></html>"
+    )
+
+    async def test_a_sek_listing_does_not_get_the_figures_of_the_gbp_page(self, fake_network):
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        from financials.provider_runner import FinancialProviderRunner
+        from financials.providers.ZoneBourse_provider import ZoneBourseProvider
+        from models import Asset, AssetListing, AssetMapping, Base
+        from news.news_service import NewsService
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        session.add_all(
+            [
+                Asset(id=7, ticker="AZN", name="AstraZeneca", isin="GB0009895292", is_active=True),
+                AssetListing(
+                    id=71,
+                    asset_id=7,
+                    ticker="AZN",
+                    exchange="STO",
+                    currency="SEK",
+                    is_primary=True,
+                    is_active=True,
+                ),
+            ]
+        )
+        session.commit()
+        try:
+            # /news/AZN.ST found the synthesis page of ZoneBourse and stored it.
+            await NewsService(db_session=_database(session))._remember_provider_mapping(
+                7, 71, "ZoneBourse", self.PAGE, "isin_search"
+            )
+            mapping = session.execute(select(AssetMapping)).scalars().one()
+            fake_network.get("zonebourse.com/cours/action/ASTRAZENECA-PLC-4000930/", _gf_ok(self.HTML))
+
+            # /fundamental/AZN.ST then reads that page through the runner.
+            runner = FinancialProviderRunner(
+                {"ZoneBourse": {"type": "async", "class": ZoneBourseProvider}}
+            )
+            results, raw_providers = await runner.run(
+                ticker="AZN.ST",
+                isin="GB0009895292",
+                provider_params=["ZoneBourse"],
+                asset_mappings={"zonebourse": mapping},
+            )
+        finally:
+            session.close()
+            engine.dispose()
+
+        figures = results["ZoneBourse"]
+        assert raw_providers["ZoneBourse"] == self.PAGE
+        assert figures.get("revenue")
+        assert "price" not in figures
+        assert "currency" not in figures
+        assert "target_price" not in figures
+
+
 class TestNewsServiceMappingScopes:
     """Which mapping a listing reads, and from which scope, on the LVMH catalogue."""
 
@@ -2349,6 +2423,42 @@ class TestNewsServiceRemembersPages:
         [row] = _stored(session, "ZoneBourse")
         assert row.asset_listing_id is None
         assert row.provider_url == "https://www.zonebourse.com/cours/action/B-2/"
+
+    async def test_a_page_stored_meanwhile_by_another_request_is_updated(self, lvmh_session):
+        from news.news_service import NewsService
+
+        session = lvmh_session
+        database = _database(session)
+        lookups = 0
+
+        def execute(statement, *args, **kwargs):
+            # Another request stores its page right after this one found none.
+            nonlocal lookups
+            result = session.execute(statement, *args, **kwargs)
+            lookups += 1
+            if lookups == 1:
+                _add_mapping(session, "ZoneBourse", "https://www.zonebourse.com/cours/action/A-1/")
+            return result
+
+        database.execute = AsyncMock(side_effect=execute)
+        service = NewsService(db_session=database)
+
+        await service._remember_provider_mapping(
+            LVMH_ID, None, "ZoneBourse", "https://www.zonebourse.com/cours/action/B-2/", "isin_search"
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.asset_listing_id is None
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/B-2/"
+        assert lookups == 2
+
+    async def test_a_second_mapping_of_no_listing_is_refused(self, lvmh_session):
+        from sqlalchemy.exc import IntegrityError
+
+        _add_mapping(lvmh_session, "ZoneBourse", "https://www.zonebourse.com/cours/action/A-1/")
+        with pytest.raises(IntegrityError):
+            _add_mapping(lvmh_session, "ZoneBourse", "https://www.zonebourse.com/cours/action/B-2/")
+        lvmh_session.rollback()
 
     async def test_a_mapping_written_by_hand_is_never_replaced(self, lvmh_session):
         session = lvmh_session

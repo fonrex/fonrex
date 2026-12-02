@@ -56,7 +56,7 @@ PLACES: dict[str, frozenset[str]] = {
     "F": frozenset({"francfort", "frankfurt"}),
     "MI": frozenset({"mil", "milan"}),
     "MC": frozenset({"sibe", "madrid"}),
-    "L": frozenset({"lse"}),
+    "L": frozenset({"lse", "lse intl"}),
     "SW": frozenset({"swiss ebs stocks", "six swiss exchange"}),
     "TO": frozenset({"tsx"}),
     "V": frozenset({"tsx venture"}),

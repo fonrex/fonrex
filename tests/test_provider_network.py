@@ -3545,6 +3545,8 @@ class TestBoursoramaResolution:
             ("MC.PA", "https://www.boursorama.com/cours/1rPMC/"),
             ("MOH.DE", "https://www.boursorama.com/cours/1zMOH/"),
             ("MC.SW", "https://www.boursorama.com/cours/2aMC/"),
+            # The London listing of a foreign share is labelled "LSE Intl".
+            ("0HAU.L", "https://www.boursorama.com/cours/2u0HAU.LQ/"),
             ("MC", "https://www.boursorama.com/cours/1rPMC/"),
             (None, "https://www.boursorama.com/cours/1rPMC/"),
             ("MC.MI", None),

@@ -181,11 +181,16 @@ class FinancialProviderRunner:
             )
         return data
 
-    @staticmethod
-    def _accepts_isin(method: Any) -> bool:
+    @classmethod
+    def _accepts_isin(cls, method: Any) -> bool:
         """Tell whether a ``get_financials`` takes an ``isin`` argument besides the ticker."""
+        return cls._accepts_keyword(method, "isin")
+
+    @staticmethod
+    def _accepts_keyword(method: Any, name: str) -> bool:
+        """Tell whether a ``get_financials`` takes the argument ``name`` besides the ticker."""
         try:
-            parameter = inspect.signature(method).parameters.get("isin")
+            parameter = inspect.signature(method).parameters.get(name)
         except (TypeError, ValueError):
             return False
         return parameter is not None and parameter.kind in (
@@ -200,6 +205,7 @@ class FinancialProviderRunner:
         ticker: str,
         expose_extra_fields: bool,
         listing_ticker: Optional[str] = None,
+        page_url: Optional[str] = None,
     ):
         """Run one provider with its search term.
 
@@ -207,14 +213,27 @@ class FinancialProviderRunner:
         ``get_financials`` takes ``isin`` then receives the ticker as well
         (``get_financials("AIR.PA", isin="NL0000235190")``), so that it can choose the
         listing of the place among those of the ISIN instead of losing the suffix.
+
+        ``page_url`` is given when the search term is the page of a mapping: a provider
+        whose ``get_financials`` takes ``provider_url`` then receives the ticker of the
+        listing besides the page (``get_financials("AZN.ST", provider_url=...)``). The
+        page of a company can be the one of another listing: the ticker tells the
+        provider which listing its price, currency and target price must belong to.
         """
         provider_info = self.providers_available[provider_name]
 
         async def run_provider():
             if provider_info["type"] == "async":
                 provider_instance = provider_info["class"]()
-                if (
+                if page_url and self._accepts_keyword(
+                    provider_instance.get_financials, "provider_url"
+                ):
+                    data = await provider_instance.get_financials(
+                        listing_ticker or ticker, provider_url=page_url
+                    )
+                elif (
                     listing_ticker
+                    and not page_url
                     and listing_ticker.strip().upper() != search_term.strip().upper()
                     and self._accepts_isin(provider_instance.get_financials)
                 ):
@@ -298,9 +317,13 @@ class FinancialProviderRunner:
                 searched_by_isin = bool(target_isin and search_term) and (
                     search_term.strip().upper() == target_isin.strip().upper()
                 )
+                mapping = asset_mappings.get(provider_name.lower())
+                searched_by_page = bool(search_term) and (
+                    getattr(mapping, "provider_url", None) == search_term
+                )
                 listing_ticker = (
                     (provider_default_tickers or {}).get(provider_name.lower()) or ticker
-                    if searched_by_isin
+                    if searched_by_isin or searched_by_page
                     else None
                 )
                 payload, provider_url = await self._execute_provider(
@@ -309,6 +332,7 @@ class FinancialProviderRunner:
                     ticker,
                     expose_extra_fields=expose_extra_fields,
                     listing_ticker=listing_ticker,
+                    page_url=search_term if searched_by_page else None,
                 )
                 if provider_url:
                     raw_providers[provider_name] = provider_url

@@ -2840,7 +2840,9 @@ class TestMarketWatchNewsProvider:
         assert url == "https://www.marketwatch.com/investing/stock/aapl?countrycode=fr"
         assert params is None
         url, _ = build("SPY", "https://www.marketwatch.com/investing/fund/spy/")
-        assert url == "https://www.marketwatch.com/investing/fund/spy/"
+        assert url == "https://www.marketwatch.com/investing/fund/spy"
+        url, _ = build("AAPL", "https://www.marketwatch.com/investing/stock/aapl/news")
+        assert url == "https://www.marketwatch.com/investing/stock/aapl"
 
     @pytest.mark.parametrize(
         "provider_url",
@@ -2850,7 +2852,7 @@ class TestMarketWatchNewsProvider:
             "https://user@www.marketwatch.com/investing/stock/aapl",
             "https://www.marketwatch.com:8443/investing/stock/aapl",
             "https://www.marketwatch.com/story/apple",
-            "https://www.marketwatch.com/investing/stock/aapl/news",
+            "https://www.marketwatch.com/investing/stock/aapl/other",
             "ftp://www.marketwatch.com/investing/stock/aapl",
             "https://www.marketwatch.com:bad/investing/stock/aapl",
         ],

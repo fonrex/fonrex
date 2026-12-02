@@ -112,6 +112,21 @@ class TestFeed:
         assert [item.title for item in items] == ["Airbus delivers"]
 
     @pytest.mark.asyncio
+    async def test_mc_pa_asks_mc_and_takes_lvmh_in_paris(self, fake_network):
+        fake_network.get(
+            AUTOSUGGEST,
+            _autosuggest(_stock("aeuq7w", "MCA", "FR"), _stock("ae96u2", "MC", "FR")),
+        )
+        fake_network.get(FEED, _feed(_card("LVMH sales", "ae96u2")))
+
+        items = await MSNFinanceNewsProvider().fetch(ticker="MC.PA")
+
+        assert fake_network.requests[0].url.params["query"] == "MC"
+        assert fake_network.requests[1].url.params["entityids"] == "ae96u2"
+        assert fake_network.requests[1].url.params["contentType"] == "article"
+        assert [item.title for item in items] == ["LVMH sales"]
+
+    @pytest.mark.asyncio
     async def test_cards_padded_by_msn_are_left_out(self, fake_network):
         fake_network.get(AUTOSUGGEST, _autosuggest(_stock("a213c7", "PODD", "US")))
         fake_network.get(
@@ -233,3 +248,16 @@ class TestCards:
         assert provider._extract_image({"images": images}) == "https://img.com/2.jpg"
         assert provider._extract_image({"images": "none"}) is None
         assert provider._extract_image({}) is None
+
+    def test_the_image_of_an_older_card_shape_is_read(self):
+        provider = MSNFinanceNewsProvider()
+        assert (
+            provider._extract_image({"imageUrl": "https://img.com/1.jpg"})
+            == "https://img.com/1.jpg"
+        )
+        assert provider._extract_image({"image": {"url": "https://img.com/2.jpg"}}) == (
+            "https://img.com/2.jpg"
+        )
+        assert provider._extract_image({"thumbnail": {"imageUrl": "https://img.com/3.jpg"}}) == (
+            "https://img.com/3.jpg"
+        )

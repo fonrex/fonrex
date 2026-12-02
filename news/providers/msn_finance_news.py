@@ -103,7 +103,7 @@ class MSNFinanceNewsProvider(BaseFinancialProvider):
             "DisableTypeSerialization": "true",
             "apikey": api_key(),
             "cm": MARKET,
-            "contentType": "article,video",
+            "contentType": "article",
             "entityids": sec_id,
             "it": "web",
             "ocid": "finance-data-feeds",
@@ -162,7 +162,13 @@ class MSNFinanceNewsProvider(BaseFinancialProvider):
             for image in images:
                 if isinstance(image, dict) and _text(image.get("url")):
                     return _text(image.get("url"))
-        return None
+        # Older card shapes: imageUrl, image.url, thumbnail.url / thumbnail.imageUrl.
+        for key in ("image", "thumbnail"):
+            nested = _object(card.get(key))
+            url = _text(nested.get("url")) or _text(nested.get("imageUrl"))
+            if url:
+                return url
+        return _text(card.get("imageUrl"))
 
 
 def _tags(card: dict, sec_id: str) -> bool:

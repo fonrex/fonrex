@@ -44,7 +44,7 @@ MW_COUNTRY_MAP: dict = {
 
 
 _EASTERN = ZoneInfo("America/New_York")
-_PAGE_PATH = re.compile(r"^/investing/(stock|fund)/[^/]+/?$", re.I)
+_PAGE_PATH = re.compile(r"^(/investing/(?:stock|fund)/[^/]+)(?:/news)?/?$", re.I)
 
 
 class MarketWatchNewsProvider(BaseFinancialProvider):
@@ -119,10 +119,13 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
             or (parsed.hostname or "").lower() != "www.marketwatch.com"
             or port not in (None, 80, 443)
             or parsed.username
-            or not _PAGE_PATH.match(parsed.path)
         ):
             return None
-        return urlunparse(("https", "www.marketwatch.com", parsed.path, "", parsed.query, ""))
+        # /news redirects to the page itself: the stories are there.
+        match = _PAGE_PATH.match(parsed.path)
+        if not match:
+            return None
+        return urlunparse(("https", "www.marketwatch.com", match.group(1), "", parsed.query, ""))
 
     # ── parsing ───────────────────────────────────────────────────────────────
 

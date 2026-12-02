@@ -55,11 +55,11 @@ MODULE_THRESHOLDS = {
     "financials/enrichment/stockanalysis_quarters.py": 95.0,
     "financials/enrichment/statement_store.py": 95.0,
     # Cross-cutting helpers: settings read from the environment, usage log.
-    "settings.py": 95.0,
+    "settings.py": 100.0,
     "usage_recorder.py": 95.0,
     # Data providers: parsers checked against real pages, search and download
     # checked against a simulated network.
-    "financials/providers/base.py": 99.0,
+    "financials/providers/base.py": 100.0,
     "financials/providers/boe.py": 100.0,
     "financials/providers/Barrons_provider.py": 96.5,
     "financials/providers/BourseDirect_provider.py": 94.0,

@@ -3,6 +3,7 @@
 Unit tests for MSNFinanceNewsProvider: the autosuggest, then the feed of the listing.
 """
 
+import json
 from datetime import datetime, timezone
 
 import httpx
@@ -63,6 +64,12 @@ class TestListingChoice:
         stocks = [_stock("ae7bur", "AIR", "FR"), _stock("a1n6z2", "AIR", "US")]
         assert select_listing(stocks, "AIR")["SecId"] == "a1n6z2"
         assert select_listing(stocks[:1], "AIR")["SecId"] == "ae7bur"
+
+    def test_an_entry_written_as_a_json_string_is_read(self):
+        stocks = [json.dumps(_stock("ae7bur", "AIR", "FR")), "{not json", 42]
+
+        assert select_listing(stocks, "AIR.PA")["SecId"] == "ae7bur"
+        assert select_listing(["{not json"], "AIR.PA") is None
 
     def test_another_symbol_is_never_taken(self):
         assert select_listing([_stock("aeuq7w", "MCA", "FR")], "MC.PA") is None

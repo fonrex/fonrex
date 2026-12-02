@@ -4,15 +4,17 @@
 InvestingComNewsProvider — news from Investing.com.
 
 Worldwide coverage, excellent quality.
-Moderate Cloudflare protection — uses the shared Investing session headers.
-
 The news of a share are on ``/equities/<slug>-news`` of the edition of its equity
 page (``www`` in English, ``fr`` in French). The equity page comes from the
 ``Investing`` mapping (the one ``/fundamental`` reads), else from the search of
 ``InvestingProvider`` (ISIN first, the listing of the place the ticker names), in the
-same session; a page found that way is handed to ``remember_mapping`` once its news page answered. Without
-``FONREX_PROXY_URL`` Cloudflare may refuse a server's address (HTTP 403): nothing is
-returned then.
+same session; a page found that way is handed to ``remember_mapping`` once its news
+page answered.
+
+Cloudflare refuses the connections of many addresses (HTTP 403) and the JSON
+service of its news tabs sits behind it as well: the provider is used behind
+``FONREX_PROXY_URL`` only (``requires_proxy_by_default``), unless it is named in
+``NEWS_PROVIDERS``. It sends the fixed session headers of ``InvestingProvider``.
 """
 
 import logging
@@ -41,6 +43,7 @@ class InvestingComNewsProvider(BaseFinancialProvider):
     mapping_key = "investing"
     mapping_provider_name = "Investing"
     timeout = 12.0
+    requires_proxy_by_default = True
     BASE_URL = "https://www.investing.com/equities"
 
     async def fetch(
@@ -54,7 +57,8 @@ class InvestingComNewsProvider(BaseFinancialProvider):
         **kwargs,
     ) -> List[RawNewsItem]:
         page = self._mapped_page(provider_url, provider_ticker)
-        headers = self._get_headers({**session_headers(), "Cache-Control": "no-cache"})
+        # The same browser fingerprint as InvestingProvider: no DNT, no Cache-Control.
+        headers = session_headers()
         source: Optional[str] = None  # set when the page comes from a search
         async with self._session(headers=headers) as client:
             if page is None:
@@ -73,7 +77,7 @@ class InvestingComNewsProvider(BaseFinancialProvider):
                 logger.warning("[investing_com] %s unreachable: %s", url, exc)
                 return []
             if response.status_code != 200:
-                logger.warning("[investing_com] HTTP %d for %s", response.status_code, url)
+                logger.debug("[investing_com] HTTP %d for %s", response.status_code, url)
                 return []
             html = response.text
 

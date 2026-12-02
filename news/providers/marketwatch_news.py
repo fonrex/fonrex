@@ -3,13 +3,21 @@
 """
 MarketWatchNewsProvider — news from MarketWatch.
 
-URL pattern : https://www.marketwatch.com/investing/stock/{ticker}/news
+URL pattern : https://www.marketwatch.com/investing/stock/{ticker}
+(``/news`` redirects to it: the stories are in the page itself).
+
+MarketWatch sits behind DataDome, which answers HTTP 401 to every direct
+connection that does not run its script. The provider is therefore used behind
+``FONREX_PROXY_URL`` only (``requires_proxy_by_default``), unless it is named in
+``NEWS_PROVIDERS``.
 """
 
 import logging
 import re
 from datetime import datetime, timezone
 from typing import List, Optional
+from urllib.parse import urlparse, urlunparse
+from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
 
@@ -35,9 +43,14 @@ MW_COUNTRY_MAP: dict = {
 }
 
 
+_EASTERN = ZoneInfo("America/New_York")
+_PAGE_PATH = re.compile(r"^/investing/(stock|fund)/[^/]+/?$", re.I)
+
+
 class MarketWatchNewsProvider(BaseFinancialProvider):
     name = "marketwatch"
     timeout = 10.0
+    requires_proxy_by_default = True
     BASE_URL = "https://www.marketwatch.com/investing/stock"
 
     async def fetch(
@@ -52,7 +65,7 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
         if not symbol:
             return []
 
-        url, params = self._build_url(symbol)
+        url, params = self._build_url(symbol, provider_url)
         if not url:
             return []
 
@@ -71,11 +84,15 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
 
     # ── URL building ──────────────────────────────────────────────────────────
 
-    def _build_url(self, ticker: str):
+    def _build_url(self, ticker: str, provider_url: Optional[str] = None):
         """
-        US ticker (no suffix)   : /stock/{ticker.lower()}/news
-        EU ticker with a suffix : /stock/{base}/news?countrycode={cc}
+        A mapped page of marketwatch.com : used as it is (https, no other host)
+        US ticker (no suffix)            : /stock/{ticker.lower()}
+        EU ticker with a suffix          : /stock/{base}?countrycode={cc}
         """
+        page = self._mapped_page(provider_url)
+        if page:
+            return page, None
         params: Optional[dict] = None
         base_ticker = ticker
         for suffix, cc in MW_COUNTRY_MAP.items():
@@ -84,8 +101,28 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
                 params = {"countrycode": cc}
                 break
 
-        url = f"{self.BASE_URL}/{base_ticker.lower()}/news"
+        url = f"{self.BASE_URL}/{base_ticker.lower()}"
         return url, params
+
+    @staticmethod
+    def _mapped_page(provider_url: Optional[str]) -> Optional[str]:
+        """The stock or fund page of ``www.marketwatch.com``, or ``None`` for any other URL."""
+        if not provider_url:
+            return None
+        try:
+            parsed = urlparse(provider_url.strip())
+            port = parsed.port
+        except ValueError:
+            return None
+        if (
+            parsed.scheme not in ("http", "https")
+            or (parsed.hostname or "").lower() != "www.marketwatch.com"
+            or port not in (None, 80, 443)
+            or parsed.username
+            or not _PAGE_PATH.match(parsed.path)
+        ):
+            return None
+        return urlunparse(("https", "www.marketwatch.com", parsed.path, "", parsed.query, ""))
 
     # ── parsing ───────────────────────────────────────────────────────────────
 
@@ -94,7 +131,8 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
         items: List[RawNewsItem] = []
 
         article_containers = (
-            soup.select("div.article__content")
+            soup.select("div.element--article")
+            or soup.select("div.article__content")
             or soup.select("article.article--story")
             or soup.select("div.collection__elements article")
             or soup.select("div[data-layout='article']")
@@ -125,31 +163,20 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
             if not title or len(title) < 5:
                 continue
 
-            # Date
-            published_at: Optional[datetime] = None
-            time_tag = container.find("time") or container.find(
-                class_=re.compile(r"timestamp|pubdate", re.I)
-            )
-            if time_tag:
-                dt_attr = time_tag.get("datetime") or time_tag.get("data-est")
-                if dt_attr:
-                    try:
-                        published_at = datetime.fromisoformat(dt_attr.replace("Z", "+00:00"))
-                        if published_at.tzinfo is None:
-                            published_at = published_at.replace(tzinfo=timezone.utc)
-                    except ValueError:
-                        pass
+            published_at = self._published_at(container)
 
-            # Author / source
+            # Source (the agency of a story that is not MarketWatch's) and author
+            provider_tag = container.find(class_=re.compile(r"article__provider", re.I))
+            source = self._clean(provider_tag, "on ") or "MarketWatch"
             author_tag = container.find(class_=re.compile(r"author|byline", re.I))
-            author = author_tag.get_text(strip=True) if author_tag else None
+            author = self._clean(author_tag, "by ")
 
             items.append(
                 RawNewsItem(
                     title=title,
                     url=url,
                     author=author,
-                    source="MarketWatch",
+                    source=source,
                     published_at=published_at,
                     language="en",
                     provider=self.name,
@@ -157,3 +184,46 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
             )
 
         return items
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _clean(tag, prefix: str) -> Optional[str]:
+        """The text of a tag without its leading ``on `` / ``by ``, or ``None``."""
+        text = tag.get_text(strip=True) if tag else ""
+        if text.lower().startswith(prefix.strip().lower() + " "):
+            text = text[len(prefix) :].strip()
+        return text or None
+
+    @staticmethod
+    def _published_at(container) -> Optional[datetime]:
+        """The publication time in UTC.
+
+        The container holds it in milliseconds since the epoch (``data-timestamp``),
+        also for the stories of the last hour, whose ``<span>`` only says "38 minutes
+        ago". ``datetime`` and ``data-est`` (US Eastern time, not UTC) are fallbacks.
+        """
+        millis = container.get("data-timestamp")
+        if millis and str(millis).isdigit():
+            try:
+                return datetime.fromtimestamp(int(millis) / 1000, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                pass
+        time_tag = container.find("time") or container.find(
+            class_=re.compile(r"timestamp|pubdate", re.I)
+        )
+        if not time_tag:
+            return None
+        if time_tag.get("datetime"):
+            raw, zone = time_tag["datetime"], timezone.utc
+        elif time_tag.get("data-est"):
+            raw, zone = time_tag["data-est"], _EASTERN
+        else:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=zone)
+        return parsed.astimezone(timezone.utc)

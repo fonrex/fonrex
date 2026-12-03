@@ -29,6 +29,7 @@ from financials.providers.InvestirLesEchos_provider import InvestirLesEchosProvi
 from financials.providers.Marketwatch_provider import MarketwatchProvider
 from financials.providers.MorningStar_provider import MorningStarProvider
 from financials.providers.Msn_provider import MsnProvider
+from financials.providers.stockanalysis import MAX_BYTES, StockAnalysisQuarters
 from financials.providers.wallStreetJournal_provider import WallStreetJournalProvider
 from financials.providers.ZoneBourse_provider import ZoneBourseProvider
 
@@ -3464,3 +3465,63 @@ class TestMorningStarJoinsTheCommonBase:
         assert metrics.morningstar_id == "0P0000OQN8"
         assert fake_network.calls(TestMorningStar.SCREENER) == 2
         assert fake_network.backoffs == [1.0]
+
+STOCKANALYSIS_FIXTURES = Path(__file__).parent / "fixtures" / "stockanalysis"
+#: The quarterly income statement of SAP, captured from the site and reduced to the rows read.
+#: It stays outside ``tests/fixtures/providers``: that folder is reserved for the snapshot
+#: parsers of ``/fundamental``, and this page feeds ``financial_statements``.
+STOCKANALYSIS_PAGE = (STOCKANALYSIS_FIXTURES / "sap_income_quarterly.html").read_text(
+    encoding="utf-8"
+)
+
+
+class TestStockAnalysis:
+    """The quarterly income statement page: the request, the guards, the refusal."""
+
+    async def test_the_page_is_read_from_the_exchange_path_of_the_ticker(self, fake_network):
+        fake_network.get("stockanalysis.com", ok(STOCKANALYSIS_PAGE))
+
+        parsed = await StockAnalysisQuarters().quarters("SAP.DE")
+
+        assert parsed is not None
+        assert parsed.periods
+        assert fake_network.urls("stockanalysis.com") == [
+            "https://stockanalysis.com/quote/etr/SAP/financials/income-statement/?p=quarterly"
+        ]
+
+    async def test_a_suffix_without_a_path_costs_no_request(self, fake_network):
+        # An unmapped suffix is an instrument on an exchange the site may name differently;
+        # asking anyway would read the page of another listing.
+        assert await StockAnalysisQuarters().quarters("XYZ.QQ") is None
+        assert fake_network.requests == []
+
+    async def test_a_blocked_request_is_not_a_page(self, fake_network):
+        fake_network.get("stockanalysis.com", status(403))
+
+        assert await StockAnalysisQuarters().quarters("SAP.DE") is None
+
+    async def test_a_page_without_a_quarter_is_not_a_page(self, fake_network):
+        # A redirect to a notice or to another document must not read as an empty statement.
+        fake_network.get("stockanalysis.com", ok("<html><body>Just a moment</body></html>"))
+
+        assert await StockAnalysisQuarters().quarters("SAP.DE") is None
+
+    async def test_a_page_that_states_no_scale_is_not_a_page(self, fake_network):
+        # Without the scale line the figures could be millions or thousands; a written period is
+        # never revisited, so the page is refused instead of read on a guess.
+        fake_network.get(
+            "stockanalysis.com",
+            ok(
+                "<table>"
+                "<tr><td>Period Ending</td><td>Sep '26 Sep 30, 2026</td></tr>"
+                "<tr><td>Revenue</td><td>10,270</td></tr>"
+                "</table>"
+            ),
+        )
+
+        assert await StockAnalysisQuarters().quarters("SAP.DE") is None
+
+    async def test_a_page_beyond_the_cap_is_refused(self, fake_network):
+        fake_network.get("stockanalysis.com", ok("x" * (MAX_BYTES + 1)))
+
+        assert await StockAnalysisQuarters().quarters("SAP.DE") is None

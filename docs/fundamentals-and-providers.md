@@ -86,7 +86,12 @@ Boursorama and ZoneBourse publish estimates for the current fiscal year, GoogleF
 `/fundamental/deep` is not an endpoint of this step: the quarters are written into the same
 `financial_statements` table the enrichment fills, and the endpoint answers with them.
 
-Yahoo hands over five or six quarters for a European paper and eight for a US one; stockanalysis.com publishes twenty in one plain table. `financials/enrichment/stockanalysis_quarters.py` reads that table for the periods `financial_statements` is missing and writes them through the store the Yahoo enrichment uses (`financials/enrichment/statement_store.py`), so `/fundamental/deep` answers with the longer series without a route of its own. The module sits in `financials/enrichment/` and not under `financials/providers/` on purpose: it extends `BaseFinancialProvider` only for the HTTP policy of the project (retries, limiter, User-Agent rotation, optional proxy), it is registered nowhere, and no `/fundamental` call reaches it. A provider answers with one snapshot of ratios; a quarter cannot come out of one.
+Yahoo hands over five or six quarters for a European paper and eight for a US one; stockanalysis.com publishes twenty in one plain table. Two modules share the work, on the same boundary as `financials/providers/esef.py` and `financials/esef_statements.py`:
+
+- `financials/providers/stockanalysis.py` reads the page: the URL of an instrument, the parser and the guards that refuse a page it cannot trust. It is registered in `SPECIALIZED_PROVIDER_SPECS`, so `/health` reports an import failure and `/fundamental` never calls it - a fundamentals provider answers with one snapshot of ratios, and a quarter cannot come out of one.
+- `financials/enrichment/stockanalysis_quarters.py` is the database side: which periods the table is missing, the currency and fiscal-calendar guards, the cooldown, and the write through the store the Yahoo enrichment uses (`financials/enrichment/statement_store.py`).
+
+So `/fundamental/deep` answers with the longer series without a route of its own.
 
 Five rules shape the backfill:
 
@@ -97,6 +102,12 @@ Five rules shape the backfill:
 - **Nothing is fetched without a reason.** The backfill is off by default (`STOCKANALYSIS_MIN_QUARTERS=0`: the site's terms forbid automated collection, so switching it on is an operator decision); an asset that holds no income statement at all — an ETF, a fund, an index — is never asked; and an attempt that added nothing keeps that asset quiet for `STOCKANALYSIS_COOLDOWN_SECONDS` (21600 by default, 0 switches it off).
 
 The step runs after the statements of the Yahoo enrichment and outside its parallel gather: it counts what that step wrote. The database work runs through `concurrency.run_sync`, off the event loop.
+
+The cooldown is a traffic guard, not stored state: it lives in the memory of the process that
+made the attempt. It starts empty after a restart, every worker keeps its own, and an entry is
+kept per asset and ticker for as long as the process runs - a few bytes each, never written
+back. An operator running several workers therefore sees each of them pay one attempt of its
+own before it stays quiet, and nothing is shared between them.
 
 ### Specialized Endpoints
 

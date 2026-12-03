@@ -17,6 +17,7 @@ import pytest
 
 from financials.enrichment import statement_store
 from financials.enrichment import stockanalysis_quarters as quarters
+from financials.providers import stockanalysis as reader
 
 #: Not under ``fixtures/providers``: that folder is read by ``test_provider_real_pages``, which
 #: expects every fixture there to belong to a registered provider. This page belongs to none -
@@ -38,7 +39,7 @@ def no_cooldown_carries_over():
     quarters._cooldown_until.clear()
 
 
-def as_comparable(parsed: quarters.Page) -> dict[str, dict[str, float]]:
+def as_comparable(parsed: reader.Page) -> dict[str, dict[str, float]]:
     """The parsed periods in the shape of the fixture's ``expected`` block."""
     return {
         period["period_end"].isoformat(): {
@@ -54,15 +55,15 @@ class TestTheParsedPage:
     def test_the_scale_and_the_currency_are_read_from_the_page(self):
         # "Financials in millions EUR." - the figures below are in millions and the currency is
         # read, not assumed: a London line reports in pounds and a German one in euro.
-        parsed = quarters.parse(page_text())
+        parsed = reader.parse(page_text())
         assert parsed.multiplier == Decimal(1_000_000)
         assert parsed.currency == EXPECTED["page_says"]["currency"]
 
     def test_every_quarter_carries_what_the_page_displays(self):
-        assert as_comparable(quarters.parse(page_text())) == EXPECTED["expected"]
+        assert as_comparable(reader.parse(page_text())) == EXPECTED["expected"]
 
     def test_the_quarters_are_newest_first(self):
-        ends = [period["period_end"] for period in quarters.parse(page_text()).periods]
+        ends = [period["period_end"] for period in reader.parse(page_text()).periods]
         assert ends == sorted(ends, reverse=True)
 
     def test_a_thousands_page_is_scaled_by_a_thousand(self):
@@ -76,7 +77,7 @@ class TestTheParsedPage:
             "<tr><td>EPS (Diluted)</td><td>0.12</td></tr>"
             "</table>"
         )
-        parsed = quarters.parse(page)
+        parsed = reader.parse(page)
         assert parsed.currency == "GBP"
         assert parsed.periods == [
             {
@@ -96,18 +97,18 @@ class TestTheParsedPage:
             "<tr><td>Revenue</td><td>1,500</td></tr>"
             "</table>"
         )
-        assert quarters.parse(page).periods == []
+        assert reader.parse(page).periods == []
 
     def test_a_cell_without_a_full_date_is_no_period_end(self):
         # The short form ("Sep '26") appears on the page too; a month with no such day is not
         # a date either, and both must stay None rather than become the first of the month.
-        assert quarters.period_end_of("Sep '26 Sep 30, 2026") == date(2026, 9, 30)
-        assert quarters.period_end_of("Sep '26") is None
-        assert quarters.period_end_of("Feb 30, 2026") is None
+        assert reader.period_end_of("Sep '26 Sep 30, 2026") == date(2026, 9, 30)
+        assert reader.period_end_of("Sep '26") is None
+        assert reader.period_end_of("Feb 30, 2026") is None
 
     def test_a_page_without_dates_carries_no_quarter(self):
         page = "<div>Financials in millions EUR.</div><table><tr><td>Revenue</td><td>1,500</td></tr></table>"
-        assert quarters.parse(page).periods == []
+        assert reader.parse(page).periods == []
 
     def test_a_page_that_states_no_scale_is_refused(self):
         # Millions are a guess the site does not always make: a table in thousands read as
@@ -118,7 +119,7 @@ class TestTheParsedPage:
             "<tr><td>Revenue</td><td>1,500</td></tr>"
             "</table>"
         )
-        parsed = quarters.parse(page)
+        parsed = reader.parse(page)
         assert parsed.multiplier is None
         assert parsed.periods == []
         assert not parsed
@@ -132,25 +133,25 @@ class TestTheParsedPage:
             "<tr><td>EPS (Diluted)</td><td>1.10</td></tr>"
             "</table>"
         )
-        assert quarters.parse(page).periods == [
+        assert reader.parse(page).periods == [
             {"period_end": date(2026, 9, 30), "eps_diluted": Decimal("1.10")}
         ]
 
 
 class TestTheUrl:
     def test_a_german_ticker_uses_the_path_of_its_exchange(self):
-        assert quarters.url_for("SAP.DE") == (
+        assert reader.url_for("SAP.DE") == (
             "https://stockanalysis.com/quote/etr/SAP/financials/income-statement/?p=quarterly"
         )
 
     def test_a_us_ticker_uses_the_plain_path(self):
-        assert quarters.url_for("msft") == (
+        assert reader.url_for("msft") == (
             "https://stockanalysis.com/stocks/msft/financials/income-statement/?p=quarterly"
         )
 
     def test_a_suffix_without_a_known_path_is_refused(self):
         # Better no second source than a page of another instrument.
-        assert quarters.url_for("XYZ.QQ") is None
+        assert reader.url_for("XYZ.QQ") is None
 
 
 class TestWhatGetsWritten:
@@ -227,11 +228,11 @@ class TestTheStore:
 class Recorder:
     """Stands in for the provider: it answers with a page and remembers that it was asked."""
 
-    def __init__(self, page: quarters.Page | None):
+    def __init__(self, page: reader.Page | None):
         self.page = page
         self.asked: list[str] = []
 
-    async def quarters(self, ticker: str) -> quarters.Page | None:
+    async def quarters(self, ticker: str) -> reader.Page | None:
         self.asked.append(ticker)
         return self.page
 
@@ -327,7 +328,7 @@ class TestTheStoredTable:
         monkeypatch.setenv("STOCKANALYSIS_MIN_QUARTERS", "20")
         _, install = written
         install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 "EUR",
                 [
@@ -343,65 +344,6 @@ class TestTheStoredTable:
         assert await quarters.backfill(database, 1, "SAP.DE") == 1
         assert stored(database, date(2026, 9, 30)).revenue == Decimal("100.00")
         assert stored(database, date(2026, 6, 30)).revenue == Decimal("300.00")
-
-
-class TestTheRequest:
-    """The request itself, through the HTTP policy of the project rather than a real socket."""
-
-    async def test_the_page_is_read_from_the_exchange_path_of_the_ticker(self, fake_network):
-        fake_network.get("stockanalysis.com", httpx.Response(200, text=page_text()))
-
-        parsed = await quarters.StockAnalysisQuarters().quarters("SAP.DE")
-
-        assert parsed is not None
-        assert len(parsed.periods) == len(EXPECTED["expected"])
-        assert fake_network.urls("stockanalysis.com") == [
-            "https://stockanalysis.com/quote/etr/SAP/financials/income-statement/?p=quarterly"
-        ]
-
-    async def test_a_suffix_without_a_path_costs_no_request(self, fake_network):
-        # An unmapped suffix is an instrument on an exchange the site may name differently;
-        # asking anyway would read the page of another listing.
-        assert await quarters.StockAnalysisQuarters().quarters("XYZ.QQ") is None
-        assert fake_network.requests == []
-
-    async def test_a_blocked_request_is_not_a_page(self, fake_network):
-        fake_network.get("stockanalysis.com", httpx.Response(403, text="Forbidden"))
-
-        assert await quarters.StockAnalysisQuarters().quarters("SAP.DE") is None
-
-    async def test_a_page_without_a_quarter_is_not_a_page(self, fake_network):
-        # A redirect to a notice or to another document must not read as an empty statement.
-        fake_network.get(
-            "stockanalysis.com", httpx.Response(200, text="<html><body>Just a moment</body></html>")
-        )
-
-        assert await quarters.StockAnalysisQuarters().quarters("SAP.DE") is None
-
-    async def test_a_page_that_states_no_scale_is_not_a_page(self, fake_network):
-        # Without the scale line the figures could be millions or thousands; a written period is
-        # never revisited, so the page is refused instead of read on a guess.
-        fake_network.get(
-            "stockanalysis.com",
-            httpx.Response(
-                200,
-                text=(
-                    "<table>"
-                    "<tr><td>Period Ending</td><td>Sep '26 Sep 30, 2026</td></tr>"
-                    "<tr><td>Revenue</td><td>10,270</td></tr>"
-                    "</table>"
-                ),
-            ),
-        )
-
-        assert await quarters.StockAnalysisQuarters().quarters("SAP.DE") is None
-
-    async def test_a_page_beyond_the_cap_is_refused(self, fake_network):
-        fake_network.get(
-            "stockanalysis.com", httpx.Response(200, text="x" * (quarters.MAX_BYTES + 1))
-        )
-
-        assert await quarters.StockAnalysisQuarters().quarters("SAP.DE") is None
 
 
 class TestTheBackfill:
@@ -428,7 +370,7 @@ class TestTheBackfill:
             quarters, "stored_quarters", lambda _db, _asset: {date(2026, 9, 30): "EUR"}
         )
         provider = install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 "EUR",
                 [
@@ -459,7 +401,7 @@ class TestTheBackfill:
             quarters, "stored_quarters", lambda _db, _asset: {date(2026, 9, 30): "EUR"}
         )
         install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 "EUR",
                 [{"period_end": date(2026, 9, 30), "revenue": Decimal(1)}],
@@ -485,7 +427,7 @@ class TestTheBackfill:
             return len(rows)
 
         install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 "EUR",
                 [{"period_end": date(2026, 9, 30), "revenue": Decimal(1)}],
@@ -526,7 +468,7 @@ class TestThePageShape:
             "<tr><td>EPS (Diluted)</td><td>&minus;0.42</td></tr>"
             "</table>"
         )
-        parsed = quarters.parse(page)
+        parsed = reader.parse(page)
         assert parsed.periods == [
             {
                 "period_end": date(2025, 9, 30),
@@ -545,7 +487,7 @@ class TestThePageShape:
             "<tr><td>Revenue</td><td>40,000</td><td>10,270</td></tr>"
             "</table>"
         )
-        assert quarters.parse(page).periods == []
+        assert reader.parse(page).periods == []
 
     def test_a_second_table_does_not_borrow_the_dates_of_the_first(self):
         # Both blocks start with a Period Ending row. A date of one block must never receive the
@@ -561,22 +503,22 @@ class TestThePageShape:
             "<tr><td>Gross Margin</td><td>41.5%</td></tr>"
             "</table>"
         )
-        periods = quarters.parse(page).periods
+        periods = reader.parse(page).periods
         assert [period["period_end"] for period in periods] == [date(2025, 6, 30)]
         assert periods[0]["revenue"] == Decimal(9_000_000_000)
 
 
 class TestTheUrlEdges:
     def test_an_index_has_no_company_page(self):
-        assert quarters.url_for("^GSPC") is None
+        assert reader.url_for("^GSPC") is None
 
     def test_an_empty_symbol_builds_no_path(self):
-        assert quarters.url_for("") is None
-        assert quarters.url_for("   ") is None
+        assert reader.url_for("") is None
+        assert reader.url_for("   ") is None
 
     def test_a_symbol_with_a_separator_builds_no_path(self):
         # "BRK/B" would become a path the site answers with another document, or with nothing.
-        assert quarters.url_for("BRK/B") is None
+        assert reader.url_for("BRK/B") is None
 
 
 class TestTheQuarterSpacing:
@@ -601,7 +543,7 @@ class TestTheQuarterSpacing:
             {"period_end": date(2026, 6, 30)},
             {"period_end": date(2026, 3, 31)},
         ]
-        assert quarters.periods_are_quarterly(periods) is True
+        assert reader.periods_are_quarterly(periods) is True
 
     def test_one_missing_quarter_does_not_make_a_page_semi_annual(self):
         # A gap of two quarters is a quarter the site does not publish, not a six-month filer.
@@ -611,7 +553,7 @@ class TestTheQuarterSpacing:
             {"period_end": date(2025, 12, 31)},
             {"period_end": date(2025, 9, 30)},
         ]
-        assert quarters.periods_are_quarterly(periods) is True
+        assert reader.periods_are_quarterly(periods) is True
 
 
 class TestTheFiscalCalendar:
@@ -660,7 +602,7 @@ class TestTheCurrencyGuard:
             quarters, "stored_quarters", lambda _db, _asset: {date(2026, 9, 30): "EUR"}
         )
         provider = install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 "USD",
                 [{"period_end": date(2026, 6, 30), "revenue": Decimal(2)}],
@@ -678,7 +620,7 @@ class TestTheCurrencyGuard:
             quarters, "stored_quarters", lambda _db, _asset: {date(2026, 9, 30): "EUR"}
         )
         install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 None,
                 [{"period_end": date(2026, 6, 30), "revenue": Decimal(2)}],
@@ -753,7 +695,7 @@ class TestTheStoredTypes:
     def test_a_share_count_is_a_whole_number(self):
         # ``shares_basic`` and ``shares_diluted`` are BigInteger columns: a Decimal raises on
         # SQLite ("type 'decimal.Decimal' is not supported") and on asyncpg.
-        parsed = quarters.parse(page_text())
+        parsed = reader.parse(page_text())
         for period in parsed.periods:
             if "shares_basic" in period:
                 assert isinstance(period["shares_basic"], int)
@@ -763,7 +705,7 @@ class TestTheStoredTypes:
     def test_the_parsed_page_writes_into_the_table(self, database):
         # End to end: the page as it was captured, through the row builder, into a real table.
         statement_store.insert_rows(database, [row(date(2025, 6, 30), 100)])
-        parsed = quarters.parse(page_text())
+        parsed = reader.parse(page_text())
         known = quarters.stored_quarters(database, 1)
 
         rows = quarters.as_rows(1, parsed.periods, parsed.currency, known)
@@ -822,12 +764,12 @@ class TestTheRemainingBranches:
             "<tr><td>Revenue</td><td>40,000</td><td>10,270</td></tr>"
             "</table>"
         )
-        periods = quarters.parse(page).periods
+        periods = reader.parse(page).periods
         assert [period["period_end"] for period in periods] == [date(2025, 9, 30)]
         assert periods[0]["revenue"] == Decimal(10_270_000_000)
 
     def test_one_period_says_nothing_about_the_spacing(self):
-        assert quarters.periods_are_quarterly([{"period_end": date(2026, 9, 30)}]) is True
+        assert reader.periods_are_quarterly([{"period_end": date(2026, 9, 30)}]) is True
 
     async def test_a_page_with_a_scale_but_no_table_is_not_a_page(self, fake_network):
         fake_network.get(
@@ -846,7 +788,7 @@ class TestTheRemainingBranches:
             quarters, "stored_quarters", lambda _db, _asset: {date(2026, 3, 31): "EUR"}
         )
         install(
-            quarters.Page(
+            reader.Page(
                 Decimal(1_000_000),
                 "EUR",
                 [{"period_end": date(2026, 6, 30), "revenue": Decimal(2)}],

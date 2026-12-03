@@ -9,6 +9,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine
@@ -1362,11 +1363,12 @@ class TestEnrich(_DatabaseTestCase):
         self.assertEqual(self.backfill.call_count, 0)
 
     def test_a_failing_quarter_backfill_is_reported_and_the_rest_stands(self):
-        # The Yahoo steps succeeded; a source that raises must not turn the whole enrichment into
-        # an exception, and the reason belongs in the summary. Before this test the except branch
-        # around the backfill had no case that entered it.
+        # The Yahoo steps succeeded; a source that cannot be reached must not turn the whole
+        # enrichment into an exception - /fundamental/deep awaits enrich() and has to serve the
+        # Yahoo data anyway. The answer is None, not 0: "nothing to add" is a result, "could not
+        # ask" is not, and False == 0 would hide the difference.
         async def failing(*args, **kwargs):
-            raise RuntimeError("stockanalysis is unreachable")
+            raise httpx.ConnectError("stockanalysis is unreachable")
 
         self.backfill.side_effect = failing
         with patch(
@@ -1374,9 +1376,22 @@ class TestEnrich(_DatabaseTestCase):
         ):
             result = asyncio.run(self.enricher.enrich(1, "AIR.PA"))
 
-        self.assertEqual(result["quarters"], 0)
+        self.assertIsNone(result["quarters"])
         self.assertTrue(result["statements"])
         self.assertIn("quarters: stockanalysis is unreachable", result["errors"])
+
+    def test_a_programming_error_in_the_backfill_is_not_swallowed(self):
+        # Only the failures of the source itself are caught: an AttributeError there is a bug,
+        # and a summary that reports it as "no quarters" would keep the bug out of sight.
+        async def broken(*args, **kwargs):
+            raise ValueError("a column that does not exist")
+
+        self.backfill.side_effect = broken
+        with patch(
+            "financials.enrichment.yfinance_enricher.yf.Ticker", return_value=_make_mock_ticker()
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(self.enricher.enrich(1, "AIR.PA"))
 
     @patch("financials.enrichment.yfinance_enricher.yf.Ticker")
     def test_enrich_partial_failure(self, mock_yf_ticker_class):

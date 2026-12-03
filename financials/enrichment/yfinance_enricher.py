@@ -14,9 +14,11 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from sqlalchemy.exc import SQLAlchemyError
 
 from concurrency import run_sync
 from database.assets import ProfileMetadataRefused
@@ -306,11 +308,17 @@ class YFinanceEnricher:
         # The quarters Yahoo does not keep. It reads the table the step above wrote, so it
         # runs after it and never in the gather: a count is only trustworthy once the
         # statements are in. It adds periods, it never replaces one.
+        #
+        # Only the failures that belong to the source are caught: a database that refuses the
+        # connection or a transport that dies must not stop the Yahoo data from being served,
+        # and everything else is a programming error, which belongs in the log as one. A
+        # failure is reported as None, not as 0: "nothing to add" and "could not ask" are two
+        # different answers, and ``False == 0`` would hide the difference.
         if summary["statements"]:
             try:
                 summary["quarters"] = await backfill_quarters(self.db_service, asset_id, ticker)
-            except Exception as e:
-                summary["quarters"] = 0
+            except (SQLAlchemyError, httpx.HTTPError) as e:
+                summary["quarters"] = None
                 summary["errors"].append(f"quarters: {e}")
         else:
             summary["quarters"] = 0

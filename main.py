@@ -298,6 +298,14 @@ SPECIALIZED_PROVIDER_SPECS = (
     ("boe_provider", "BankOfEngland", "financials.providers.boe", "BankOfEnglandProvider"),
     ("cftc_provider", "CFTC", "financials.providers.cftc", "CftcProvider"),
     ("esef_provider", "ESEF", "financials.providers.esef", "EsefProvider"),
+    # The quarterly income statement of a listing: a series, not the snapshot of ratios that
+    # /fundamental asks every fundamentals provider for, so it is loaded and never called there.
+    (
+        "stockanalysis_provider",
+        "StockAnalysis",
+        "financials.providers.stockanalysis",
+        "StockAnalysisQuarters",
+    ),
     (
         "index_provider",
         "IndexConstituents",

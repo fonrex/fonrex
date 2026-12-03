@@ -82,6 +82,8 @@ MODULE_THRESHOLDS = {
     "financials/providers/wallStreetJournal_provider.py": 94.0,
     "financials/providers/yfinance_provider.py": 81.0,
     "financials/providers/ZoneBourse_provider.py": 96.0,
+    # News parsed from real quote pages, exchange resolution checked on a simulated network.
+    "news/providers/google_finance_news.py": 95.0,
 }
 
 # Every module of these packages must appear in MODULE_THRESHOLDS.

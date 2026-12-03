@@ -12,8 +12,10 @@ Strategy:
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from schemas.news import RawNewsItem
@@ -336,73 +338,711 @@ class TestYFinanceNewsContentShape:
 
 # ── GoogleFinanceNewsProvider ──────────────────────────────────────────────────
 
+GF_FIXTURES = Path(__file__).parent / "fixtures" / "providers"
+GF_QUOTE = "google.com/finance/quote/"
+GF_SEARCH = "google.com/finance/_/FinHubUi/data/batchexecute"
+# Google answers an unknown SYMBOL:EXCHANGE with HTTP 200 and its generic page.
+GF_GENERIC_PAGE = (
+    "<html><head><title>Google Finance</title></head><body><h1>Finance</h1></body></html>"
+)
+# A real quote page of a market Google gives no news for today (AIR:EPA, 2026-12-01).
+GF_PAGE_WITHOUT_NEWS = (
+    "<html><head><title>Airbus SE (AIR) Stock Price &amp; News - Google Finance</title></head>"
+    "<body><div role='heading'>Profile</div>"
+    "<a target='_blank' href='https://en.wikipedia.org/wiki/Airbus'>Wikipedia</a></body></html>"
+)
+GF_EMPTY_SEARCH = ")]}'\n\n" + json.dumps(
+    [["wrb.fr", "XB3kn", "[[]]", None, None, None, "generic"]]
+)
 
-class TestGoogleFinanceNewsProvider:
-    def _provider(self):
-        from news.providers.google_finance_news import GoogleFinanceNewsProvider
 
-        return GoogleFinanceNewsProvider()
+def _gf_fixture(name: str) -> str:
+    return (GF_FIXTURES / name).read_text(encoding="utf-8")
 
-    def test_resolve_google_symbol_paris(self):
-        """AIR.PA → ("AIR", "EPA")"""
-        p = self._provider()
-        symbol, exchange = p._resolve_google_symbol("AIR.PA")
-        assert symbol == "AIR"
-        assert exchange == "EPA"
 
-    def test_resolve_google_symbol_xetra(self):
-        """BMW.DE → ("BMW", "ETR")"""
-        p = self._provider()
-        symbol, exchange = p._resolve_google_symbol("BMW.DE")
-        assert symbol == "BMW"
-        assert exchange == "ETR"
+def _gf_ok(text: str) -> httpx.Response:
+    return httpx.Response(200, text=text)
 
-    def test_resolve_google_symbol_us(self):
-        """AAPL → ("AAPL", "NASDAQ")"""
-        p = self._provider()
-        symbol, exchange = p._resolve_google_symbol("AAPL")
-        assert symbol == "AAPL"
-        assert exchange == "NASDAQ"
 
-    def test_parse_relative_date_hours(self):
-        """ "1 hour ago" → now - 1h (precision ±1min)"""
-        p = self._provider()
-        result = p._parse_relative_date("1 hour ago")
-        now = datetime.now(tz=timezone.utc)
-        expected = now - timedelta(hours=1)
-        assert result is not None
-        diff = abs((result - expected).total_seconds())
-        assert diff < 60
+def _gf_quotes(network) -> list:
+    """SYMBOL:EXCHANGE of the quote pages requested, in order."""
+    return [url.split("/quote/")[1].split("?")[0] for url in network.urls(GF_QUOTE)]
 
-    def test_parse_relative_date_days(self):
-        """ "2 days ago" → now - 2d"""
-        p = self._provider()
-        result = p._parse_relative_date("2 days ago")
-        now = datetime.now(tz=timezone.utc)
-        expected = now - timedelta(days=2)
-        assert result is not None
-        diff = abs((result - expected).total_seconds())
-        assert diff < 60
 
-    def test_parse_relative_date_absolute(self):
-        """ "Jan 15, 2025" → 2025-01-15"""
-        p = self._provider()
-        result = p._parse_relative_date("Jan 15, 2025")
-        assert result is not None
-        assert result.year == 2025
-        assert result.month == 1
-        assert result.day == 15
+def _gf_provider():
+    from news.providers.google_finance_news import GoogleFinanceNewsProvider
 
-    @pytest.mark.asyncio
-    async def test_cloudflare_403_returns_empty(self):
-        """_get() returns None (403) → return [] without exception."""
-        from news.providers.google_finance_news import GoogleFinanceNewsProvider
+    return GoogleFinanceNewsProvider()
 
-        p = GoogleFinanceNewsProvider()
-        with patch.object(p, "_get", new_callable=AsyncMock, return_value=None):
-            items = await p.fetch(ticker="AAPL")
+
+class TestGoogleFinanceNewsParsing:
+    """The news cards of a real quote page (AAPL:NASDAQ, captured on 2026-12-01)."""
+
+    NOW = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)
+
+    def _items(self, html=None):
+        provider = _gf_provider()
+        real = provider._parse_relative_date
+        with patch.object(
+            provider, "_parse_relative_date", side_effect=lambda text: real(text, now=self.NOW)
+        ):
+            return provider._parse_html(html or _gf_fixture("googlefinance_aapl_news.html"))
+
+    def test_every_card_is_read_in_the_order_of_the_page(self):
+        items = self._items()
+
+        assert [item.source for item in items] == [
+            "Benzinga",
+            "News Corp",
+            "Benzinga",
+            "Benzinga",
+            "Benzinga",
+            "Zacks",
+        ]
+        assert items[0].title == (
+            "Here's Why Michael Burry Bet Against Apple, Costco and 8 Other Stocks"
+        )
+        assert items[5].title == (
+            "Apple Inc. (AAPL) is Attracting Investor Attention: Here is What You Should Know"
+        )
+        assert {item.provider for item in items} == {"google_finance"}
+        assert {item.language for item in items} == {"en"}
+
+    def test_links_of_every_publisher_are_kept(self):
+        """Barron's and Zacks do not tag their links with utm_source=googlefinance."""
+        urls = [item.url for item in self._items()]
+
+        assert urls[1] == (
+            "https://www.barrons.com/articles/"
+            "black-friday-dicks-sporting-goods-urban-outfitters-stock-e1cacaf8?mod=goog_fin_scbar"
+        )
+        assert urls[5].startswith("https://www.zacks.com/stock/news/3037145/")
+        assert "?cid=CS-SYND-FT-" in urls[5]
+        assert sum("utm_source=googlefinance" in url for url in urls) == 4
+
+    def test_relative_dates_are_converted_to_utc(self):
+        dates = [item.published_at for item in self._items()]
+
+        assert dates[0] == self.NOW - timedelta(hours=13)
+        assert dates[5] == self.NOW - timedelta(hours=23)
+        assert all(date.tzinfo == timezone.utc for date in dates)
+
+    def test_links_outside_the_news_are_not_articles(self):
+        urls = " ".join(item.url for item in self._items())
+
+        assert "wikipedia.org" not in urls
+        assert "google.com" not in urls
+
+    def test_cards_are_found_when_google_renames_its_classes(self):
+        html = _gf_fixture("googlefinance_aapl_news.html")
+        for obfuscated in ("LIT7If", "jDwR9c", "Dilfab", "WrUjhf", "JQ8Czd", "TQWIEd", "kZpBTc"):
+            html = html.replace(obfuscated, obfuscated[::-1] + "x")
+
+        assert self._items(html) == self._items()
+
+    def test_a_link_shown_twice_is_kept_once(self):
+        card = (
+            '<div><div><img src="https://t.gstatic.com/faviconV2?url=x" alt="Reuters">'
+            "<div>Reuters</div><div>·</div><div>2 days ago</div></div>"
+            '<a href="https://www.reuters.com/markets/a" target="_blank">A long enough title</a>'
+            "</div>"
+        )
+
+        items = self._items(f"<html><body>{card}{card}</body></html>")
+
+        assert [(item.source, item.published_at) for item in items] == [
+            ("Reuters", self.NOW - timedelta(days=2))
+        ]
+
+    def test_publisher_falls_back_to_the_favicon_name(self):
+        html = (
+            '<div><div><img src="https://t.gstatic.com/faviconV2?url=x" alt="Reuters"></div>'
+            '<a href="https://www.reuters.com/markets/a" target="_blank">A long enough title</a>'
+            "</div>"
+        )
+
+        items = self._items(html)
+
+        assert [(item.source, item.published_at) for item in items] == [("Reuters", None)]
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            # The whole header in one text node.
+            "<div>Reuters · 2 hours ago</div>",
+            # The whole header in one child element.
+            "<div><span>Reuters · 2 hours ago</span></div>",
+            # Name and date as text nodes around the favicon and the "·".
+            '<div><img src="https://t.gstatic.com/faviconV2?url=x" alt="Reuters">'
+            "Reuters<span>·</span>2 hours ago</div>",
+        ],
+    )
+    def test_publisher_and_date_survive_a_merged_header(self, header):
+        html = (
+            f"<div>{header}"
+            '<a href="https://www.reuters.com/markets/a" target="_blank">A long enough title</a>'
+            "</div>"
+        )
+
+        items = self._items(html)
+
+        assert [(item.source, item.published_at) for item in items] == [
+            ("Reuters", self.NOW - timedelta(hours=2))
+        ]
+
+    @pytest.mark.parametrize(
+        "card",
+        [
+            # No header next to the link: an external link of another section.
+            '<div><a href="https://www.apple.com/iphone" target="_blank">Apple iPhone</a></div>',
+            # The root of a site is not an article.
+            '<div><div>X · 1 hour ago</div><a href="https://www.apple.com/" target="_blank">'
+            "Apple home page</a></div>",
+            # Not a web link.
+            '<div><div>X · 1 hour ago</div><a href="mailto:a@b.c" target="_blank">'
+            "Write to us now</a></div>",
+            # A link that is not a valid URL.
+            '<div><div>X · 1 hour ago</div><a href="https://[::1/a" target="_blank">'
+            "A long enough title</a></div>",
+            # A title too short to be one.
+            '<div><div>X · 1 hour ago</div><a href="https://www.x.com/a" target="_blank">'
+            "Go</a></div>",
+        ],
+    )
+    def test_links_that_are_not_news_cards_are_ignored(self, card):
+        assert self._items(f"<html><body>{card}</body></html>") == []
+
+
+@pytest.mark.parametrize(
+    "host, internal",
+    [
+        ("www.google.com", True),
+        ("news.google.fr", True),
+        ("google.co.uk", True),
+        ("encrypted-tbn3.gstatic.com", True),
+        ("en.wikipedia.org", True),
+        ("www.notgoogle.com", False),
+        ("www.googlewatchblog.de", False),
+        ("www.reuters.com", False),
+    ],
+)
+def test_google_and_reference_hosts_are_not_publishers(host, internal):
+    from news.providers.google_finance_news import _is_internal_host
+
+    assert _is_internal_host(host) is internal
+
+
+class TestGoogleFinanceNewsDates:
+    NOW = datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("just now", NOW),
+            ("1 minute ago", NOW - timedelta(minutes=1)),
+            ("5 mins ago", NOW - timedelta(minutes=5)),
+            ("an hour ago", NOW - timedelta(hours=1)),
+            ("3 hours ago", NOW - timedelta(hours=3)),
+            ("yesterday", NOW - timedelta(days=1)),
+            ("2 days ago", NOW - timedelta(days=2)),
+            ("1 week ago", NOW - timedelta(weeks=1)),
+            ("2 months ago", NOW - timedelta(days=60)),
+            ("a year ago", NOW - timedelta(days=365)),
+            ("2 years ago", NOW - timedelta(days=730)),
+            ("il y a 2 ans", NOW - timedelta(days=730)),
+            ("il y a 13 heures", NOW - timedelta(hours=13)),
+            ("il y a 2 jours", NOW - timedelta(days=2)),
+            ("il y a une semaine", NOW - timedelta(weeks=1)),
+            ("hier", NOW - timedelta(days=1)),
+            ("Jan 1", datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            # A day after today is last year's.
+            ("Dec 30", datetime(2025, 12, 30, tzinfo=timezone.utc)),
+            ("Jan 15, 2025", datetime(2025, 1, 15, tzinfo=timezone.utc)),
+            ("Sept. 3, 2025", datetime(2025, 9, 3, tzinfo=timezone.utc)),
+        ],
+    )
+    def test_dates_shown_by_google(self, text, expected):
+        assert _gf_provider()._parse_relative_date(text, now=self.NOW) == expected
+
+    @pytest.mark.parametrize("text", ["", "soon", "Foo 3", "Feb 30, 2025", "Feb 29"])
+    def test_unreadable_dates_give_none(self, text):
+        # 2026 is not a leap year: "Feb 29" is no date.
+        assert _gf_provider()._parse_relative_date(text, now=self.NOW) is None
+
+    def test_feb_29_of_a_leap_year_read_before_it_gives_none(self):
+        now = datetime(2028, 1, 2, tzinfo=timezone.utc)
+        assert _gf_provider()._parse_relative_date("Feb 29", now=now) is None
+
+    def test_now_defaults_to_the_clock(self):
+        result = _gf_provider()._parse_relative_date("1 hour ago")
+        expected = datetime.now(tz=timezone.utc) - timedelta(hours=1)
+        assert abs((result - expected).total_seconds()) < 60
+
+
+class TestGoogleFinanceNewsSymbols:
+    @pytest.mark.parametrize(
+        "ticker, expected",
+        [
+            ("AIR.PA", ("AIR", "EPA")),
+            ("BMW.DE", ("BMW", "ETR")),
+            ("SHOP.TO", ("SHOP", "TSE")),
+            ("0700.HK", ("0700", "HKG")),
+            ("EDP.LS", ("EDP", "ELI")),
+            ("NOVN.SW", ("NOVN", "SWX")),
+            ("aapl", ("AAPL", None)),
+            # A share class is not an exchange suffix.
+            ("BRK.B", ("BRK.B", None)),
+        ],
+    )
+    def test_yahoo_suffix(self, ticker, expected):
+        assert _gf_provider()._resolve_suffix(ticker) == expected
+
+    @pytest.mark.parametrize(
+        "listing_exchange, google",
+        [
+            ("NYQ", "NYSE"),
+            ("XNYS", "NYSE"),
+            ("NMS", "NASDAQ"),
+            ("NGM", "NASDAQ"),
+            ("PCX", "NYSEARCA"),
+            ("ASE", "NYSEAMERICAN"),
+            ("BATS", "BATS"),
+            ("XPAR", "EPA"),
+            ("XETR", "ETR"),
+            ("XTSE", "TSE"),
+            ("XHKG", "HKG"),
+            ("XSWX", "SWX"),
+        ],
+    )
+    def test_listing_exchange(self, listing_exchange, google):
+        from news.providers.google_finance_news import LISTING_EXCHANGE_TO_GOOGLE
+
+        assert LISTING_EXCHANGE_TO_GOOGLE[listing_exchange] == google
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.google.com/finance/quote/AIR:EPA",
+            "http://google.com/finance/quote/AIR:EPA?hl=fr",
+            "https://www.google.com/finance/quote/AIR:EPA/",
+        ],
+    )
+    def test_quote_url_of_a_mapping(self, url):
+        assert _gf_provider()._quote_from_url(url) == "AIR:EPA"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://169.254.169.254/finance/quote/AAPL:NASDAQ",
+            "https://www.google.com.evil.test/finance/quote/AAPL:NASDAQ",
+            "https://user@www.google.com/finance/quote/AAPL:NASDAQ",
+            "https://www.google.com:8443/finance/quote/AAPL:NASDAQ",
+            # urlsplit accepts them and fails only when the port is read.
+            "https://www.google.com:bad/finance/quote/IBM:NYSE",
+            "https://www.google.com:99999/finance/quote/IBM:NYSE",
+            "ftp://www.google.com/finance/quote/AAPL:NASDAQ",
+            "https://www.google.com/finance/markets/indexes",
+            "https://www.google.com/finance/quote/../../search?q=AAPL:NASDAQ",
+            "https://[::1/finance/quote/AAPL:NASDAQ",
+        ],
+    )
+    def test_other_urls_are_ignored(self, url):
+        assert _gf_provider()._quote_from_url(url) is None
+
+
+class TestGoogleFinanceNewsNetwork:
+    """Resolution of the quote page against a simulated Google Finance."""
+
+    async def test_mapping_url_gives_one_english_request(self, fake_network):
+        fake_network.get(
+            GF_QUOTE + "AAPL:NASDAQ", _gf_ok(_gf_fixture("googlefinance_aapl_news.html"))
+        )
+
+        items = await _gf_provider().fetch(
+            ticker="AAPL", provider_url="https://www.google.com/finance/quote/AAPL:NASDAQ"
+        )
+
+        assert len(items) == 6
+        assert fake_network.urls() == ["https://www.google.com/finance/quote/AAPL:NASDAQ?hl=en"]
+        assert fake_network.requests[0].headers["Accept-Language"].startswith("en-US")
+
+    async def test_limit_is_applied(self, fake_network):
+        fake_network.get(
+            GF_QUOTE + "AAPL:NASDAQ", _gf_ok(_gf_fixture("googlefinance_aapl_news.html"))
+        )
+
+        assert len(await _gf_provider().fetch(ticker="AAPL", limit=2)) == 2
+
+    @pytest.mark.parametrize("provider_ticker", ["IBM:NYSE", "NYSE:IBM", " nyse:ibm "])
+    async def test_mapping_ticker_in_both_orders(self, fake_network, provider_ticker):
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
+
+        await _gf_provider().fetch(ticker="IBM", provider_ticker=provider_ticker)
+
+        assert _gf_quotes(fake_network) == ["IBM:NYSE"]
+
+    @pytest.mark.parametrize("provider_ticker", ["BRK.B:NYSE", "NYSE:BRK.B", "nyse:brk.b"])
+    async def test_mapping_ticker_of_a_share_class_in_both_orders(
+        self, fake_network, provider_ticker
+    ):
+        fake_network.get(GF_QUOTE + "BRK.B:NYSE", _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        await _gf_provider().fetch(ticker="BRK-B", provider_ticker=provider_ticker)
+
+        assert _gf_quotes(fake_network) == ["BRK.B:NYSE"]
+
+    @pytest.mark.parametrize("ticker", ["AAPL?hl=fr&x=", "AAPL#top", "../../search.PA", "A/B"])
+    async def test_ticker_that_would_change_the_url_is_never_requested(self, fake_network, ticker):
+        assert await _gf_provider().fetch(ticker=ticker, exchange="NMS") == []
+        assert fake_network.requests == []
+
+    @pytest.mark.parametrize("provider_ticker", ["IBM", "IBM?x=1:NYSE", "../IBM:NYSE"])
+    async def test_mapping_ticker_that_is_not_a_quote_falls_back_to_the_ticker(
+        self, fake_network, provider_ticker
+    ):
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        await _gf_provider().fetch(ticker="IBM", exchange="NYQ", provider_ticker=provider_ticker)
+
+        assert _gf_quotes(fake_network) == ["IBM:NYSE"]
+
+    async def test_network_failure_gives_no_news(self, fake_network):
+        fake_network.get(GF_QUOTE, httpx.ConnectError("connection refused"))
+
+        assert await _gf_provider().fetch(ticker="AIR.PA") == []
+        assert _gf_quotes(fake_network)
+
+    async def test_unknown_mapping_falls_back_to_the_ticker(self, fake_network):
+        """The import writes BRK:NYSE for BRK.B: Google does not know it."""
+        fake_network.get(GF_QUOTE + "BRK:NYSE", _gf_ok(GF_GENERIC_PAGE))
+        fake_network.get(
+            GF_QUOTE + "BRK.B:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html"))
+        )
+
+        items = await _gf_provider().fetch(
+            ticker="BRK.B",
+            exchange="NYQ",
+            provider_url="https://www.google.com/finance/quote/BRK:NYSE",
+        )
+
+        assert len(items) == 6
+        assert _gf_quotes(fake_network) == ["BRK:NYSE", "BRK.B:NYSE"]
+
+    async def test_unknown_mapping_is_not_requested_twice(self, fake_network):
+        fake_network.get(GF_QUOTE, _gf_ok(GF_GENERIC_PAGE))
+
+        items = await _gf_provider().fetch(
+            ticker="ZZZZ.PA", provider_url="https://www.google.com/finance/quote/ZZZZ:EPA"
+        )
 
         assert items == []
+        assert _gf_quotes(fake_network) == ["ZZZZ:EPA"]
+
+    async def test_unknown_mapping_on_nasdaq_goes_to_the_search(self, fake_network):
+        fake_network.get(GF_QUOTE + "IBM:NASDAQ", _gf_ok(GF_GENERIC_PAGE))
+        fake_network.post(GF_SEARCH, _gf_ok(_gf_fixture("search/googlefinance_ticker.txt")))
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
+
+        items = await _gf_provider().fetch(ticker="IBM", provider_ticker="NASDAQ:IBM")
+
+        assert len(items) == 6
+        assert _gf_quotes(fake_network) == ["IBM:NASDAQ", "IBM:NYSE"]
+
+    async def test_refused_mapping_page_is_not_resolved_again(self, fake_network):
+        fake_network.get(GF_QUOTE, httpx.Response(403, text="Forbidden"))
+
+        items = await _gf_provider().fetch(
+            ticker="AIR.DE", provider_url="https://www.google.com/finance/quote/AIR:EPA"
+        )
+
+        assert items == []
+        assert _gf_quotes(fake_network) == ["AIR:EPA"]
+
+    @pytest.mark.parametrize("exchange", ["XDUB", "XWAR"])
+    async def test_listing_on_an_unknown_place_is_not_read_as_a_us_ticker(
+        self, fake_network, exchange
+    ):
+        """RYA in Dublin is not the RYA of New York."""
+        assert await _gf_provider().fetch(ticker="RYA", exchange=exchange) == []
+        assert fake_network.requests == []
+
+    async def test_unknown_place_with_a_us_isin_may_still_be_a_us_ticker(self, fake_network):
+        fake_network.post(GF_SEARCH, _gf_ok(GF_EMPTY_SEARCH))
+        fake_network.get(GF_QUOTE + "IBM:NASDAQ", _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        await _gf_provider().fetch(ticker="IBM", exchange="NYSE MKT", isin="US4592001014")
+
+        assert _gf_quotes(fake_network) == ["IBM:NASDAQ"]
+
+    async def test_url_of_another_host_is_never_requested(self, fake_network):
+        items = await _gf_provider().fetch(
+            provider_url="http://169.254.169.254/finance/quote/AAPL:NASDAQ"
+        )
+
+        assert items == []
+        assert fake_network.requests == []
+
+    async def test_listing_exchange_gives_the_page_at_once(self, fake_network):
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
+
+        items = await _gf_provider().fetch(ticker="IBM", exchange="NYQ")
+
+        assert len(items) == 6
+        assert _gf_quotes(fake_network) == ["IBM:NYSE"]
+
+    @pytest.mark.parametrize("ticker, quote", [("SHOP.TO", "SHOP:TSE"), ("0700.HK", "0700:HKG")])
+    async def test_suffix_gives_the_page_at_once(self, fake_network, ticker, quote):
+        fake_network.get(GF_QUOTE, _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        await _gf_provider().fetch(ticker=ticker)
+
+        assert _gf_quotes(fake_network) == [quote]
+
+    async def test_isin_is_resolved_by_the_search(self, fake_network):
+        fake_network.post(GF_SEARCH, _gf_ok(_gf_fixture("search/googlefinance_ticker.txt")))
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
+
+        items = await _gf_provider().fetch(ticker="IBM", isin="US4592001014")
+
+        assert len(items) == 6
+        assert _gf_quotes(fake_network) == ["IBM:NYSE"]
+        form = dict(httpx.QueryParams(fake_network.requests[0].content.decode()))
+        assert json.loads(form["f.req"]) == [
+            [["XB3kn", json.dumps(["US4592001014", None, 1]), None, "generic"]]
+        ]
+
+    async def test_non_us_isin_without_listing_is_not_read_as_a_us_ticker(self, fake_network):
+        fake_network.post(GF_SEARCH, _gf_ok(GF_EMPTY_SEARCH))
+
+        assert await _gf_provider().fetch(ticker="AIR", isin="NL0000235190") == []
+        assert _gf_quotes(fake_network) == []
+
+    async def test_us_ticker_on_nasdaq_takes_one_request(self, fake_network):
+        fake_network.get(
+            GF_QUOTE + "AAPL:NASDAQ", _gf_ok(_gf_fixture("googlefinance_aapl_news.html"))
+        )
+
+        assert len(await _gf_provider().fetch(ticker="AAPL")) == 6
+        assert fake_network.calls(GF_SEARCH) == 0
+
+    async def test_us_ticker_elsewhere_is_found_by_the_search(self, fake_network):
+        fake_network.get(GF_QUOTE + "IBM:NASDAQ", _gf_ok(GF_GENERIC_PAGE))
+        fake_network.post(GF_SEARCH, _gf_ok(_gf_fixture("search/googlefinance_ticker.txt")))
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
+
+        items = await _gf_provider().fetch(ticker="IBM")
+
+        assert len(items) == 6
+        # Neither IBM06:BKK, IBM:FRA nor the IBMO:BATS fund.
+        assert _gf_quotes(fake_network) == ["IBM:NASDAQ", "IBM:NYSE"]
+
+    async def test_search_without_answer_falls_back_to_nyse(self, fake_network):
+        fake_network.get(GF_QUOTE + "IBM:NASDAQ", _gf_ok(GF_GENERIC_PAGE))
+        fake_network.post(GF_SEARCH, httpx.Response(400, text=""))
+        fake_network.get(GF_QUOTE + "IBM:NYSE", _gf_ok(_gf_fixture("googlefinance_aapl_news.html")))
+
+        assert len(await _gf_provider().fetch(ticker="IBM")) == 6
+        assert _gf_quotes(fake_network) == ["IBM:NASDAQ", "IBM:NYSE"]
+
+    async def test_unknown_ticker_stops_after_the_search(self, fake_network):
+        fake_network.get(GF_QUOTE, _gf_ok(GF_GENERIC_PAGE))
+        fake_network.post(GF_SEARCH, _gf_ok(GF_EMPTY_SEARCH))
+
+        assert await _gf_provider().fetch(ticker="ZZZZQQ") == []
+        assert _gf_quotes(fake_network) == ["ZZZZQQ:NASDAQ"]
+
+    async def test_known_page_without_news_stops_at_once(self, fake_network):
+        fake_network.get(GF_QUOTE, _gf_ok(GF_PAGE_WITHOUT_NEWS))
+
+        assert await _gf_provider().fetch(ticker="AIR.PA") == []
+        assert len(fake_network.requests) == 1
+
+    async def test_known_exchange_answered_by_the_generic_page_gives_nothing(self, fake_network):
+        fake_network.get(GF_QUOTE, _gf_ok(GF_GENERIC_PAGE))
+
+        assert await _gf_provider().fetch(ticker="ZZZZ.PA") == []
+        assert len(fake_network.requests) == 1
+
+    async def test_refused_page_gives_nothing(self, fake_network):
+        fake_network.get(GF_QUOTE, httpx.Response(403, text="Forbidden"))
+
+        assert await _gf_provider().fetch(ticker="AAPL") == []
+
+    async def test_nothing_to_look_up(self, fake_network):
+        assert await _gf_provider().fetch() == []
+        assert fake_network.requests == []
+
+
+class TestNewsServiceGoogleFinanceMapping:
+    async def test_mapping_listing_and_isin_reach_the_provider(self, fake_network):
+        """The "GoogleFinance" mapping of import_assets.py is the one of google_finance."""
+        from news.news_service import NewsService
+
+        fake_network.get(
+            GF_QUOTE + "AAPL:NASDAQ", _gf_ok(_gf_fixture("googlefinance_aapl_news.html"))
+        )
+        svc = NewsService(db_session=MagicMock(), redis_client=None)
+        svc._resolve_asset = AsyncMock(return_value=MagicMock(id=7, isin="US0378331005"))
+        svc._resolve_listing = AsyncMock(return_value=MagicMock(id=3, exchange="NMS"))
+        svc._get_provider_mappings = AsyncMock(
+            return_value={
+                "googlefinance": {
+                    "url": "https://www.google.com/finance/quote/AAPL:NASDAQ",
+                    "ticker": "AAPL",
+                }
+            }
+        )
+        svc._upsert_articles = AsyncMock(return_value=0)
+        others = [p for p in svc._providers if p.name != "google_finance"]
+        for provider in others:
+            provider.fetch = AsyncMock(return_value=[])
+
+        result = await svc.get_news("AAPL")
+
+        assert result.count == 6
+        assert result.providers == ["google_finance"]
+        assert _gf_quotes(fake_network) == ["AAPL:NASDAQ"]
+        others[0].fetch.assert_awaited_once()
+        assert others[0].fetch.await_args.kwargs["isin"] == "US0378331005"
+        assert others[0].fetch.await_args.kwargs["exchange"] == "NMS"
+        # The mappings are read for the listing the ticker names.
+        svc._get_provider_mappings.assert_awaited_once_with(7, 3)
+
+
+class _AsyncSession:
+    """The async face NewsService expects, over a real synchronous SQLite session."""
+
+    def __init__(self, session):
+        self._session = session
+
+    async def execute(self, statement):
+        return self._session.execute(statement)
+
+
+class TestNewsServiceListingMappings:
+    """Mapping and exchange of the listing the ticker names, on a real SQLite database.
+
+    Airbus is listed in Paris (primary) and on Xetra, each listing with its own
+    GoogleFinance mapping, and one bound to the whole asset. The ZoneBourse mapping
+    is bound to the Paris listing, as the import stores every mapping. Boursorama
+    has a mapping on each listing (Xetra's is the oldest) and none on the asset.
+    """
+
+    @pytest.fixture
+    def svc(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        from models import Asset, AssetListing, AssetMapping
+        from news.news_service import NewsService
+
+        engine = create_engine("sqlite://")
+        tables = [Asset.__table__, AssetListing.__table__, AssetMapping.__table__]
+        Asset.metadata.create_all(engine, tables=tables)
+        with Session(engine) as session:
+            airbus = Asset(id=1, ticker="AIR", exchange="PAR", isin="NL0000235190")
+            session.add(airbus)
+            session.flush()
+            # Xetra is inserted first: the primary listing must win by is_primary, not by id.
+            xetra = AssetListing(id=10, asset_id=1, ticker="AIR", exchange="XETR", currency="EUR")
+            paris = AssetListing(
+                id=11, asset_id=1, ticker="AIR", exchange="XPAR", currency="EUR", is_primary=True
+            )
+            session.add_all([xetra, paris])
+            session.flush()
+            session.add_all(
+                [
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=10,
+                        provider_name="GoogleFinance",
+                        provider_ticker="ETR:AIR",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=11,
+                        provider_name="GoogleFinance",
+                        provider_ticker="EPA:AIR",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=None,
+                        provider_name="GoogleFinance",
+                        provider_ticker="AIR:EPA",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=11,
+                        provider_name="zonebourse",
+                        provider_url="https://www.zonebourse.com/cours/action/AIRBUS-4637/",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=10,
+                        provider_name="boursorama",
+                        provider_url="https://www.boursorama.com/cours/1zAIR/",
+                    ),
+                    AssetMapping(
+                        asset_id=1,
+                        asset_listing_id=11,
+                        provider_name="boursorama",
+                        provider_url="https://www.boursorama.com/cours/1rPAIR/",
+                    ),
+                ]
+            )
+            session.commit()
+            yield NewsService(db_session=_AsyncSession(session))
+        engine.dispose()
+
+    async def _context(self, svc, ticker):
+        asset = await svc._resolve_asset(ticker)
+        listing = await svc._resolve_listing(asset, ticker)
+        mappings = await svc._get_provider_mappings(asset.id, getattr(listing, "id", None))
+        return listing.id, svc._listing_exchange(asset, listing), mappings
+
+    @pytest.mark.parametrize(
+        "ticker, listing_id, exchange, google",
+        [
+            ("AIR.DE", 10, "XETR", "ETR:AIR"),
+            ("AIR.PA", 11, "XPAR", "EPA:AIR"),
+            # The bare ticker names both listings: the primary one wins.
+            ("AIR", 11, "XPAR", "EPA:AIR"),
+        ],
+    )
+    async def test_mapping_of_the_listing_wins(self, svc, ticker, listing_id, exchange, google):
+        found_listing, found_exchange, mappings = await self._context(svc, ticker)
+
+        assert (found_listing, found_exchange) == (listing_id, exchange)
+        assert mappings["googlefinance"]["ticker"] == google
+        # The ZoneBourse page of the Paris listing gives the news of every listing.
+        assert mappings["zonebourse"]["url"].endswith("AIRBUS-4637/")
+
+    async def test_without_listing_the_mapping_of_the_asset_wins(self, svc):
+        mappings = await svc._get_provider_mappings(1)
+
+        assert mappings["googlefinance"]["ticker"] == "AIR:EPA"
+
+    @pytest.mark.parametrize(
+        "listing_id, boursorama",
+        [
+            # Each listing reads its own mapping.
+            (10, "1zAIR/"),
+            (11, "1rPAIR/"),
+            # Without a listing, the primary one wins over the oldest mapping.
+            (None, "1rPAIR/"),
+        ],
+    )
+    async def test_mapping_of_another_listing_is_a_fallback(self, svc, listing_id, boursorama):
+        mappings = await svc._get_provider_mappings(1, listing_id)
+
+        assert mappings["boursorama"]["url"].endswith(boursorama)
+        assert mappings["zonebourse"]["url"].endswith("AIRBUS-4637/")
+
+    async def test_without_listing_the_exchange_of_the_asset_is_kept(self, svc):
+        from models import Asset
+
+        assert svc._listing_exchange(Asset(exchange=" PAR "), None) == "PAR"
+        assert svc._listing_exchange(Asset(exchange=""), None) is None
 
 
 # ── ZoneBourseNewsProvider ────────────────────────────────────────────────────

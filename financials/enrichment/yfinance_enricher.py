@@ -484,7 +484,10 @@ class YFinanceEnricher:
         "Total Revenue": "revenue",
         "Gross Profit": "gross_profit",
         "EBITDA": "ebitda",
-        "Operating Income": "operating_income",
+        # As published, like the SEC and ESEF figure (issue #80). Yahoo's "Operating
+        # Income" is adjusted (unusual items left out): it is never read, so a year
+        # without the as-reported line stays None.
+        "Total Operating Income As Reported": "operating_income",
         "Net Income": "net_income",
         "Basic EPS": "eps_basic",
         "Diluted EPS": "eps_diluted",
@@ -514,6 +517,8 @@ class YFinanceEnricher:
         # A bank publishes no current assets nor liabilities: they stay None.
         "Current Assets": "total_current_assets",
         "Current Liabilities": "total_current_liabilities",
+        # May include operating-lease right-of-use assets (Yahoo has no narrower line);
+        # "Gross PPE" is never read in its place.
         "Net PPE": "ppe_net",
         "Accounts Payable": "accounts_payable",
         "Accounts Receivable": "accounts_receivable",
@@ -529,8 +534,13 @@ class YFinanceEnricher:
         "Operating Cash Flow": "operating_cashflow",
         "Investing Cash Flow": "investing_cashflow",
         "Financing Cash Flow": "financing_cashflow",
+        # Yahoo's own line, computed with its wider "Capital Expenditure".
         "Free Cash Flow": "free_cashflow",
-        "Capital Expenditure": "capex",
+        # Property, plant and equipment only, like the SEC and ESEF figure (issue #80),
+        # with Yahoo's sign (negative). "Capital Expenditure" also counts intangible
+        # assets and capitalised software: it is never read, not even as a fallback,
+        # so that every year holds the same definition.
+        "Purchase Of PPE": "capex",
         # Dividends of the year, for the dividend model (first line that has a value).
         "Cash Dividends Paid": "dividends_paid",
         "Common Stock Dividend Paid": "dividends_paid",
@@ -582,7 +592,14 @@ class YFinanceEnricher:
         mapping: dict,
         currency: str | None = None,
     ) -> int:
-        """Read the figures of a statement DataFrame and hand the rows to the store.
+        """Read the periods of a statement DataFrame and hand the rows to the store.
+
+        A refresh never turns a stored figure into NULL: Yahoo often leaves a line of a
+        period empty (its oldest quarter is frequently an almost empty column), so only
+        the figures that have a value are handed over and the store writes exactly those.
+        The one deliberate clearing is ``short_term_investments`` when the cash comes from
+        the line that already holds them; the store applies that rule, because whether the
+        stored cash holds the investments depends on the row already there.
 
         The write itself lives in ``statement_store.upsert_rows``: the stockanalysis
         backfill fills the same table, and both must agree on what a row is.
@@ -594,40 +611,48 @@ class YFinanceEnricher:
             if not period_end:
                 continue
 
-            values = {
-                "asset_id": asset_id,
-                "statement_type": statement_type,
-                "period_type": period_type,
-                "period_end": period_end,
-                "fetched_at": datetime.now(timezone.utc),
-                # Currency of the figures (Yahoo's financialCurrency); None when unknown.
-                "currency": currency,
-            }
-
-            # Read the metrics from the DataFrame index
+            # The figures Yahoo gives for this period, first line that has a value
+            # (e.g. cash_and_equivalents with its fallback). A line left empty is
+            # absent, so that it never replaces a stored figure.
+            figures: dict[str, Decimal | int | None] = {}
             column_data = df[period_date]
             for yf_key, model_col in mapping.items():
-                if model_col in values:
-                    # Do not overwrite a value already set (e.g. cash_and_equivalents with its fallback)
-                    if values[model_col] is not None:
-                        continue
+                if model_col in figures:
+                    continue
                 val = _to_decimal(column_data.get(yf_key))
-                if val is not None and model_col in _WHOLE_NUMBER_COLUMNS:
+                if val is None:
+                    continue
+                if model_col in _WHOLE_NUMBER_COLUMNS:
                     # Share counts are stored in integer columns.
                     val = int(val)
-                values[model_col] = val
+                figures[model_col] = val
 
-            # Cash read from the line that adds the short-term investments: those
-            # investments are then left out, so that a ratio adding both never counts
-            # them twice.
+            if not figures:
+                # An empty period: nothing to store, nothing to count.
+                continue
+
             if (
                 statement_type == "balance"
                 and _to_decimal(column_data.get("Cash And Cash Equivalents")) is None
                 and _to_decimal(column_data.get(self.CASH_WITH_INVESTMENTS)) is not None
             ):
-                values["short_term_investments"] = None
+                # Deliberate clearing, on insert and on update: the cash already holds
+                # the investments, a ratio adding both would count them twice.
+                figures["short_term_investments"] = None
 
-            rows.append(values)
+            row: dict[str, object] = {
+                "asset_id": asset_id,
+                "statement_type": statement_type,
+                "period_type": period_type,
+                "period_end": period_end,
+                **figures,
+                "fetched_at": datetime.now(timezone.utc),
+            }
+            if currency is not None:
+                # Currency of the figures (Yahoo's financialCurrency); a fetch where it is
+                # unknown keeps the stored one.
+                row["currency"] = currency
+            rows.append(row)
 
         return upsert_rows(self.db_service, rows)
 

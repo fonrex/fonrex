@@ -19,6 +19,7 @@ the end; the database of the URL itself is never touched.
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -710,6 +711,50 @@ class TestTheQuarterlyInsertOnPostgres:
                     {"end": self.PERIOD},
                 )
             service.engine.dispose()
+
+
+def _empty_statement_queries() -> tuple[str, str]:
+    """The count and the deletion of all-NULL statement rows, as docs/data-model.md gives them."""
+    doc = (PROJECT_ROOT / "docs" / "data-model.md").read_text()
+    section = doc.split("*Maintenance after the upgrade", 1)[1]
+    block = section.split("```sql", 1)[1].split("```", 1)[0]
+    count = re.search(r"SELECT count\(\*\)\s+FROM financial_statements.*?;", block, re.S)
+    delete = re.search(r"DELETE FROM financial_statements.*?;", block, re.S)
+    assert count and delete, "the cleanup SQL of docs/data-model.md was not found"
+    return count.group(0), delete.group(0)
+
+
+class TestEmptyStatementRowsCleanup:
+    """The one-off SQL of docs/data-model.md deletes the rows with no figure, and only them."""
+
+    def test_a_row_without_figures_goes_and_a_zero_stays(self, engine):
+        count_sql, delete_sql = _empty_statement_queries()
+        with engine.begin() as connection:
+            connection.execute(
+                text("""
+                    INSERT INTO assets (id, ticker, name, currency, is_active, isin, quote_type)
+                    VALUES (93, 'IZEA', 'IZEA Worldwide', 'USD', true, 'US46604H2085', 'EQUITY');
+                    INSERT INTO financial_statements
+                        (asset_id, statement_type, period_type, period_end, currency,
+                         fetched_at, tax_provision)
+                    VALUES
+                        (93, 'income', 'quarterly', DATE '2025-03-31', 'USD', now(), NULL),
+                        (93, 'income', 'quarterly', DATE '2025-06-30', 'USD', now(), 0);
+                """)
+            )
+        try:
+            with engine.begin() as connection:
+                counted = connection.execute(text(count_sql)).scalar()
+                deleted = connection.execute(text(delete_sql)).rowcount
+                kept = connection.execute(
+                    text("SELECT period_end FROM financial_statements WHERE asset_id = 93")
+                ).scalars()
+                assert list(kept) == [date(2025, 6, 30)]
+            assert deleted == counted >= 1
+        finally:
+            with engine.begin() as connection:
+                connection.execute(text("DELETE FROM financial_statements WHERE asset_id = 93"))
+                connection.execute(text("DELETE FROM assets WHERE id = 93"))
 
 
 class TestYahooEpochDatesBecomeUnknown:

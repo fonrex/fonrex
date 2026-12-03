@@ -102,7 +102,7 @@ class NewsService:
         """
         if language and language.lower() == "all":
             language = None
-            
+
         cache_key = REDIS_NEWS_KEY.format(ticker=ticker, limit=limit, language=language or "all")
 
         # 1. Cache Redis
@@ -111,21 +111,28 @@ class NewsService:
             if cached:
                 return NewsResponse(**{**cached, "cached": True})
 
-        # 2. Resolve the asset
+        # 2. Resolve the asset, the listing this ticker names and its exchange
         asset = await self._resolve_asset(ticker)
+        exchange: Optional[str] = None
+        listing_id: Optional[int] = None
         if asset:
             asset_id = asset_id or asset.id
             isin = asset.isin
+            listing = await self._resolve_listing(asset, ticker)
+            listing_id = getattr(listing, "id", None)
+            exchange = self._listing_exchange(asset, listing)
         else:
             isin = None
 
-        # 3. Mappings providers
+        # 3. Mappings providers, those of this listing first
         mappings: Dict = {}
         if asset_id:
-            mappings = await self._get_provider_mappings(asset_id)
+            mappings = await self._get_provider_mappings(asset_id, listing_id)
 
         # 4. Call every provider at once
-        raw_items = await self._fetch_from_all_providers(ticker, mappings, limit * 2)
+        raw_items = await self._fetch_from_all_providers(
+            ticker, mappings, limit * 2, isin, exchange
+        )
 
         # 5. Filter by language when asked
         if language:
@@ -225,17 +232,26 @@ class NewsService:
         ticker: str,
         mappings: Dict,
         limit: int,
+        isin: Optional[str] = None,
+        exchange: Optional[str] = None,
     ) -> List[RawNewsItem]:
         """
         Call every provider at once with asyncio.gather.
+
+        A provider finds its stored mapping under ``mapping_key`` when the mappings
+        name its site differently from the provider (``GoogleFinance`` for
+        ``google_finance``), else under its ``name``.
         """
         tasks = []
         for provider in self._providers:
-            mapping_info = mappings.get(provider.name, {})
+            key = getattr(provider, "mapping_key", provider.name).lower()
+            mapping_info = mappings.get(key, {})
             tasks.append(
                 self._safe_fetch(
                     provider,
                     ticker=ticker,
+                    isin=isin,
+                    exchange=exchange,
                     provider_url=mapping_info.get("url"),
                     provider_ticker=mapping_info.get("ticker"),
                     limit=limit,
@@ -426,7 +442,12 @@ class NewsService:
     # ── Helpers ──────────────────────────────────────────────────────────────
 
     async def _resolve_asset(self, ticker: str) -> Optional[Asset]:
-        """The Asset of a ticker, through asset_listings or assets (with a fallback for suffixes)."""
+        """The Asset of a ticker, through asset_listings or assets (with a fallback for suffixes).
+
+        Several listings can share a bare ticker (an ETF in two currencies): the
+        primary listing wins, then the oldest one, so the answer never depends on
+        the order PostgreSQL happens to read the rows in.
+        """
         try:
             async with self._session() as db:
                 for lookup in ticker_lookups(ticker):
@@ -435,6 +456,7 @@ class NewsService:
                         .join(AssetListing, AssetListing.asset_id == Asset.id)
                         .where(AssetListing.ticker == lookup.symbol)
                         .where(AssetListing.is_active == True)  # noqa: E712
+                        .order_by(AssetListing.is_primary.desc(), AssetListing.id.asc())
                         .limit(1)
                     )
                     if lookup.place is not None:
@@ -449,6 +471,7 @@ class NewsService:
                         select(Asset)
                         .where(Asset.ticker == lookup.symbol)
                         .where(Asset.is_active == True)  # noqa: E712
+                        .order_by(Asset.id.asc())
                         .limit(1)
                     )
                     if lookup.place is not None:
@@ -463,28 +486,79 @@ class NewsService:
             logger.warning("[NewsService] _resolve_asset(%s) error: %s", ticker, exc)
             return None
 
-    async def _get_provider_mappings(self, asset_id: int) -> Dict:
+    async def _resolve_listing(self, asset: Asset, ticker: str) -> Optional[AssetListing]:
+        """The active listing of the asset that the ticker names, or None.
+
+        The listing is looked up like in ``_resolve_asset``: ``AIR.PA`` only takes
+        the bare ``AIR`` listed in Paris. Between listings of the same ticker, the
+        primary one wins, then the oldest one.
         """
-        The active provider mappings of an asset.
+        try:
+            async with self._session() as db:
+                for lookup in ticker_lookups(ticker):
+                    stmt = (
+                        select(AssetListing)
+                        .where(AssetListing.asset_id == asset.id)
+                        .where(AssetListing.ticker == lookup.symbol)
+                        .where(AssetListing.is_active == True)  # noqa: E712
+                        .order_by(AssetListing.is_primary.desc(), AssetListing.id.asc())
+                        .limit(1)
+                    )
+                    if lookup.place is not None:
+                        stmt = stmt.where(listing_on(lookup.place))
+                    listing = (await db.execute(stmt)).scalars().first()
+                    if isinstance(listing, AssetListing):
+                        return listing
+        except Exception as exc:
+            logger.warning("[NewsService] _resolve_listing(%s) error: %s", ticker, exc)
+        return None
+
+    @staticmethod
+    def _listing_exchange(asset: Asset, listing: Optional[AssetListing]) -> Optional[str]:
+        """Exchange of the listing (``NYQ`` for IBM), else of the asset."""
+        for value in (getattr(listing, "exchange", None), getattr(asset, "exchange", None)):
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    async def _get_provider_mappings(self, asset_id: int, listing_id: Optional[int] = None) -> Dict:
+        """
+        The active provider mappings of an asset, one per provider.
         Format: {"zonebourse": {"url": "...", "ticker": "..."}, ...}
+
+        A mapping is bound to a listing (``asset_listing_id``) or to the whole asset
+        (NULL). For each provider, the mapping of the listing the ticker names wins,
+        then the one of the asset, then the one of another listing (the primary
+        listing first, then the oldest mapping). The import binds every mapping to
+        a listing: the news of AIR.DE still read the ZoneBourse page that the
+        import attached to the Paris listing, since a company has the same news on
+        every place.
         """
         try:
             stmt = (
                 select(AssetMapping)
+                .outerjoin(AssetListing, AssetListing.id == AssetMapping.asset_listing_id)
                 .where(AssetMapping.asset_id == asset_id)
                 .where(AssetMapping.is_active == True)  # noqa: E712
+                # Within each rank below, the primary listing first, then the oldest mapping.
+                .order_by(AssetListing.is_primary.desc(), AssetMapping.id.asc())
             )
             async with self._session() as db:
                 result = await db.execute(stmt)
                 mappings_rows = result.scalars().all()
 
+            def rank(row: AssetMapping) -> int:
+                if listing_id is not None and row.asset_listing_id == listing_id:
+                    return 0
+                return 1 if row.asset_listing_id is None else 2
+
             mappings: Dict = {}
-            for row in mappings_rows:
-                provider_key = row.provider_name.lower()
-                mappings[provider_key] = {
-                    "url": row.provider_url,
-                    "ticker": row.provider_ticker,
-                }
+            # sorted() is stable: rows of the same rank keep the order of the query.
+            for row in sorted(mappings_rows, key=rank):
+                mappings.setdefault(
+                    row.provider_name.lower(),
+                    {"url": row.provider_url, "ticker": row.provider_ticker},
+                )
             return mappings
         except Exception as exc:
             logger.warning("[NewsService] _get_provider_mappings(%d) error: %s", asset_id, exc)

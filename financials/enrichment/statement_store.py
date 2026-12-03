@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 #: Columns that identify a row. Everything else is a figure and is written.
 KEY_COLUMNS = ("asset_id", "statement_type", "period_type", "period_end")
 
+#: Columns written with every row that say nothing about the figures themselves.
+BOOKKEEPING_COLUMNS = ("fetched_at", "currency")
+
 
 def _insert_that_ignores_a_row_that_exists(
     dialect: str, table: Table
@@ -83,9 +86,19 @@ def insert_rows(db_service: DatabaseService, rows: list[dict[str, Any]]) -> int:
 def upsert_rows(db_service: DatabaseService, rows: list[dict[str, Any]]) -> int:
     """Write the rows, one per (asset, type, frequency, period end); return how many.
 
-    A row whose key exists is updated: the producer asked for this period, so its
-    figures are the ones that belong there. The caller decides which periods to hand
-    over, and a caller that wants to fill gaps only passes the missing ones.
+    A row whose key exists is updated: the producer asked for this period, so the figures
+    it read are the ones that belong there. Two rules keep a refresh from destroying a
+    stored figure:
+
+    - Only the figures the producer actually read are in the row. A line the source left
+      empty is absent, so it never replaces a stored value with NULL.
+    - The short-term investments are the one figure that may be cleared (``None`` in the
+      row), because the cash it came with may already hold them. They are not written at
+      all when the row carries no cash figure: whether the stored cash already includes
+      them depends on the line it came from, which is not stored. With a stored cash they
+      stay as they are, with no cash stored they are written as on insert.
+
+    A row left with no figure at all is skipped: nothing is written and nothing counted.
     """
     from models import FinancialStatement
 
@@ -101,12 +114,28 @@ def upsert_rows(db_service: DatabaseService, rows: list[dict[str, Any]]) -> int:
                 .filter_by(**{column: values[column] for column in KEY_COLUMNS})
                 .first()
             )
+            write = dict(values)
+            figures = {
+                column: value
+                for column, value in write.items()
+                if column not in KEY_COLUMNS and column not in BOOKKEEPING_COLUMNS
+            }
+            if (
+                existing is not None
+                and values["statement_type"] == "balance"
+                and "cash_and_equivalents" not in figures
+                and existing.cash_and_equivalents is not None
+            ):
+                write.pop("short_term_investments", None)
+                figures.pop("short_term_investments", None)
+            if not figures:
+                continue
             if existing is not None:
-                for column, value in values.items():
+                for column, value in write.items():
                     if column not in KEY_COLUMNS:
                         setattr(existing, column, value)
             else:
-                session.add(FinancialStatement(**values))
+                session.add(FinancialStatement(**write))
             count += 1
         session.commit()
     except Exception:

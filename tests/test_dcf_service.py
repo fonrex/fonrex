@@ -3,11 +3,13 @@
 Unit tests for the DCF Valuation service.
 """
 
+from datetime import date
 from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
 
+from financials.fiscal_years import fiscal_years
 from models import Asset, EarningsTrend, FinancialStatement, FundamentalsHighlights
 from schemas.dcf import WACCInput
 from valuation.dcf_service import DCFService
@@ -365,6 +367,145 @@ def test_dcf_fcf_fallback_ocf_capex(dcf_service):
     )
     assert res.intrinsic_value_per_share > 0
     assert any("computed via Operating Cash Flow" in w for w in res.warnings)
+
+
+# ── Fallback when no free cash flow is stored ─────────────────────────────────
+
+
+_NET_INCOME = Decimal("1000000")
+
+
+def _rows_without_free_cash_flow(cash_flows):
+    """Annual rows stored the way the enrichment stores them, with no free cash flow line.
+
+    ``cash_flows`` maps a fiscal year to its (operating cash flow, capex) or (operating
+    cash flow, capex, net income); ``None`` is a line Yahoo did not give. Without a third
+    value the year has a net income of 1M, so that a year left out cannot be mistaken for
+    one read from its net income.
+    """
+    rows = []
+    for year, figures in cash_flows.items():
+        operating_cashflow, capex = figures[:2]
+        net_income = figures[2] if len(figures) > 2 else _NET_INCOME
+        end = date(year, 12, 31)
+        rows.append(
+            FinancialStatement(
+                asset_id=1,
+                statement_type="income",
+                period_type="annual",
+                period_end=end,
+                net_income=net_income,
+            )
+        )
+        rows.append(
+            FinancialStatement(
+                asset_id=1,
+                statement_type="cashflow",
+                period_type="annual",
+                period_end=end,
+                operating_cashflow=operating_cashflow,
+                capex=capex,
+            )
+        )
+    return rows
+
+
+M = Decimal("1000000")
+
+# (cash flows by year, expected base). The FCF model and its sensitivity table share
+# one fallback: both must keep the same years.
+FALLBACK_CASES = {
+    # Operating cash flow but no capex: left out (not 15M, nor the net income).
+    "no_capex_left_out": ({2024: (15 * M, None), 2023: (10 * M, -2 * M)}, 8 * M),
+    # A published capex of 0 is a capex.
+    "with_capex": ({2024: (15 * M, -3 * M), 2023: (10 * M, Decimal(0))}, 11 * M),
+    # A published operating cash flow of 0 with no capex: left out, not the net income.
+    "zero_cash_flow_no_capex_left_out": (
+        {2024: (Decimal(0), None), 2023: (10 * M, -2 * M)},
+        8 * M,
+    ),
+    # No operating cash flow: the net income.
+    "net_income_without_cash_flow": ({2024: (None, None, 2 * M)}, 2 * M),
+    # Neither an operating cash flow nor a net income: left out, not a 0.
+    "neither_left_out": ({2024: (None, None, None), 2023: (10 * M, -2 * M)}, 8 * M),
+    # 2024: 0 - 1M (a published 0 is a figure); 2023: its net income; 2022: no capex.
+    "mixed": (
+        {
+            2024: (Decimal(0), -1 * M, 5 * M),
+            2023: (None, None, 3 * M),
+            2022: (10 * M, None, 4 * M),
+        },
+        1 * M,
+    ),
+    # Every year left out: no base.
+    "every_year_left_out": (
+        {2024: (Decimal(0), None), 2023: (None, None, None), 2022: (15 * M, None)},
+        Decimal(0),
+    ),
+}
+
+
+@pytest.mark.parametrize("cash_flows, expected", FALLBACK_CASES.values(), ids=FALLBACK_CASES)
+def test_dcf_fcf_fallback_base(dcf_service, cash_flows, expected):
+    result = dcf_service._dcf_fcf(
+        statements=fiscal_years(_rows_without_free_cash_flow(cash_flows)),
+        wacc=Decimal("0.10"),
+        shares_outstanding=10000000,
+        projection_years=5,
+        terminal_growth=Decimal("0.02"),
+        growth_override=Decimal("0"),
+    )
+
+    # At 0 % growth the first projected year is the base.
+    assert result.projected_values[0] == expected.quantize(Decimal("0.01"))
+    assert any("computed via Operating Cash Flow" in w for w in result.warnings)
+    no_data = any("No cash flow data found. Base set to 0." in w for w in result.warnings)
+    assert no_data == (expected == 0)
+
+
+def _sensitivity_value(mock_session, cash_flows):
+    """The intrinsic value of the sensitivity matrix at WACC 10 %, terminal growth 2 %."""
+    asset = Asset(id=1, ticker="ACME", currency="USD")
+    highlights = FundamentalsHighlights(
+        asset_id=1,
+        market_cap=Decimal("100000000"),
+        shares_outstanding=10000000,
+        beta=Decimal("1.0"),
+        week_52_high=Decimal("160.0"),
+        week_52_low=Decimal("140.0"),
+    )
+    found_asset, found_highlights, found_rows, price = (MagicMock() for _ in range(4))
+    found_asset.scalars.return_value.first.return_value = asset
+    found_highlights.scalars.return_value.first.return_value = highlights
+    found_rows.scalars.return_value.all.return_value = _rows_without_free_cash_flow(cash_flows)
+    price.scalar.return_value = Decimal("150.0")
+    mock_session.execute.side_effect = [
+        found_asset,
+        found_highlights,
+        found_rows,
+        price,
+        _currency_result("USD"),
+        _currency_result("USD"),
+    ]
+
+    service = DCFService(MockDBService(mock_session))
+    matrix = service.compute_sensitivity("ACME", "fcf", [Decimal("0.10")], [Decimal("0.02")])
+    return float(matrix.matrix[0][0].intrinsic_value)
+
+
+def _expected_value(base):
+    """The FCF value of compute_sensitivity: 4 % growth (no history), no net debt."""
+    flows = [base * 1.04**year for year in range(1, 6)]
+    present = sum(flow / 1.10**year for year, flow in enumerate(flows, start=1))
+    terminal = flows[-1] * 1.02 / (0.10 - 0.02) / 1.10**5
+    return (present + terminal) / 10_000_000
+
+
+@pytest.mark.parametrize("cash_flows, expected", FALLBACK_CASES.values(), ids=FALLBACK_CASES)
+def test_sensitivity_fallback_base(mock_session, cash_flows, expected):
+    value = _sensitivity_value(mock_session, cash_flows)
+
+    assert value == pytest.approx(_expected_value(float(expected)), abs=0.01)
 
 
 def test_dcf_fcf_fallback_revenue_cagr(dcf_service):

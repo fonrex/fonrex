@@ -101,7 +101,10 @@ def _yahoo_statements():
             "Total Revenue": 10_000,
             "EBITDA": 2_500,
             "EBIT": 2_000,
-            "Operating Income": 2_000,
+            # Yahoo's adjusted line, never read: a different value, so that the coverage
+            # below (2 000 / 80) shows the as-reported line is the one read (issue #80).
+            "Operating Income": 2_500,
+            "Total Operating Income As Reported": 2_000,
             "Net Income": 1_200,
             "Diluted EPS": 12.0,
             "Interest Expense": 80,
@@ -125,6 +128,7 @@ def _yahoo_statements():
             "Operating Cash Flow": float(FREE_CASH_FLOW[year]) + 300,
             "Free Cash Flow": float(FREE_CASH_FLOW[year]),
             "Capital Expenditure": -300,
+            "Purchase Of PPE": -300,  # the capex read (issue #80)
             "Cash Dividends Paid": -200,
         }
         for year in YEARS

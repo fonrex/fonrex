@@ -740,6 +740,37 @@ class TestGoogleFinanceIsinListing:
     def test_no_listing(self):
         assert self.pick([], "FR0000045072") is None
 
+    def test_bare_us_ticker_takes_the_same_symbol_on_a_us_exchange(self):
+        # Real answer of the search for "IBM" (2026-12-01): a Thai DR, Frankfurt, ETFs.
+        listings = self.parse(fixture("search/googlefinance_ticker.txt"))
+
+        assert [(item["symbol"], item["exchange"]) for item in listings] == [
+            ("IBM", "NYSE"),
+            ("IBM06", "BKK"),
+            ("IBM", "FRA"),
+            ("IBMO", "BATS"),
+            ("IBMT", "BATS"),
+        ]
+        assert GoogleFinanceProvider.pick_us_listing(listings, "ibm") == "IBM:NYSE"
+        assert GoogleFinanceProvider.pick_us_listing(listings, "IBMO") == "IBMO:BATS"
+
+    def test_bare_us_ticker_without_us_listing(self):
+        listings = self.parse(rpc_answer([("IBM", "FRA", "DE")]))
+
+        assert GoogleFinanceProvider.pick_us_listing(listings, "IBM") is None
+
+    @pytest.mark.parametrize(
+        ("html", "expected"),
+        [
+            (GOOGLE_GENERIC_PAGE, True),
+            ("<html><title>x</title>Your search did not match any finance results</html>", True),
+            ("<html><title>x</title>We couldn't find any match for your search.</html>", True),
+            ("<title>Airbus SE (AIR) Stock Price &amp; News - Google Finance</title>", False),
+        ],
+    )
+    def test_not_found_page(self, html, expected):
+        assert GoogleFinanceProvider.is_not_found_page(html) is expected
+
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
@@ -1767,7 +1798,9 @@ class TestWallStreetJournal:
             ]
         }
         # The page answers 200 with the P/E and the EPS, but without the price.
-        partial_page = "<html><body><ul><li>P/E Ratio: 7.20</li><li>EPS: 2.10</li></ul></body></html>"
+        partial_page = (
+            "<html><body><ul><li>P/E Ratio: 7.20</li><li>EPS: 2.10</li></ul></body></html>"
+        )
         fake_network.get(self.SEARCH, ok_json(aca_symbols))
         fake_network.get(self.ACA_PAGE + "/company-people", ok("<html><body></body></html>"))
         fake_network.get(self.ACA_PAGE, ok(partial_page))

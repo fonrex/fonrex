@@ -2789,6 +2789,20 @@ class TestMarketWatchNewsProvider:
         # 16:43 in New York on 30 November (EST, UTC-5) is 21:43 UTC.
         assert items[2].published_at == datetime(2025, 11, 30, 21, 43, tzinfo=timezone.utc)
 
+    def test_an_author_in_a_link_keeps_its_space(self):
+        html = """
+        <div class="element element--article" data-timestamp="1764538980000">
+          <h3 class="article__headline">
+            <a href="https://www.marketwatch.com/story/a-1">Apple stock rises after results</a>
+          </h3>
+          <span class="article__provider">on <b>Dow Jones</b></span>
+          <span class="article__author">by <a href="/author/jane">Jane Doe</a></span>
+        </div>
+        """
+        [item] = self._provider()._parse(html, 20)
+
+        assert (item.source, item.author) == ("Dow Jones", "Jane Doe")
+
     def test_source_and_author_are_read_from_the_story(self):
         items = self._provider()._parse(SAMPLE_HTML_MARKETWATCH, 20)
 

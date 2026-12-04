@@ -193,7 +193,8 @@ class MarketWatchNewsProvider(BaseFinancialProvider):
     @staticmethod
     def _clean(tag, prefix: str) -> Optional[str]:
         """The text of a tag without its leading ``on `` / ``by ``, or ``None``."""
-        text = tag.get_text(strip=True) if tag else ""
+        # A space between the pieces: "by <a>Jane Doe</a>" is "by Jane Doe", not "byJane Doe".
+        text = tag.get_text(" ", strip=True) if tag else ""
         if text.lower().startswith(prefix.strip().lower() + " "):
             text = text[len(prefix) :].strip()
         return text or None

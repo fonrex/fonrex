@@ -166,6 +166,10 @@ class NewsService:
             for provider in (P() for P in self.PROVIDERS)
             if chosen is None or provider.name in chosen
         ]
+        # Read once, like NEWS_PROVIDERS: an invalid value warns at start-up, not per request.
+        self._dedup_similarity = float(
+            env_decimal("NEWS_DEDUP_SIMILARITY", "0.85", minimum="0", maximum="1")
+        )
 
     @asynccontextmanager
     async def _session(self):
@@ -471,7 +475,7 @@ class NewsService:
         deduped = list(seen_urls.values())
 
         # Step 2 — similar titles
-        threshold = float(env_decimal("NEWS_DEDUP_SIMILARITY", "0.85", minimum="0", maximum="1"))
+        threshold = self._dedup_similarity
         final: List[RawNewsItem] = []
         for item in deduped:
             normalized_title = re.sub(r"[^\w\s]", "", item.title.lower())

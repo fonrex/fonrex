@@ -3083,15 +3083,30 @@ class TestNewsServiceProviderSelection:
 
     @pytest.mark.asyncio
     async def test_the_dedup_threshold_follows_the_environment(self, news_env):
-        service = _service_with_fakes()
         items = [
             _make_raw_item("Apple posts record profit", "https://a.test/1", "p"),
             _make_raw_item("Apple posts record profits", "https://a.test/2", "p"),
         ]
-        assert len(service._deduplicate(items)) == 1
+        assert len(_service_with_fakes()._deduplicate(items)) == 1
 
         news_env.setenv("NEWS_DEDUP_SIMILARITY", "1")
-        assert len(service._deduplicate(items)) == 2
+        assert len(_service_with_fakes()._deduplicate(items)) == 2
+
+    def test_an_invalid_dedup_threshold_warns_once_when_the_service_starts(
+        self, news_env, caplog
+    ):
+        news_env.setenv("NEWS_DEDUP_SIMILARITY", "often")
+        items = [
+            _make_raw_item("Apple posts record profit", "https://a.test/1", "p"),
+            _make_raw_item("Apple posts record profits", "https://a.test/2", "p"),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="settings"):
+            service = _service_with_fakes()
+            for _ in range(3):
+                assert len(service._deduplicate(items)) == 1  # the default, 0.85
+
+        assert sum("NEWS_DEDUP_SIMILARITY" in r.getMessage() for r in caplog.records) == 1
 
 
 class TestNewsServiceRefusedProviderPause:

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from financials.providers.base import last_refusal_status, note_refusal
 from schemas.news import RawNewsItem
 
 # ── Data Fixtures ────────────────────────────────────────────────────────
@@ -2879,7 +2880,7 @@ class TestMarketWatchNewsProvider:
         provider = self._provider()
 
         assert await provider.fetch(ticker="AAPL") == []
-        assert provider.last_refusal_status == 401
+        assert last_refusal_status() == 401
         assert await provider.fetch() == []
 
 
@@ -2959,7 +2960,7 @@ class TestInvestingComNewsSessionAndSource:
         provider = self._provider()
 
         assert await provider.fetch(ticker="AAPL", provider_url=self.PAGE) == []
-        assert provider.last_refusal_status == 403
+        assert last_refusal_status() == 403
 
     @pytest.mark.asyncio
     async def test_a_challenge_page_gives_an_empty_list(self, fake_network):
@@ -2996,7 +2997,7 @@ def _service_with_fakes(refusal=None):
 
         async def fetch(*, _provider=provider, **kwargs):
             if refusal is not None and _provider.name == "marketwatch":
-                _provider.last_refusal_status = refusal
+                note_refusal(refusal)
             return []
 
         provider.fetch = AsyncMock(side_effect=fetch)
@@ -3103,6 +3104,37 @@ class TestNewsServiceRefusedProviderPause:
         return now
 
     @pytest.mark.asyncio
+    async def test_a_concurrent_request_neither_hides_nor_lends_a_refusal(self, news_env):
+        """Concurrent requests share the provider instances of the single NewsService."""
+        import asyncio
+
+        import news.news_service as module
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=MagicMock(), redis_client=None)
+        provider = next(p for p in service._providers if p.name == "marketwatch")
+
+        async def fetch(ticker=None, **kwargs):
+            if ticker == "REFUSED":
+                note_refusal(403)
+                await asyncio.sleep(0.02)  # still waiting when the other request ends
+            else:
+                await asyncio.sleep(0.01)  # answers, with no article
+            return []
+
+        provider.fetch = AsyncMock(side_effect=fetch)
+        for _ in range(3):
+            await asyncio.gather(
+                service._safe_fetch(provider, ticker="REFUSED"),
+                service._safe_fetch(provider, ticker="ANSWERED"),
+            )
+
+        # The refused request counts its refusals, the other one ends each series:
+        # never three in a row, and the answered request is never counted as refused.
+        assert not module._PAUSES.is_paused("marketwatch")
+        assert module._PAUSES._refusals.get("marketwatch", 0) <= 1
+
+    @pytest.mark.asyncio
     async def test_three_refusals_pause_the_provider_with_one_warning(
         self, news_env, clock, caplog
     ):
@@ -3158,7 +3190,7 @@ class TestNewsServiceRefusedProviderPause:
         await service._fetch_from_all_providers("AAPL", {}, 10)
 
         async def refuse(**kwargs):
-            market_watch.last_refusal_status = 403
+            note_refusal(403)
             return []
 
         market_watch.fetch = AsyncMock(side_effect=refuse)

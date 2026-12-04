@@ -30,6 +30,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database.ticker_suffix import listing_on, ticker_lookups
+from financials.providers.base import clear_refusal_status, last_refusal_status
 from models import Asset, AssetListing, AssetMapping, NewsArticle
 from news.providers.boursorama_news import BoursoramaNewsProvider
 from news.providers.google_finance_news import GoogleFinanceNewsProvider
@@ -90,9 +91,10 @@ _UTM_PARAMS = {
 
 
 class _ProviderPauses:
-    """The providers paused after repeated refusals, shared by every ``NewsService``.
+    """The providers paused after repeated refusals, kept for the whole process.
 
-    A service may be built for each request: the pause must outlive it.
+    A pause concerns the website, not one request or one ``NewsService``: the tests
+    build several services, and the application may one day build one per request.
     """
 
     def __init__(self) -> None:
@@ -396,9 +398,10 @@ class NewsService:
     def _active_providers(self) -> list:
         """The providers to call now.
 
-        A provider named in NEWS_PROVIDERS is always called. Without it, the
-        websites that refuse every direct connection are left out unless a proxy
-        covers them, and so is a provider paused after repeated refusals.
+        Without NEWS_PROVIDERS, the websites that refuse every direct connection
+        (``requires_proxy_by_default``) are left out unless a proxy covers them;
+        naming one in NEWS_PROVIDERS calls it without proxy. In both cases, a
+        provider paused after repeated refusals is left out until its pause ends.
         """
         global _proxy_only_logged
         active = []
@@ -422,14 +425,19 @@ class NewsService:
         return active
 
     async def _safe_fetch(self, provider, **kwargs) -> List[RawNewsItem]:
-        """Wrapper making sure a provider never raises."""
-        provider.last_refusal_status = None
+        """Wrapper making sure a provider never raises.
+
+        Each call runs in its own task (``asyncio.gather``): the refusal read after
+        ``fetch`` is the one of this call, never one of a concurrent request on the
+        same provider instance.
+        """
+        clear_refusal_status()
         try:
             items = await provider.fetch(**kwargs) or []
         except Exception as exc:
             logger.warning("[NewsService] Provider %s failed: %s", provider.name, exc)
             return []
-        refusal = provider.last_refusal_status
+        refusal = last_refusal_status()
         if items or refusal is None:
             _PAUSES.succeeded(provider.name)
         else:

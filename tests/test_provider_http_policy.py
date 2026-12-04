@@ -6,6 +6,7 @@ applied there. These tests check the policy and that no provider bypasses it.
 """
 
 import asyncio
+import contextvars
 import importlib
 import re
 from pathlib import Path
@@ -487,8 +488,35 @@ class TestRefusals:
         assert InvestingComNewsProvider.uses_proxy() is True
         assert MarketWatchNewsProvider.uses_proxy() is False
 
-    def test_a_new_provider_has_seen_no_refusal(self):
-        assert SampleProvider().last_refusal_status is None
+    def test_only_401_and_403_are_noted_until_cleared(self):
+        def scenario():
+            seen = [base.last_refusal_status()]
+            base.note_refusal(404)
+            seen.append(base.last_refusal_status())
+            base.note_refusal(403)
+            seen.append(base.last_refusal_status())
+            base.clear_refusal_status()
+            seen.append(base.last_refusal_status())
+            return seen
+
+        assert contextvars.Context().run(scenario) == [None, None, 403, None]
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_belongs_to_the_task_that_saw_it(self, fake_network):
+        """One provider instance serves concurrent requests: none reads another's refusal."""
+        refused, answered = "https://example.test/refused", "https://example.test/answered"
+        fake_network.get(refused, text("denied", 403))
+        fake_network.get(answered, text("fine"))
+        provider = SampleProvider()
+
+        async def call(url):
+            base.clear_refusal_status()
+            async with provider._session() as client:
+                await client.get(url)
+            await asyncio.sleep(0)
+            return base.last_refusal_status()
+
+        assert await asyncio.gather(call(refused), call(answered)) == [403, None]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("code", [401, 403])
@@ -500,7 +528,7 @@ class TestRefusals:
             response = await client.get(URL)
 
         assert response.status_code == code
-        assert provider.last_refusal_status == code
+        assert base.last_refusal_status() == code
         assert fake_network.calls(URL) == 1
 
     @pytest.mark.asyncio
@@ -511,7 +539,7 @@ class TestRefusals:
         async with provider._session() as client:
             await client.get(URL)
 
-        assert provider.last_refusal_status is None
+        assert base.last_refusal_status() is None
 
     @pytest.mark.asyncio
     async def test_get_notes_a_refusal(self, fake_network):
@@ -519,7 +547,7 @@ class TestRefusals:
         provider = SampleProvider()
 
         assert await provider._get(URL) is None
-        assert provider.last_refusal_status == 403
+        assert base.last_refusal_status() == 403
 
     @pytest.mark.asyncio
     async def test_post_json_notes_a_refusal(self, fake_network):
@@ -527,4 +555,4 @@ class TestRefusals:
         provider = SampleProvider()
 
         assert await provider._post_json(URL, {"q": 1}) is None
-        assert provider.last_refusal_status == 401
+        assert base.last_refusal_status() == 401

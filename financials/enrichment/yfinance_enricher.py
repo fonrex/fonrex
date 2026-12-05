@@ -10,7 +10,7 @@ Usage:
 import asyncio
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +18,7 @@ import httpx
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from dateutil.relativedelta import relativedelta
 from sqlalchemy.exc import SQLAlchemyError
 
 from concurrency import run_sync
@@ -147,6 +148,132 @@ def _current_month_recommendations(recs: pd.DataFrame) -> pd.Series | None:
     return None if current.empty else current.iloc[0]
 
 
+# The relative periods of Yahoo's earnings trend that are stored, in their order.
+_TREND_PERIODS = ("0q", "+1q", "0y", "+1y")
+
+# EPS methodology of the estimates read: None is Yahoo's default for the ticker, the one
+# ``t.earnings_estimate`` and ``t.revenue_estimate`` read. The period dates are read from
+# the same module, so that the dates and the figures always come from one answer.
+_TREND_METHODOLOGY = None
+
+
+# 0q is either the last quarter of the fiscal year 0y (it ends with it) or, after a Q4
+# report, the first quarter of the next one (it ends about 3 months after it). The two
+# ends can differ by some days even in the first case: Yahoo's endDate is a month end
+# when info keeps the day of a 52/53-week year, and a 53-week year ends a week after
+# lastFiscalYearEnd + 12 months. Half a quarter separates the two cases.
+_ROLLOVER_GAP = timedelta(days=45)
+
+
+def _add_months(day: date, months: int) -> date:
+    """``day`` moved by calendar months; a month end stays a month end.
+
+    2026-09-30 + 3 months is 2026-12-31, not 2026-12-30. Another day keeps its
+    number when the target month has it (2026-09-26 + 3 months is 2026-12-26).
+    """
+    moved = day + relativedelta(months=months)
+    if (day + timedelta(days=1)).day == 1:
+        moved += relativedelta(day=31)  # relativedelta clamps day=31 to the last day
+    return moved
+
+
+def _iso_date(value) -> date | None:
+    """A ``YYYY-MM-DD`` text as a date; None for any other type or text."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
+def _trend_period_ends(trend_items: list[dict], info: dict) -> dict[str, date | None]:
+    """The last day of each relative period of the earnings trend (``0q`` … ``+1y``).
+
+    Yahoo's ``endDate`` of a trend item wins: it is Yahoo's own label for the period
+    (Yahoo can move it to the month end) and it moves with the estimates. A period without one is computed from
+    ``info``: ``0q`` is ``mostRecentQuarter`` + 3 months and ``+1q`` 3 months later;
+    ``0y`` is ``lastFiscalYearEnd`` + 12 months and ``+1y`` 12 months after ``0y``
+    (Yahoo's or the computed one). Right after a Q4 report ``0q`` is already in the
+    next fiscal year while ``lastFiscalYearEnd`` may still be the year before: a
+    computed ``0y`` ending more than ``_ROLLOVER_GAP`` before ``0q`` is moved one year
+    on. A period with neither source is None, never a guess.
+    """
+    from_yahoo: dict[str, date | None] = {}
+    for item in trend_items if isinstance(trend_items, list) else []:
+        if isinstance(item, dict) and item.get("period") in _TREND_PERIODS:
+            from_yahoo[item["period"]] = _iso_date(item.get("endDate"))
+    if not isinstance(info, dict):
+        info = {}
+
+    last_quarter = _safe_date(info.get("mostRecentQuarter"))
+    q0 = from_yahoo.get("0q") or (last_quarter and _add_months(last_quarter, 3))
+    q1 = from_yahoo.get("+1q") or (q0 and _add_months(q0, 3))
+
+    y0 = from_yahoo.get("0y")
+    last_year = _safe_date(info.get("lastFiscalYearEnd"))
+    if not y0 and last_year:
+        y0 = _add_months(last_year, 12)
+        if q0 and q0 - y0 > _ROLLOVER_GAP:
+            y0 = _add_months(y0, 12)
+    y1 = from_yahoo.get("+1y") or (y0 and _add_months(y0, 12))
+
+    return {"0q": q0 or None, "+1q": q1 or None, "0y": y0 or None, "+1y": y1 or None}
+
+
+def _raw_trend_items(t) -> list[dict]:
+    """The items of Yahoo's ``earningsTrend`` module, as yfinance received them.
+
+    yfinance builds ``earnings_estimate`` from this module but keeps only ``period`` and
+    the estimate of each item: the ``endDate`` Yahoo sends is dropped. The module stays
+    cached on the ticker once the estimates are read, so this costs no request. It is a
+    private API of yfinance (1.8.0): anything unexpected gives ``[]``, so that an upgrade
+    can only lose the dates, never break the step.
+    """
+    try:
+        module = t._analysis._fetch_earnings_trend(_TREND_METHODOLOGY)
+    except Exception as exc:
+        logger.debug("Raw earnings trend unavailable: %s", exc)
+        return []
+    if not isinstance(module, dict) or not isinstance(module.get("trend"), list):
+        return []
+    return [item for item in module["trend"] if isinstance(item, dict)]
+
+
+_ESTIMATE_COLUMNS = ("numberOfAnalysts", "avg", "low", "high", "growth")
+
+
+def _holds_estimates(frame) -> bool:
+    """Whether a yfinance estimate table holds any estimate column.
+
+    yfinance builds one row per period even when Yahoo's estimate dicts are empty: the
+    table then has the period labels as its index but no column (``.empty`` is True),
+    or only the ``currency`` column it adds. Neither is an estimate.
+    """
+    return (
+        isinstance(frame, pd.DataFrame)
+        and not frame.empty
+        and any(column in frame.columns for column in _ESTIMATE_COLUMNS)
+    )
+
+
+def _estimate_values(row, prefix: str) -> dict:
+    """The stored columns of one estimate (``eps`` or ``revenue``) of a trend row.
+
+    With ``numberOfAnalysts == 0`` nobody covers the period: Yahoo's 0.00 figures are no
+    estimate, so ``avg``, ``low``, ``high`` and ``growth`` are None (a growth of -100 %
+    would otherwise reach the DCF). The count of 0 is kept. A missing count leaves the
+    figures as they are.
+    """
+    nb_analysts = _to_int(row.get("numberOfAnalysts"))
+    figures = {f"{prefix}_{key}": _to_decimal(row.get(key)) for key in ("avg", "low", "high")}
+    figures[f"{prefix}_growth"] = _to_decimal(row.get("growth"))
+    if nb_analysts == 0:
+        figures = dict.fromkeys(figures)
+    figures[f"{prefix}_nb_analysts"] = nb_analysts
+    return figures
+
+
 class _StepSkipped(Exception):
     """Raised by a step that stored nothing on purpose: its reason goes to ``skipped``."""
 
@@ -250,7 +377,7 @@ class YFinanceEnricher:
             "earnings": (self._fetch_earnings, yf_ticker),
             "ratings": (self._fetch_ratings, yf_ticker, info),
             "esg": (self._fetch_esg, yf_ticker),
-            "earnings_trend": (self._fetch_earnings_trend, yf_ticker),
+            "earnings_trend": (self._fetch_earnings_trend, yf_ticker, info),
             "shares_history": (self._fetch_outstanding_shares, yf_ticker),
         }
         # A step that stores nothing is reported as skipped, not as a success.
@@ -926,46 +1053,41 @@ class YFinanceEnricher:
     # Earnings Trend
     # ------------------------------------------------------------------
 
-    def _fetch_earnings_trend(self, asset_id: int, t: yf.Ticker) -> None:
-        """Read the future estimates (earnings & revenue trend)."""
+    def _fetch_earnings_trend(self, asset_id: int, t: yf.Ticker, info: dict) -> None:
+        """Read the future estimates (earnings & revenue trend), each dated by its period.
+
+        Raises ``_StepSkipped`` when Yahoo gives no estimate; any other failure is raised,
+        so that the summary reports it.
+        """
         try:
             from models import EarningsTrend
 
-            # yfinance gives earnings_estimate and revenue_estimate
-            try:
-                ee = t.earnings_estimate
-                re = t.revenue_estimate
-            except Exception:
-                logger.debug("No estimates for asset_id=%s", asset_id)
-                return
+            # Both read Yahoo's earningsTrend module with the default methodology
+            # (_TREND_METHODOLOGY): the raw items read below are the same answer.
+            ee = t.earnings_estimate
+            re = t.revenue_estimate
 
-            if ee is None or re is None or ee.empty or re.empty:
-                return
+            # Nothing is written unless both tables hold estimates: a refresh never
+            # replaces stored estimates with NULLs because Yahoo answered empty.
+            if not _holds_estimates(ee) or not _holds_estimates(re):
+                raise _StepSkipped("Yahoo returned no estimates")
+            # Iterate over the common periods (0q, +1q, 0y, +1y)
+            periods = ee.index.intersection(re.index)
+            if periods.empty:
+                raise _StepSkipped("Yahoo returned no estimates")
+
+            period_ends = _trend_period_ends(_raw_trend_items(t), info)
 
             session = self.db_service.get_session()
             try:
-                # Iterate over the common periods (0q, +1q, 0y, +1y)
-                periods = ee.index.intersection(re.index)
                 for period in periods:
-                    e_row = ee.loc[period]
-                    r_row = re.loc[period]
-
                     values = {
                         "asset_id": asset_id,
                         "period": str(period),
+                        "period_end": period_ends.get(str(period)),
                         "fetched_at": datetime.now(timezone.utc),
-                        # Revenue
-                        "revenue_avg": _to_decimal(r_row.get("avg")),
-                        "revenue_low": _to_decimal(r_row.get("low")),
-                        "revenue_high": _to_decimal(r_row.get("high")),
-                        "revenue_nb_analysts": _to_int(r_row.get("numberOfAnalysts")),
-                        "revenue_growth": _to_decimal(r_row.get("growth")),
-                        # EPS
-                        "eps_avg": _to_decimal(e_row.get("avg")),
-                        "eps_low": _to_decimal(e_row.get("low")),
-                        "eps_high": _to_decimal(e_row.get("high")),
-                        "eps_nb_analysts": _to_int(e_row.get("numberOfAnalysts")),
-                        "eps_growth": _to_decimal(e_row.get("growth")),
+                        **_estimate_values(re.loc[period], "revenue"),
+                        **_estimate_values(ee.loc[period], "eps"),
                     }
 
                     # Upsert
@@ -985,8 +1107,11 @@ class YFinanceEnricher:
                 session.commit()
             finally:
                 session.close()
+        except _StepSkipped:
+            raise
         except Exception as e:
             logger.error("_fetch_earnings_trend error asset_id=%s: %s", asset_id, e)
+            raise
 
     # ------------------------------------------------------------------
     # Outstanding Shares History

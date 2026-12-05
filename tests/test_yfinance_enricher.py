@@ -7,7 +7,7 @@ import asyncio
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import httpx
 import numpy as np
@@ -20,10 +20,13 @@ from database.assets import AssetRepository
 from database.isin import clean_yahoo_isin
 from financials.enrichment.yfinance_enricher import (
     YFinanceEnricher,
+    _add_months,
     _load_info,
     _safe_date,
+    _StepSkipped,
     _to_decimal,
     _to_int,
+    _trend_period_ends,
     profile_metadata,
 )
 from models import (
@@ -32,6 +35,7 @@ from models import (
     AssetListing,
     Base,
     EarningsHistory,
+    EarningsTrend,
     FinancialStatement,
     FundamentalsHighlights,
 )
@@ -193,6 +197,12 @@ def _make_mock_ticker():
         ]
     )
     ticker.recommendations = recs_data
+
+    # .earnings_estimate / .revenue_estimate, and the raw earningsTrend module yfinance
+    # caches on the ticker (no endDate here: the rows are dated from info, when it has
+    # the dates).
+    ticker.earnings_estimate, ticker.revenue_estimate = _estimates()
+    ticker._analysis._fetch_earnings_trend.return_value = {"trend": _trend_items({})}
 
     return ticker
 
@@ -1301,6 +1311,512 @@ class TestFetchRatings(_DatabaseTestCase):
 
 
 # ---------------------------------------------------------------------------
+# Test _fetch_earnings_trend (issue #64)
+# ---------------------------------------------------------------------------
+
+
+def _epoch(day: date) -> int:
+    """A date as Yahoo gives the dates of info: seconds since 1970, at midnight UTC."""
+    return int(pd.Timestamp(day, tz="UTC").timestamp())
+
+
+# Yahoo's info for two fiscal calendars, as reported in issue #64 (2026-11-19).
+_PODD_INFO = {
+    "mostRecentQuarter": _epoch(date(2026, 9, 30)),
+    "lastFiscalYearEnd": _epoch(date(2025, 12, 31)),
+    "nextFiscalYearEnd": _epoch(date(2026, 12, 31)),
+}
+_AAPL_INFO = {
+    "mostRecentQuarter": _epoch(date(2026, 9, 26)),
+    "lastFiscalYearEnd": _epoch(date(2026, 9, 26)),
+    "nextFiscalYearEnd": _epoch(date(2027, 9, 26)),
+}
+
+
+def _trend_items(end_dates: dict) -> list[dict]:
+    """Raw items of Yahoo's earningsTrend module, with the ``endDate`` given per period."""
+    items = []
+    for period in ("0q", "+1q", "0y", "+1y", "+5y", "-5y"):
+        item = {"maxAge": 1, "period": period, "growth": {"raw": 0.1}}
+        if period in end_dates:
+            item["endDate"] = end_dates[period]
+        items.append(item)
+    return items
+
+
+class TestTrendPeriodEnds(unittest.TestCase):
+    """The pure dating of the relative periods: no network, no database."""
+
+    def test_yahoo_end_date_wins_over_info(self):
+        items = _trend_items(
+            {"0q": "2027-03-27", "+1q": "2027-06-26", "0y": "2027-09-25", "+1y": "2028-09-30"}
+        )
+
+        ends = _trend_period_ends(items, _AAPL_INFO)
+
+        self.assertEqual(
+            ends,
+            {
+                "0q": date(2027, 3, 27),
+                "+1q": date(2027, 6, 26),
+                "0y": date(2027, 9, 25),
+                "+1y": date(2028, 9, 30),
+            },
+        )
+
+    def test_podd_from_info_keeps_month_ends(self):
+        ends = _trend_period_ends(_trend_items({}), _PODD_INFO)
+
+        self.assertEqual(
+            ends,
+            {
+                "0q": date(2026, 12, 31),
+                "+1q": date(2027, 3, 31),
+                "0y": date(2026, 12, 31),
+                "+1y": date(2027, 12, 31),
+            },
+        )
+
+    def test_aapl_from_info_keeps_the_day_of_a_52_53_week_year(self):
+        ends = _trend_period_ends([], _AAPL_INFO)
+
+        self.assertEqual(ends["0q"], date(2026, 12, 26))
+        # Approximate: Apple's Q2 FY27 really ends on 2027-03-27 (why endDate wins).
+        self.assertEqual(ends["+1q"], date(2027, 3, 26))
+        self.assertEqual(ends["0y"], date(2027, 9, 26))
+        self.assertEqual(ends["+1y"], date(2028, 9, 26))
+
+    def test_a_fiscal_year_ending_before_the_current_quarter_moves_one_year_on(self):
+        # Q4 2026 reported: 0q is already Q1 2027, but lastFiscalYearEnd is still 2025.
+        info = {
+            "mostRecentQuarter": _epoch(date(2026, 12, 31)),
+            "lastFiscalYearEnd": _epoch(date(2025, 12, 31)),
+        }
+
+        ends = _trend_period_ends([], info)
+
+        self.assertEqual(ends["0q"], date(2027, 3, 31))
+        self.assertEqual(ends["0y"], date(2027, 12, 31))
+        self.assertEqual(ends["+1y"], date(2028, 12, 31))
+
+    def test_a_month_end_0q_from_yahoo_does_not_move_a_52_53_week_year(self):
+        # Copilot on #88: Yahoo dates 0q on the month end, info keeps the 52/53-week day.
+        info = {
+            "mostRecentQuarter": _epoch(date(2027, 6, 26)),
+            "lastFiscalYearEnd": _epoch(date(2026, 9, 26)),
+        }
+
+        ends = _trend_period_ends(_trend_items({"0q": "2027-09-30"}), info)
+
+        self.assertEqual(ends["0q"], date(2027, 9, 30))
+        self.assertEqual(ends["0y"], date(2027, 9, 26))
+        self.assertEqual(ends["+1y"], date(2028, 9, 26))
+
+    def test_a_53_week_year_from_info_does_not_move_one_year_on(self):
+        # Apple FY2023: 53 weeks, Q3 ended 2023-07-01, FY2022 ended 2022-09-24.
+        info = {
+            "mostRecentQuarter": _epoch(date(2023, 7, 1)),
+            "lastFiscalYearEnd": _epoch(date(2022, 9, 24)),
+        }
+
+        ends = _trend_period_ends([], info)
+
+        self.assertEqual(ends["0q"], date(2023, 10, 1))
+        # Approximate: FY2023 really ended on 2023-09-30, but in the right year.
+        self.assertEqual(ends["0y"], date(2023, 9, 24))
+        self.assertEqual(ends["+1y"], date(2024, 9, 24))
+
+    def test_the_rollover_still_applies_with_a_month_end_0q_from_yahoo(self):
+        # Q4 FY27 reported on a 52/53-week calendar, lastFiscalYearEnd still FY26.
+        info = {
+            "mostRecentQuarter": _epoch(date(2027, 9, 25)),
+            "lastFiscalYearEnd": _epoch(date(2026, 9, 26)),
+        }
+
+        ends = _trend_period_ends(_trend_items({"0q": "2027-12-31"}), info)
+
+        self.assertEqual(ends["0y"], date(2028, 9, 26))
+        self.assertEqual(ends["+1y"], date(2029, 9, 26))
+
+    def test_a_month_end_year_with_only_0q_from_yahoo(self):
+        # PODD-like: Yahoo dates 0q but not the years; the fiscal year ends on Dec 31.
+        items = _trend_items({"0q": "2027-03-31"})
+        updated = {
+            "mostRecentQuarter": _epoch(date(2026, 12, 31)),
+            "lastFiscalYearEnd": _epoch(date(2026, 12, 31)),
+        }
+        stale = {**updated, "lastFiscalYearEnd": _epoch(date(2025, 12, 31))}
+
+        for info in (updated, stale):
+            with self.subTest(info=info):
+                ends = _trend_period_ends(items, info)
+                self.assertEqual(ends["0y"], date(2027, 12, 31))
+                self.assertEqual(ends["+1y"], date(2028, 12, 31))
+
+    def test_1y_from_info_follows_the_0y_of_yahoo(self):
+        # Yahoo dates 0y but not +1y; info is a year behind and has no quarter.
+        info = {"lastFiscalYearEnd": _epoch(date(2026, 9, 26))}
+
+        ends = _trend_period_ends(_trend_items({"0y": "2028-09-30"}), info)
+
+        self.assertEqual(ends["0y"], date(2028, 9, 30))
+        self.assertEqual(ends["+1y"], date(2029, 9, 30))
+
+    def test_a_missing_field_leaves_its_periods_undated(self):
+        only_quarter = {"mostRecentQuarter": _epoch(date(2026, 9, 30))}
+        only_year = {"lastFiscalYearEnd": _epoch(date(2025, 12, 31))}
+
+        self.assertEqual(
+            _trend_period_ends([], only_quarter),
+            {"0q": date(2026, 12, 31), "+1q": date(2027, 3, 31), "0y": None, "+1y": None},
+        )
+        self.assertEqual(
+            _trend_period_ends([], only_year),
+            {"0q": None, "+1q": None, "0y": date(2026, 12, 31), "+1y": date(2027, 12, 31)},
+        )
+        self.assertEqual(
+            _trend_period_ends([], {}), {"0q": None, "+1q": None, "0y": None, "+1y": None}
+        )
+
+    def test_an_unreadable_end_date_falls_back_to_info(self):
+        items = _trend_items({"0q": 1798675200, "+1q": "not a date", "0y": None, "+1y": {}})
+
+        self.assertEqual(_trend_period_ends(items, _PODD_INFO), _trend_period_ends([], _PODD_INFO))
+
+    def test_unexpected_shapes_give_no_date_and_no_error(self):
+        for items in (None, "trend", [None, "0q", 3], {"0q": "2026-12-31"}):
+            for info in (None, [], {"mostRecentQuarter": "garbage"}):
+                with self.subTest(items=items, info=info):
+                    self.assertEqual(
+                        _trend_period_ends(items, info),
+                        {"0q": None, "+1q": None, "0y": None, "+1y": None},
+                    )
+
+    def test_add_months_keeps_month_ends(self):
+        self.assertEqual(_add_months(date(2026, 9, 30), 3), date(2026, 12, 31))
+        self.assertEqual(_add_months(date(2026, 11, 30), 3), date(2027, 2, 28))
+        self.assertEqual(_add_months(date(2027, 2, 28), 3), date(2027, 5, 31))
+        self.assertEqual(_add_months(date(2024, 2, 29), 12), date(2025, 2, 28))
+        self.assertEqual(_add_months(date(2026, 9, 26), 3), date(2026, 12, 26))
+
+
+def _estimates(eps_analysts=(18, 17, 20, 19), revenue_analysts=(16, 15, 21, 20)):
+    """The earnings and revenue estimates in yfinance's shape (index 0q, +1q, 0y, +1y)."""
+    index = pd.Index(["0q", "+1q", "0y", "+1y"], name="period")
+    eps = pd.DataFrame(
+        {
+            "numberOfAnalysts": list(eps_analysts),
+            "avg": [1.1, 1.2, 4.5, 5.0],
+            "low": [1.0, 1.1, 4.2, 4.6],
+            "high": [1.2, 1.3, 4.8, 5.5],
+            "yearAgoEps": [0.9, 1.0, 3.9, 4.5],
+            "growth": [0.22, 0.2, 0.15, 0.11],
+            "currency": "USD",
+            "methodology": "normalized",
+        },
+        index=index,
+    )
+    revenue = pd.DataFrame(
+        {
+            "numberOfAnalysts": list(revenue_analysts),
+            "avg": [7.1e8, 7.3e8, 2.8e9, 3.2e9],
+            "low": [7.0e8, 7.1e8, 2.7e9, 3.0e9],
+            "high": [7.2e8, 7.5e8, 2.9e9, 3.4e9],
+            "yearAgoRevenue": [6.0e8, 6.4e8, 2.4e9, 2.8e9],
+            "growth": [0.18, 0.14, 0.17, 0.14],
+            "currency": "USD",
+        },
+        index=index,
+    )
+    return eps, revenue
+
+
+def _trend_ticker(trend_module=None, eps=None, revenue=None):
+    """A fake yf.Ticker for the trend step: the estimates and the cached raw module."""
+    default_eps, default_revenue = _estimates()
+    ticker = MagicMock()
+    ticker.earnings_estimate = default_eps if eps is None else eps
+    ticker.revenue_estimate = default_revenue if revenue is None else revenue
+    ticker._analysis._fetch_earnings_trend.return_value = (
+        {"trend": _trend_items({})} if trend_module is None else trend_module
+    )
+    return ticker
+
+
+class TestFetchEarningsTrend(_DatabaseTestCase):
+    def setUp(self):
+        self.engine = _make_engine()
+        self.db_service, self.Session = _make_db_service(self.engine)
+        session = self.Session()
+        _make_test_asset(session)
+        session.close()
+        self.enricher = YFinanceEnricher(self.db_service)
+
+    def _rows(self):
+        session = self.Session()
+        try:
+            return {r.period: r for r in session.query(EarningsTrend).filter_by(asset_id=1)}
+        finally:
+            session.close()
+
+    def test_rows_are_dated_by_yahoo_end_date(self):
+        module = {
+            "trend": _trend_items(
+                {"0q": "2026-12-31", "+1q": "2027-03-31", "0y": "2026-12-31", "+1y": "2027-12-31"}
+            )
+        }
+        ticker = _trend_ticker(module)
+
+        # info says otherwise: Yahoo's endDate wins.
+        self.enricher._fetch_earnings_trend(1, ticker, _AAPL_INFO)
+
+        rows = self._rows()
+        self.assertEqual(
+            {p: r.period_end for p, r in rows.items()},
+            {
+                "0q": date(2026, 12, 31),
+                "+1q": date(2027, 3, 31),
+                "0y": date(2026, 12, 31),
+                "+1y": date(2027, 12, 31),
+            },
+        )
+        self.assertEqual(float(rows["0y"].eps_avg), 4.5)
+        self.assertEqual(rows["0y"].eps_nb_analysts, 20)
+        self.assertEqual(float(rows["+1q"].revenue_avg), 7.3e8)
+        # The dates come from the module of the estimates: the default methodology.
+        ticker._analysis._fetch_earnings_trend.assert_called_with(None)
+
+    def test_rows_are_dated_from_info_without_end_date(self):
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(), _PODD_INFO)
+
+        rows = self._rows()
+        self.assertEqual(rows["0q"].period_end, date(2026, 12, 31))
+        self.assertEqual(rows["+1q"].period_end, date(2027, 3, 31))
+        self.assertEqual(rows["0y"].period_end, date(2026, 12, 31))
+        self.assertEqual(rows["+1y"].period_end, date(2027, 12, 31))
+
+    def test_rows_without_any_date_are_still_stored(self):
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(), {})
+
+        rows = self._rows()
+        self.assertEqual(set(rows), {"0q", "+1q", "0y", "+1y"})
+        self.assertTrue(all(r.period_end is None for r in rows.values()))
+        self.assertEqual(float(rows["0q"].eps_avg), 1.1)
+
+    def test_a_broken_private_api_falls_back_to_info(self):
+        raising = _trend_ticker()
+        raising._analysis._fetch_earnings_trend.side_effect = AttributeError("renamed")
+        shapes = [raising]
+        for module in (None, [], {"trend": None}, {"trend": "x"}, {"trend": [None, 1]}):
+            ticker = _trend_ticker()
+            ticker._analysis._fetch_earnings_trend.return_value = module
+            shapes.append(ticker)
+
+        for ticker in shapes:
+            with self.subTest(module=ticker._analysis._fetch_earnings_trend.return_value):
+                self.enricher._fetch_earnings_trend(1, ticker, _PODD_INFO)
+
+                rows = self._rows()
+                self.assertEqual(rows["0q"].period_end, date(2026, 12, 31))
+                self.assertEqual(rows["+1y"].period_end, date(2027, 12, 31))
+
+    def test_estimates_without_analysts_are_stored_as_null(self):
+        # EPS has no analyst on +1q; revenue has none on 0y: each is handled on its own.
+        eps, revenue = _estimates(eps_analysts=(18, 0, 20, 19), revenue_analysts=(16, 15, 0, 20))
+        for frame, period in ((eps, "+1q"), (revenue, "0y")):
+            frame.loc[period, ["avg", "low", "high", "growth"]] = [0.0, 0.0, 0.0, -1.0]
+
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(eps=eps, revenue=revenue), {})
+
+        rows = self._rows()
+        q1, y0 = rows["+1q"], rows["0y"]
+        self.assertEqual(q1.eps_nb_analysts, 0)
+        self.assertEqual(
+            (q1.eps_avg, q1.eps_low, q1.eps_high, q1.eps_growth), (None, None, None, None)
+        )
+        self.assertEqual(float(q1.revenue_avg), 7.3e8)
+        self.assertEqual(q1.revenue_nb_analysts, 15)
+        self.assertEqual(y0.revenue_nb_analysts, 0)
+        self.assertEqual(
+            (y0.revenue_avg, y0.revenue_low, y0.revenue_high, y0.revenue_growth),
+            (None, None, None, None),
+        )
+        self.assertEqual(float(y0.eps_growth), 0.15)
+
+    def test_a_missing_analyst_count_leaves_the_figures(self):
+        eps, revenue = _estimates()
+        eps = eps.drop(columns="numberOfAnalysts")
+        revenue.loc["0q", "numberOfAnalysts"] = np.nan
+
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(eps=eps, revenue=revenue), {})
+
+        q0 = self._rows()["0q"]
+        self.assertIsNone(q0.eps_nb_analysts)
+        self.assertEqual(float(q0.eps_avg), 1.1)
+        self.assertIsNone(q0.revenue_nb_analysts)
+        self.assertEqual(float(q0.revenue_avg), 7.1e8)
+
+    def test_a_stored_row_without_date_gets_it_on_refresh(self):
+        session = self.Session()
+        session.add(EarningsTrend(asset_id=1, period="0q", period_end=None, eps_avg=Decimal("0.5")))
+        session.commit()
+        session.close()
+
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(), _PODD_INFO)
+
+        session = self.Session()
+        rows = session.query(EarningsTrend).filter_by(asset_id=1, period="0q").all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].period_end, date(2026, 12, 31))
+        self.assertEqual(float(rows[0].eps_avg), 1.1)
+        self.assertEqual(session.query(EarningsTrend).filter_by(asset_id=1).count(), 4)
+        session.close()
+
+    def test_no_estimates_is_reported_as_skipped(self):
+        empty = pd.DataFrame()
+        for eps, revenue in ((empty, empty), (None, None)):
+            ticker = _trend_ticker()
+            ticker.earnings_estimate, ticker.revenue_estimate = eps, revenue
+            with self.subTest(eps=eps):
+                with self.assertRaisesRegex(_StepSkipped, "Yahoo returned no estimates"):
+                    self.enricher._fetch_earnings_trend(1, ticker, _PODD_INFO)
+        self.assertEqual(self._rows(), {})
+
+    def _stored(self):
+        """Every stored column of the rows, per period."""
+        return {
+            period: {
+                column.name: getattr(row, column.name)
+                for column in EarningsTrend.__table__.columns
+                if column.name != "id"
+            }
+            for period, row in self._rows().items()
+        }
+
+    def test_an_estimate_table_without_estimates_leaves_the_stored_rows(self):
+        # yfinance builds a row per period even when Yahoo's estimate dicts are empty: the
+        # table has the period labels as its index and no column (or only "currency").
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(), _PODD_INFO)
+        stored = self._stored()
+        self.assertEqual(stored["0y"]["period_end"], date(2026, 12, 31))
+        periods = ["0q", "+1q", "0y", "+1y"]
+        hollow = {
+            "no column": pd.DataFrame(index=periods),
+            "currency only": pd.DataFrame({"currency": "USD"}, index=periods),
+        }
+
+        for attribute in ("earnings_estimate", "revenue_estimate"):
+            for shape, frame in hollow.items():
+                with self.subTest(attribute=attribute, shape=shape):
+                    ticker = _trend_ticker()
+                    setattr(ticker, attribute, frame)
+
+                    with self.assertRaisesRegex(_StepSkipped, "Yahoo returned no estimates"):
+                        self.enricher._fetch_earnings_trend(1, ticker, _AAPL_INFO)
+
+                    self.assertEqual(self._stored(), stored)
+
+
+class TestEarningsTrendStep(_DatabaseTestCase):
+    """The step inside enrich(): it gets info, and its outcome reaches the summary."""
+
+    def setUp(self):
+        self.engine = _make_engine()
+        self.db_service, self.Session = _make_db_service(self.engine)
+        session = self.Session()
+        _make_test_asset(session)
+        session.close()
+        self.enricher = YFinanceEnricher(self.db_service)
+        quarters = patch("financials.enrichment.yfinance_enricher.backfill_quarters")
+        backfill = quarters.start()
+        self.addCleanup(quarters.stop)
+
+        async def no_quarters(*args, **kwargs):
+            return 0
+
+        backfill.side_effect = no_quarters
+
+    def _enrich(self, ticker):
+        with patch("financials.enrichment.yfinance_enricher.yf.Ticker", return_value=ticker):
+            return asyncio.run(self.enricher.enrich(1, "PODD"))
+
+    def test_enrich_dates_the_rows_from_its_info(self):
+        ticker = _make_mock_ticker()
+        ticker.info.update(_PODD_INFO)
+
+        result = self._enrich(ticker)
+
+        self.assertTrue(result["earnings_trend"])
+        self.assertNotIn("earnings_trend", result["skipped"])
+        session = self.Session()
+        row = session.query(EarningsTrend).filter_by(asset_id=1, period="0y").one()
+        self.assertEqual(row.period_end, date(2026, 12, 31))
+        session.close()
+
+    def test_enrich_without_info_still_stores_undated_rows(self):
+        ticker = _make_mock_ticker()
+        ticker.info = {}
+
+        result = self._enrich(ticker)
+
+        self.assertTrue(result["earnings_trend"])
+        session = self.Session()
+        rows = session.query(EarningsTrend).filter_by(asset_id=1).all()
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(r.period_end is None for r in rows))
+        session.close()
+
+    def test_no_estimates_is_skipped_not_a_success(self):
+        ticker = _make_mock_ticker()
+        ticker.earnings_estimate = ticker.revenue_estimate = pd.DataFrame()
+
+        result = self._enrich(ticker)
+
+        self.assertFalse(result["earnings_trend"])
+        self.assertEqual(result["skipped"]["earnings_trend"], "Yahoo returned no estimates")
+        self.assertEqual(result["errors"], [])
+
+    def test_estimates_without_columns_are_skipped_and_keep_the_stored_rows(self):
+        first = _make_mock_ticker()
+        first.info.update(_PODD_INFO)
+        self.assertTrue(self._enrich(first)["earnings_trend"])
+        session = self.Session()
+        before = {
+            r.period: (r.period_end, r.eps_avg, r.revenue_avg) for r in session.query(EarningsTrend)
+        }
+        session.close()
+
+        for attribute in ("earnings_estimate", "revenue_estimate"):
+            with self.subTest(attribute=attribute):
+                ticker = _make_mock_ticker()
+                setattr(ticker, attribute, pd.DataFrame(index=["0q", "+1q", "0y", "+1y"]))
+
+                result = self._enrich(ticker)
+
+                self.assertFalse(result["earnings_trend"])
+                self.assertEqual(result["skipped"]["earnings_trend"], "Yahoo returned no estimates")
+                self.assertEqual(result["errors"], [])
+                session = self.Session()
+                after = {
+                    r.period: (r.period_end, r.eps_avg, r.revenue_avg)
+                    for r in session.query(EarningsTrend)
+                }
+                session.close()
+                self.assertEqual(after, before)
+                self.assertEqual(before["0y"][0], date(2026, 12, 31))
+
+    def test_a_failure_reaches_the_errors(self):
+        ticker = _make_mock_ticker()
+        type(ticker).earnings_estimate = PropertyMock(side_effect=RuntimeError("Yahoo is down"))
+
+        with self.assertLogs("financials.enrichment.yfinance_enricher", "ERROR"):
+            result = self._enrich(ticker)
+
+        self.assertFalse(result["earnings_trend"])
+        self.assertIn("Yahoo is down", result["errors"])
+
+
+# ---------------------------------------------------------------------------
 # Test enrich() (orchestrator)
 # ---------------------------------------------------------------------------
 
@@ -1600,6 +2116,7 @@ class TestEnrich(_DatabaseTestCase):
         self.assertTrue(result["statements"])
         self.assertTrue(result["earnings"])
         self.assertTrue(result["ratings"])
+        self.assertTrue(result["earnings_trend"])
         session = self.Session()
         self.assertEqual(session.query(FundamentalsHighlights).filter_by(asset_id=1).count(), 0)
         self.assertGreater(session.query(FinancialStatement).filter_by(asset_id=1).count(), 0)

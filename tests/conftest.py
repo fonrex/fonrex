@@ -86,9 +86,10 @@ def _symbol_lookup_stays_offline(monkeypatch):
             "A test reached Yahoo to look a symbol up: inject a symbol_resolver or a fake lookup"
         )
 
-    originals = (YahooLookup.search, YahooLookup.quote)
+    originals = (YahooLookup.search, YahooLookup.quote, YahooLookup.isin)
     monkeypatch.setattr(YahooLookup, "search", refuse)
     monkeypatch.setattr(YahooLookup, "quote", refuse)
+    monkeypatch.setattr(YahooLookup, "isin", refuse)
     return originals
 
 
@@ -97,9 +98,10 @@ def yahoo_adapter(_symbol_lookup_stays_offline, monkeypatch):
     """The real ``YahooLookup`` methods, for tests that patch yfinance themselves."""
     from historical.yahoo_symbols import YahooLookup
 
-    search, quote = _symbol_lookup_stays_offline
+    search, quote, isin = _symbol_lookup_stays_offline
     monkeypatch.setattr(YahooLookup, "search", search)
     monkeypatch.setattr(YahooLookup, "quote", quote)
+    monkeypatch.setattr(YahooLookup, "isin", isin)
     return YahooLookup()
 
 

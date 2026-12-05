@@ -12,6 +12,11 @@ The symbol used to fetch prices is therefore never guessed from the ticker:
   (``EUCO`` in the catalogue is ``SYBC.DE`` on Yahoo);
 * it is kept only if Yahoo quotes it in the **currency of the listing** and
   has a price for it (the first search result may be a dead line);
+* when the ISIN search gives nothing usable, the ticker of the catalogue is
+  tried, a bare ticker only where it cannot be a homonym: for an instrument
+  without ISIN or with a North-American one, or for a USD listing whose bare
+  symbol Yahoo gives the very ISIN of the instrument (``IFS``, ISIN
+  ``PAL2400671A3``, is not found by its ISIN on Yahoo);
 * once verified it is stored in the ``YahooFinance`` mapping of the listing and
   reused; a listing for which nothing was found is not looked up again before
   ``RETRY_AFTER``.
@@ -32,6 +37,7 @@ import yfinance as yf
 from sqlalchemy.exc import SQLAlchemyError
 
 from concurrency import run_sync
+from database.isin import clean_yahoo_isin
 from models import Asset, AssetListing, AssetMapping
 
 logger = logging.getLogger(__name__)
@@ -52,6 +58,8 @@ MAX_CANDIDATES = 8
 TRADED_TYPES = ("ETF", "EQUITY")
 # A Yahoo symbol without suffix is a North-American listing.
 NORTH_AMERICAN_ISIN_PREFIXES = ("US", "CA")
+# Currency of a US listing of a foreign issuer (Panama, Cayman, Israel...).
+US_DOLLAR = "USD"
 
 
 def is_trusted_symbol(
@@ -104,6 +112,8 @@ class YahooLookupPort(Protocol):
 
     def quote(self, symbol: str) -> YahooQuote | None: ...
 
+    def isin(self, symbol: str) -> str | None: ...
+
 
 class YahooLookup:
     """Queries Yahoo through yfinance (blocking: call it off the event loop)."""
@@ -138,6 +148,21 @@ class YahooLookup:
             return None
         except Exception as exc:
             raise YahooLookupError(f"Yahoo quote failed for {symbol}: {exc}") from exc
+
+    def isin(self, symbol: str) -> str | None:
+        """ISIN Yahoo gives a symbol, ``None`` when it gives none.
+
+        Slow and rare: yfinance 1.8.0 loads ``info``, then asks
+        markets.businessinsider.com. It answers ``'-'`` when nothing matches and
+        ``None`` when ``info`` could not be read: both are no ISIN.
+        """
+        try:
+            return clean_yahoo_isin(yf.Ticker(symbol).isin)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+            # yfinance has no data for this symbol.
+            return None
+        except Exception as exc:
+            raise YahooLookupError(f"Yahoo ISIN lookup failed for {symbol}: {exc}") from exc
 
 
 def normalize_currency(value: str | None) -> str | None:
@@ -315,6 +340,10 @@ class YahooSymbolResolver:
         if symbol:
             return SymbolResolution(symbol, origin=FOUND_BY_TICKER)
 
+        symbol = self._us_line_of_a_foreign_issuer(listing, by_isin, seen)
+        if symbol:
+            return SymbolResolution(symbol, origin=FOUND_BY_TICKER)
+
         identity = f"ISIN {listing.isin}" if listing.isin else f"ticker {listing.ticker}"
         offered = f"; Yahoo offers {', '.join(seen)}" if seen else ""
         return SymbolResolution(
@@ -355,6 +384,36 @@ class YahooSymbolResolver:
             candidates.append(listing.ticker)
         tried = {symbol.upper() for symbol in already_tried}
         return [symbol for symbol in dict.fromkeys(candidates) if symbol not in tried]
+
+    def _us_line_of_a_foreign_issuer(
+        self, listing: _Listing, already_tried: list[str], seen: list[str]
+    ) -> str | None:
+        """The bare ticker of a USD listing whose ISIN is not North-American.
+
+        Foreign issuers trade in New York (``IFS``, ISIN ``PAL2400671A3``) and
+        Yahoo does not always find them by ISIN. Their bare ticker may also be a
+        homonym (``SPFF``), so it is kept only when Yahoo gives it the ISIN of the
+        instrument. That answer is slow: it is asked last, for a symbol already
+        quoted in USD with a price. A listing in another currency never gets here.
+        """
+        ticker = listing.ticker
+        if (
+            listing.currency != US_DOLLAR
+            or not listing.isin
+            or listing.isin.startswith(NORTH_AMERICAN_ISIN_PREFIXES)  # tried as a candidate
+            or not ticker
+            or "." in ticker
+            or ticker in {symbol.upper() for symbol in already_tried}
+        ):
+            return None
+        symbol = self._first_valid(listing, [ticker], seen)
+        if symbol is None:
+            return None
+        yahoo_isin = self._lookup.isin(symbol)
+        if yahoo_isin != listing.isin:
+            seen.append(f"{symbol} (ISIN {yahoo_isin or 'unknown'})")
+            return None
+        return symbol
 
     def _first_valid(self, listing: _Listing, symbols: list[str], seen: list[str]) -> str | None:
         """First symbol quoted in the currency of the listing, with a price."""

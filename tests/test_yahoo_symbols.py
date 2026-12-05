@@ -16,7 +16,7 @@ import asyncio
 import sys
 from datetime import UTC, date, datetime, timedelta
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pandas as pd
 import pytest
@@ -37,6 +37,7 @@ from historical.yahoo_symbols import (
     YAHOO_PROVIDER,
     SymbolResolution,
     YahooCandidate,
+    YahooLookup,
     YahooLookupError,
     YahooQuote,
     YahooSymbolResolver,
@@ -71,6 +72,13 @@ QUOTES = {
     "AAPL": YahooQuote("USD", 255.0),
     "GOVY.SW": YahooQuote("CHF", 52.0),
     "VOD.L": YahooQuote("GBp", 70.5),
+    "IFS": YahooQuote("USD", 31.5),  # Intercorp Financial Services, NYSE
+    "HON": YahooQuote("USD", 210.0),
+}
+# ISIN Yahoo gives a symbol (``yf.Ticker(symbol).isin``, observed on 2026-11-19).
+ISINS = {
+    "IFS": "PAL2400671A3",
+    "SPFF": "US0000000SPF",  # the US homonym: another instrument (placeholder ISIN)
 }
 
 
@@ -78,7 +86,9 @@ class FakeYahoo:
     def __init__(self):
         self.searched: list[str] = []
         self.quoted: list[str] = []
+        self.isin_asked: list[str] = []
         self.down = False
+        self.isin_down = False
 
     def search(self, isin):
         if self.down:
@@ -89,6 +99,12 @@ class FakeYahoo:
     def quote(self, symbol):
         self.quoted.append(symbol)
         return QUOTES.get(symbol)
+
+    def isin(self, symbol):
+        if self.isin_down:
+            raise YahooLookupError(f"Yahoo ISIN lookup failed for {symbol}: offline")
+        self.isin_asked.append(symbol)
+        return ISINS.get(symbol)
 
 
 @pytest.fixture
@@ -168,6 +184,7 @@ class TestSymbolFoundByIsin:
 
         assert resolution.symbol == "SPFF.DE"
         assert "SPFF" not in yahoo.quoted  # the bare ticker (the US fund) is never tried
+        assert yahoo.isin_asked == []  # a EUR listing never asks for the ISIN of a symbol
         assert "IE000AQ7A2X6.SG" not in yahoo.quoted  # the line bearing the ticker comes first
 
     def test_dead_line_is_skipped_when_it_is_tried(self, database, yahoo):
@@ -336,6 +353,104 @@ class TestSymbolTakenFromTheCatalogue:
         assert yahoo.searched == [] and yahoo.quoted == []
 
 
+def _add_listing(database, asset_id, ticker, isin, currency) -> int:
+    """An instrument with one primary listing; returns the id of the listing."""
+    listing_id = asset_id * 10
+    session = database.factory()
+    session.add(Asset(id=asset_id, ticker=ticker, name=ticker, isin=isin))
+    session.add(
+        AssetListing(
+            id=listing_id, asset_id=asset_id, ticker=ticker, currency=currency, is_primary=True
+        )
+    )
+    session.commit()
+    session.close()
+    return listing_id
+
+
+class TestUsListingOfAForeignIssuer:
+    """A USD listing with a non-US/CA ISIN that the ISIN search does not find.
+
+    ``IFS`` (Intercorp Financial Services, ISIN ``PAL2400671A3``) trades on the
+    NYSE: ``yf.Search("PAL2400671A3")`` answers nothing, while ``yf.Ticker("IFS")``
+    is quoted in USD and gives the same ISIN.
+    """
+
+    def test_bare_ticker_with_the_isin_of_the_instrument_is_accepted(self, database, yahoo):
+        listing_id = _add_listing(database, 6, "IFS", "PAL2400671A3", "USD")
+
+        resolution = YahooSymbolResolver(database, yahoo).resolve_sync(listing_id)
+
+        assert resolution == SymbolResolution("IFS", origin=FOUND_BY_TICKER)
+        assert yahoo.searched == ["PAL2400671A3"]
+        assert yahoo.isin_asked == ["IFS"]
+        mapping = _mapping(database, listing_id)
+        assert (mapping.provider_ticker, mapping.source, mapping.is_active) == (
+            "IFS",
+            FOUND_BY_TICKER,
+            True,
+        )
+
+    def test_homonym_with_another_isin_is_refused(self, database, yahoo):
+        """The ``SPFF`` problem in USD: a USD line of the UCITS ETF meets the US fund."""
+        session = database.factory()
+        session.add(AssetListing(id=31, asset_id=3, ticker="SPFF", currency="USD"))
+        session.commit()
+        session.close()
+
+        resolution = YahooSymbolResolver(database, yahoo).resolve_sync(31)
+
+        assert not resolution.found and resolution.origin == NOT_FOUND
+        assert "SPFF (ISIN US0000000SPF)" in resolution.reason
+        assert yahoo.isin_asked == ["SPFF"]
+        assert _mapping(database, 31).source == NOT_FOUND
+
+    def test_no_isin_from_yahoo_is_no_match(self, database, yahoo):
+        listing_id = _add_listing(database, 6, "IFS", "PAL2400671A3", "USD")
+
+        with patch.dict(ISINS, {"IFS": None}):
+            resolution = YahooSymbolResolver(database, yahoo).resolve_sync(listing_id)
+
+        assert not resolution.found and resolution.origin == NOT_FOUND
+        assert "IFS (ISIN unknown)" in resolution.reason
+        assert yahoo.isin_asked == ["IFS"]
+
+    def test_listing_in_another_currency_never_asks_for_the_isin(self, database, yahoo):
+        listing_id = _add_listing(database, 6, "IFS", "PAL2400671A3", "EUR")
+
+        resolution = YahooSymbolResolver(database, yahoo).resolve_sync(listing_id)
+
+        assert not resolution.found
+        assert yahoo.quoted == [] and yahoo.isin_asked == []
+
+    def test_bare_ticker_without_a_quote_never_asks_for_the_isin(self, database, yahoo):
+        # Janus Henderson (Jersey ISIN): Yahoo has no quote for the bare ticker.
+        listing_id = _add_listing(database, 7, "JHG", "JE00BYPZJM29", "USD")
+
+        resolution = YahooSymbolResolver(database, yahoo).resolve_sync(listing_id)
+
+        assert not resolution.found and "JHG (no price)" in resolution.reason
+        assert yahoo.quoted == ["JHG"] and yahoo.isin_asked == []
+
+    def test_north_american_isin_keeps_its_route_without_asking_the_isin(self, database, yahoo):
+        # Honeywell under its ISIN before the reverse split: the search finds nothing.
+        listing_id = _add_listing(database, 8, "HON", "US4385161066", "USD")
+
+        resolution = YahooSymbolResolver(database, yahoo).resolve_sync(listing_id)
+
+        assert resolution == SymbolResolution("HON", origin=FOUND_BY_TICKER)
+        assert yahoo.isin_asked == []
+
+    def test_unreachable_isin_lookup_concludes_nothing(self, database, yahoo):
+        listing_id = _add_listing(database, 6, "IFS", "PAL2400671A3", "USD")
+        yahoo.isin_down = True
+
+        resolution = YahooSymbolResolver(database, yahoo).resolve_sync(listing_id)
+
+        assert not resolution.found and "offline" in resolution.reason
+        assert _mapping(database, listing_id) is None  # no failure recorded
+
+
 def _fast_info(closes, currency=None, market_price=None, metadata=None):
     """The real ``FastInfo`` of yfinance, fed with a canned history instead of Yahoo."""
     from yfinance.scrapers.quote import FastInfo
@@ -417,6 +532,26 @@ class TestYahooLookupAdapter:
         with patch("historical.yahoo_symbols.yf.Ticker", side_effect=ConnectionError("offline")):
             with pytest.raises(YahooLookupError, match="offline"):
                 yahoo_adapter.quote("SPFF.DE")
+
+    @pytest.mark.parametrize(
+        ("answer", "isin"),
+        [
+            ("PAL2400671A3", "PAL2400671A3"),
+            (" pal2400671a3 ", "PAL2400671A3"),
+            ("-", None),  # nothing matches on markets.businessinsider.com
+            (None, None),  # ``info`` could not be read
+        ],
+    )
+    def test_isin_maps_the_answer_of_yfinance(self, yahoo_adapter, answer, isin):
+        with patch("historical.yahoo_symbols.yf.Ticker") as ticker:
+            ticker.return_value.isin = answer
+            assert yahoo_adapter.isin("IFS") == isin
+
+    def test_isin_failure_is_a_lookup_error(self, yahoo_adapter):
+        with patch("historical.yahoo_symbols.yf.Ticker") as ticker:
+            type(ticker.return_value).isin = PropertyMock(side_effect=ConnectionError("offline"))
+            with pytest.raises(YahooLookupError, match="offline"):
+                yahoo_adapter.isin("IFS")
 
 
 def _bars(symbol_source: str):
@@ -656,3 +791,7 @@ class TestNoTestReachesYahoo:
 
         with pytest.raises(AssertionError, match="reached Yahoo"):
             resolver.resolve_sync(10)
+
+    def test_isin_lookup_is_refused_in_the_test_suite(self):
+        with pytest.raises(AssertionError, match="reached Yahoo"):
+            YahooLookup().isin("IFS")

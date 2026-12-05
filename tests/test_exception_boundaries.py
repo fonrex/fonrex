@@ -107,6 +107,35 @@ def test_technical_core_does_not_import_framework_or_persistence_packages():
     assert offenders == {}
 
 
+# Pure calculation packages: they read values handed to them, never a framework or a store.
+PURE_CALCULATION_PACKAGES = ("ratios", "scores")
+
+
+def test_ratio_and_score_engines_do_not_import_framework_or_persistence_packages():
+    """The engines compute on the inputs the reading port gives them."""
+    forbidden_roots = {"database", "fastapi", "models", "redis", "sqlalchemy", "financials"}
+    offenders = {}
+    for package in PURE_CALCULATION_PACKAGES:
+        for path in (ROOT / package).rglob("*.py"):
+            name = path.relative_to(ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imported_roots = {
+                node.module.split(".")[0]
+                for node in ast.walk(tree)
+                if isinstance(node, ast.ImportFrom) and node.module
+            }
+            imported_roots.update(
+                alias.name.split(".")[0]
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Import)
+                for alias in node.names
+            )
+            forbidden = sorted(imported_roots & forbidden_roots)
+            if forbidden:
+                offenders[name] = forbidden
+    assert offenders == {}
+
+
 def test_large_orchestrators_keep_focused_module_boundaries():
     """Prevent extracted responsibilities from drifting back into orchestrators."""
     technical_service = ROOT / "technical" / "indicator_service.py"

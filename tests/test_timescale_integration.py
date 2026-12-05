@@ -2194,7 +2194,9 @@ class TestShortRatesOnPostgres:
     def clean(engine):
         with engine.begin() as connection:
             for table in ("macro_observations", "macro_series_loads"):
-                connection.execute(text(f"DELETE FROM {table} WHERE source IN ('oecd', 'boe')"))
+                connection.execute(
+                    text(f"DELETE FROM {table} WHERE source IN ('oecd', 'boe', 'fred')")
+                )
 
     @pytest.fixture
     async def rates(self, database_url, engine):
@@ -2495,6 +2497,8 @@ class TestShortRatesScriptOnPostgres:
         )
         sonia = (fixtures / "boe" / "sonia_monthly.csv").read_bytes()
         fake_network.get("_iadb-fromshowcolumns.asp", httpx.Response(200, text=sonia.decode()))
+        deflator = (fixtures / "fred" / "gnp_deflator_reduced.csv").read_bytes()
+        fake_network.get("fredgraph.csv", httpx.Response(200, text=deflator.decode()))
         monkeypatch.delenv("ASYNC_DATABASE_URL", raising=False)
         monkeypatch.setenv("DATABASE_URL", database_url)
         TestShortRatesOnPostgres.clean(engine)
@@ -2502,6 +2506,14 @@ class TestShortRatesScriptOnPostgres:
         try:
             first = await load_short_rates.main([])
             first_output = capsys.readouterr().out
+            with engine.connect() as connection:
+                deflator_rows = connection.execute(
+                    text(
+                        "SELECT period, value, frequency, unit FROM macro_observations "
+                        "WHERE source = 'fred' AND indicator = 'gnp_deflator' AND geo = 'USA' "
+                        "ORDER BY period"
+                    )
+                ).all()
             second = await load_short_rates.main([])
             second_output = capsys.readouterr().out
         finally:
@@ -2525,17 +2537,29 @@ class TestShortRatesScriptOnPostgres:
         ]
         assert "  GBR    2026-07 → 2026-10" in lines[ten_years:]
         # The SONIA is stored under the same area, apart from the OECD rates (source boe).
-        assert lines[-3:] == [
+        sonia_at = lines.index("Bank of England, SONIA")
+        assert lines[sonia_at : sonia_at + 3] == [
             "Bank of England, SONIA",
             "fetched  358 rates of 1 areas from 1990-01",
             "  GBR    1997-01 → 2026-10",
         ]
+        # The GNP price-level index of FRED, one row a year (source fred).
+        assert lines[-3:] == [
+            "FRED, US GNP price-level index",
+            "fetched  7 rates of 1 areas from 1929-01",
+            "  USA    1929-01 → 2025-01",
+        ]
+        assert deflator_rows[0][:1] + deflator_rows[0][2:] == (date(1929, 1, 1), "annual", "index")
+        assert (deflator_rows[3][0], deflator_rows[3][1]) == (date(1968, 1, 1), Decimal("18.246"))
+        assert len(deflator_rows) == 7
         assert "startPeriod=1990-01" in fake_network.urls()[0]
         assert "startPeriod=1990-01" in fake_network.urls()[1]
         assert "Datefrom=01%2FJan%2F1990" in fake_network.urls()[2]
         assert fake_network.calls("IR3TIB") == 1
         assert fake_network.calls("IRLT") == 1
         assert fake_network.calls("_iadb-fromshowcolumns.asp") == 1
+        assert fake_network.calls("fredgraph.csv") == 1
+        assert "cosd=1929-01-01" in fake_network.urls()[3]
         second_lines = second_output.splitlines()
         assert (second_lines[1], second_lines[-2]) == ("fresh   ", "fresh   ")
         assert second_lines[second_lines.index("OECD, 10-year rates") + 1] == "fresh   "
@@ -2553,7 +2577,9 @@ class TestRiskFreeRatesOnPostgres:
             connection.execute(text("DELETE FROM yield_curve_points"))
             connection.execute(text("DELETE FROM yield_curve_loads"))
             for table in ("macro_observations", "macro_series_loads"):
-                connection.execute(text(f"DELETE FROM {table} WHERE source IN ('oecd', 'boe')"))
+                connection.execute(
+                    text(f"DELETE FROM {table} WHERE source IN ('oecd', 'boe', 'fred')")
+                )
 
     async def test_dollar_euro_and_pound_rates_of_the_same_days(self, database_url, engine):
         from financials.providers.boe import parse_sonia_csv

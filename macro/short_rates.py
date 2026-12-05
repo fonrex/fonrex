@@ -30,6 +30,12 @@ Kingdom in early 2026: ``SONIA_SERIES`` (source ``boe``, indicator ``rate_on``,
 ``geo`` ``GBR``), read on the same rules with ``BOE_REFRESH_HOURS`` and
 ``BOE_RETRY_MINUTES``.
 
+It also keeps the US GNP implicit price deflator of FRED (``financials/providers/fred.py``):
+``GNP_DEFLATOR_SERIES`` (source ``fred``, indicator ``gnp_deflator``, ``geo`` ``USA``), one
+row a year dated by its first day, unit ``index``, from 1929, the last 3 years read again,
+with ``FRED_REFRESH_HOURS`` and ``FRED_RETRY_MINUTES``: the price-level index of the size
+term of Ohlson's O-score.
+
 It also keeps the 10-year government bond yield of every area of the OECD, for the
 discount rate of a valuation: ``OECD_LONG_SERIES`` (source ``oecd``, indicator
 ``rate_10y``, the same ``geo`` as ``rate_3m``), read in a request of its own with
@@ -59,18 +65,25 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "oecd"
 INDICATOR = "rate_3m"
-FREQUENCY = "monthly"
 
 
 @dataclass(frozen=True)
 class RateSeries:
-    """Where a series of monthly rates is kept, and how often its source is read."""
+    """Where a series is kept, and how often its source is read.
+
+    The rates are monthly ratios by default; ``frequency``, ``unit``, ``first_period`` and
+    ``revised_months`` describe another series kept the same way (an annual index).
+    """
 
     source: str  # macro_observations.source
     indicator: str  # macro_observations.indicator
     publisher: str  # in the reasons: "the OECD did not answer"
     refresh_setting: str  # hours before a new reading
     retry_setting: str  # minutes before asking again after a failure
+    frequency: str = "monthly"  # macro_observations.frequency
+    unit: str = RATE_UNIT  # macro_observations.unit
+    first_period: date = date(1990, 1, 1)  # read from it the first time
+    revised_months: int = 24  # read again before the day, for the revisions
 
 
 # The 3-month interbank rate of every area of the OECD.
@@ -83,9 +96,22 @@ OECD_LONG_SERIES = RateSeries(
 SONIA_SERIES = RateSeries(
     "boe", "rate_on", "the Bank of England", "BOE_REFRESH_HOURS", "BOE_RETRY_MINUTES"
 )
+# The US GNP price-level index (FRED, annual, 2017 = 100), for the size term of Ohlson's
+# O-score: from 1929, its first year; the last 3 years read again (the BEA revises them).
+GNP_DEFLATOR_SERIES = RateSeries(
+    "fred",
+    "gnp_deflator",
+    "FRED",
+    "FRED_REFRESH_HOURS",
+    "FRED_RETRY_MINUTES",
+    frequency="annual",
+    unit="index",
+    first_period=date(1929, 1, 1),
+    revised_months=36,
+)
 # The first month read: the Treasury curve, the US rate of the same use, starts in 1990.
-FIRST_PERIOD = date(1990, 1, 1)
-REVISED_MONTHS = 24
+FIRST_PERIOD = OECD_SERIES.first_period
+REVISED_MONTHS = OECD_SERIES.revised_months
 _PRECISION = Decimal("0.00000001")  # macro_observations.value is NUMERIC(18, 8)
 # Rows of one INSERT: 9 columns a row, 27,000 parameters, under the 32,767 asyncpg
 # accepts in one statement (the whole history is about 45 areas × 430 months).
@@ -174,9 +200,10 @@ class ShortRates:
 
     def first_month(self, last_reading: datetime | None) -> date:
         """The first month a reading asks for: the whole history the first time."""
+        first = self.rate_series.first_period
         if last_reading is None:
-            return FIRST_PERIOD
-        return max(FIRST_PERIOD, months_before(_utc(self.now()).date(), REVISED_MONTHS))
+            return first
+        return max(first, months_before(_utc(self.now()).date(), self.rate_series.revised_months))
 
     async def refresh(self, *, force: bool = False, start: date | None = None) -> RatesLoad:
         """Read the rates of every area, unless they were read recently (always with
@@ -233,9 +260,9 @@ class ShortRates:
                 "indicator": self.rate_series.indicator,
                 "geo": rate.area,
                 "period": rate.period,
-                "frequency": FREQUENCY,
+                "frequency": self.rate_series.frequency,
                 "value": rate.value.quantize(_PRECISION),
-                "unit": RATE_UNIT,
+                "unit": self.rate_series.unit,
                 "status": rate.status,
                 "fetched_at": fetched_at,
             }

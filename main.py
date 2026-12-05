@@ -303,6 +303,7 @@ SPECIALIZED_PROVIDER_SPECS = (
     ("treasury_provider", "Treasury", "financials.providers.treasury", "TreasuryProvider"),
     ("oecd_provider", "OECD", "financials.providers.oecd", "OECDProvider"),
     ("boe_provider", "BankOfEngland", "financials.providers.boe", "BankOfEnglandProvider"),
+    ("fred_provider", "FRED", "financials.providers.fred", "FredCsvProvider"),
     ("cftc_provider", "CFTC", "financials.providers.cftc", "CftcProvider"),
     ("esef_provider", "ESEF", "financials.providers.esef", "EsefProvider"),
     # The quarterly income statement of a listing: a series, not the snapshot of ratios that

@@ -21,6 +21,7 @@ from macro.short_rates import (
     FETCHED,
     FIRST_PERIOD,
     FRESH,
+    GNP_DEFLATOR_SERIES,
     OECD_LONG_SERIES,
     OECD_SERIES,
     REVISED_MONTHS,
@@ -196,6 +197,52 @@ class TestSeries:
         )
 
 
+class TestPriceLevelSeries:
+    """The annual US GNP price-level index of FRED, kept the way the rates are."""
+
+    def test_its_settings(self, monkeypatch):
+        monkeypatch.setenv("FRED_REFRESH_HOURS", "48")
+        monkeypatch.setenv("FRED_RETRY_MINUTES", "60")
+        rates = service(series=GNP_DEFLATOR_SERIES)
+        assert (rates.source, rates.rate_series.indicator) == ("fred", "gnp_deflator")
+        assert (rates.refresh_after, rates.retry_after) == (
+            timedelta(hours=48),
+            timedelta(minutes=60),
+        )
+
+    def test_the_whole_history_from_1929_then_the_last_three_years(self):
+        rates = service(series=GNP_DEFLATOR_SERIES)
+        assert rates.first_month(None) == date(1929, 1, 1)
+        assert rates.first_month(NOW) == date(2023, 11, 1)
+
+    async def test_one_row_a_year_as_an_index(self):
+        session = RecordingSession()
+        rates = ShortRates(lambda: session, None, now=lambda: NOW, series=GNP_DEFLATOR_SERIES)  # type: ignore[arg-type]
+
+        await rates._store([ShortRate("USA", date(2025, 1, 1), Decimal("128.801"))])
+
+        (insert,) = [s for s in session.statements if isinstance(s, Insert)]
+        params = insert.compile(dialect=postgresql.dialect()).params
+        assert (
+            params["source_m0"],
+            params["indicator_m0"],
+            params["geo_m0"],
+            params["frequency_m0"],
+            params["unit_m0"],
+            params["value_m0"],
+        ) == ("fred", "gnp_deflator", "USA", "annual", "index", Decimal("128.80100000"))
+
+    async def test_the_rates_keep_their_frequency_and_unit(self):
+        session = RecordingSession()
+        rates = ShortRates(lambda: session, None, now=lambda: NOW, series=SONIA_SERIES)  # type: ignore[arg-type]
+
+        await rates._store([ShortRate("GBR", date(2026, 10, 1), Decimal("0.037333"))])
+
+        (insert,) = [s for s in session.statements if isinstance(s, Insert)]
+        params = insert.compile(dialect=postgresql.dialect()).params
+        assert (params["frequency_m0"], params["unit_m0"]) == ("monthly", "ratio")
+
+
 class TestRefreshDelay:
     def test_a_day_by_default(self, monkeypatch):
         monkeypatch.delenv("OECD_REFRESH_HOURS", raising=False)
@@ -348,6 +395,7 @@ class TestScript:
             "oecd": RatesLoad(FRESH, NOW),
             "oecd_10y": RatesLoad(FRESH, NOW),
             "boe": RatesLoad(FAILED, NOW, reason="the Bank of England did not answer"),
+            "fred": RatesLoad(FRESH, NOW),
         }
         script, resources = self.script(monkeypatch, loads)
 
@@ -359,6 +407,8 @@ class TestScript:
             "fresh   ",
             "Bank of England, SONIA",
             "failed   (the Bank of England did not answer)",
+            "FRED, US GNP price-level index",
+            "fresh   ",
         ]
         assert resources.closed
 
@@ -376,6 +426,7 @@ class TestScript:
 
     async def test_the_readers_of_the_sources(self):
         from financials.providers.boe import BankOfEnglandProvider
+        from financials.providers.fred import FredCsvProvider
         from financials.providers.oecd import OECDProvider
         from scripts import load_short_rates
 
@@ -388,6 +439,10 @@ class TestScript:
         assert oecd_10y[2]().__self__.__class__ is OECDProvider
         assert oecd_10y[2]().__name__ == "long_rates"
         assert boe[2]().__self__.__class__ is BankOfEnglandProvider
+        fred = load_short_rates.SOURCES["fred"]
+        assert fred[1] == GNP_DEFLATOR_SERIES
+        assert fred[2]().__self__.__class__ is FredCsvProvider
+        assert fred[2]().__name__ == "gnp_deflator"
 
     async def test_without_database(self, monkeypatch, capsys):
         from scripts import load_short_rates

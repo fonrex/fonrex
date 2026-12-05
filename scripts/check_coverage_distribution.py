@@ -66,6 +66,7 @@ MODULE_THRESHOLDS = {
     "financials/providers/boursorama_provider.py": 89.0,
     "financials/providers/cftc.py": 99.0,
     "financials/providers/esef.py": 99.0,
+    "financials/providers/fred.py": 100.0,
     "financials/providers/Fortuneo_provider.py": 87.0,
     "financials/providers/GoogleFinance_provider.py": 90.0,
     "financials/providers/Gurufocus_provider.py": 92.0,

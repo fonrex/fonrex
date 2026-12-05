@@ -97,14 +97,14 @@ documentation to an LLM, use [llms.txt](https://fonrex.io/llms.txt).
 | 📰 **News** | Deduplicated articles from several sources, per ticker and as a global feed |
 | 🛡️ **Data quality** | Range checks, cross-source consensus, a daily canary run and alerts on every provider |
 
-### Fundamentals (24 providers)
+### Fundamentals (25 providers)
 
 | Group | Providers |
 |---|---|
 | **Europe** | ZoneBourse, Boursorama, BourseDirect, Fortuneo, InvestirLesEchos |
 | **Global** | Yahoo Finance, Google Finance, MSN, MorningStar, Investing.com |
 | **US** | Barron's, WSJ, MarketWatch, Gurufocus |
-| **Specialised** | JustETF (UCITS ETFs), SEC Edgar (insider transactions), OpenFIGI, index constituents, US Treasury (yield curves), OECD (3-month rates), Bank of England (SONIA), CFTC (Commitments of Traders), ESEF (annual reports of European listed companies), StockAnalysis (quarterly income statements) |
+| **Specialised** | JustETF (UCITS ETFs), SEC Edgar (insider transactions), OpenFIGI, index constituents, US Treasury (yield curves), OECD (3-month rates), Bank of England (SONIA), FRED (US price-level index), CFTC (Commitments of Traders), ESEF (annual reports of European listed companies), StockAnalysis (quarterly income statements) |
 
 `GET /fundamental` returns one document in a layout compatible with the EODHD fundamentals format,
 so that tools written for that format can read it. Each figure is taken from Yahoo
@@ -198,7 +198,7 @@ is in the [documentation](https://fonrex.io/docs/intro).
 ┌──────▼──────┐  ┌──────▼───────┐  ┌───────▼───────────────┐
 │   Redis 7   │  │  TimescaleDB │  │   Public sources      │
 │  cache and  │  │  PostgreSQL  │  │  Yahoo / TradingView  │
-│  pub/sub    │  │  your data   │  │  24 providers         │
+│  pub/sub    │  │  your data   │  │  25 providers         │
 └─────────────┘  └──────────────┘  └───────────────────────┘
 ```
 

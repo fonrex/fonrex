@@ -116,6 +116,8 @@ DOCUMENTED_ENDPOINTS = [
     "openbb/cot/extremes",
     "openbb/factors/exposure/{ticker}",
     "openbb/risk/{ticker}",
+    "openbb/ratios/{ticker}",
+    "openbb/scores/{ticker}",
     "openbb/factors/{dataset}/chart",
     "openbb/sec/{ticker}/check",
     "openbb/esef/{ticker}/check",

@@ -136,6 +136,11 @@ gives those betas on their own, with their t-stats and the R². `GET /risk/{tick
 the risk of a listing on its stored daily prices: volatility, maximum drawdown, value at risk,
 Calmar, and Sharpe and Sortino on a short-term rate of its currency (US Treasury for the dollar,
 the SONIA of the Bank of England for the pound, OECD for 24 other currencies).
+`GET /ratios/{ticker}` gives the financial ratios of a listing by fiscal year (profitability,
+liquidity, efficiency, solvency, valuation at the share price of each year end) and
+`GET /scores/{ticker}` its Piotroski, Altman, Beneish and Ohlson scores with their components,
+from the SEC or ESEF filing first, then Yahoo's statements; each figure names its sources and
+says why it is `null` when it is.
 
 ### News (7 providers)
 
@@ -148,7 +153,7 @@ Finance, deduplicated by URL and by title similarity.
 
 | Tool | What you get |
 |---|---|
-| **[OpenBB Workspace](integrations/openbb/README.md)** | Your instance as a data source: quotes, fundamentals, DCF, technical charts, news, macro rates, futures positioning, factors and risk in ready-made dashboards — 30 available widgets |
+| **[OpenBB Workspace](integrations/openbb/README.md)** | Your instance as a data source: quotes, fundamentals, DCF, technical charts, news, macro rates, futures positioning, factors, risk, ratios and scores in ready-made dashboards — 32 available widgets |
 | **[Google Sheets](fonrex-sheets-connector/README.md)** | Fundamentals, DCF values and indicators in a spreadsheet, with a read-only key |
 | **Python & Jupyter** | Plain REST and JSON with `httpx` or `requests` and pandas — see the [notebook guide](https://fonrex.io/docs/guides/python-jupyter) |
 | **[Zipline](docs/zipline-bundle.md)** | A data bundle reading your stored prices, for backtests |
@@ -164,7 +169,7 @@ Finance, deduplicated by URL and by title similarity.
 | SEC filings | `GET /sec/{ticker}/statements` · `GET /sec/{ticker}/check` · `POST /sec/{ticker}/refresh` |
 | ESEF filings (Europe) | `GET /esef/{ticker}/statements` · `GET /esef/{ticker}/check` · `GET /esef/{ticker}/filings` · `POST /esef/{ticker}/refresh` |
 | Valuation | `GET /dcf/{ticker}` · `POST /dcf/{ticker}` · `GET /dcf/{ticker}/compare` · `GET /dcf/{ticker}/sensitivity` |
-| Factors and rates | `GET /factors` · `GET /factors/{dataset}` · `GET /factors/exposure/{ticker}` · `GET /risk/{ticker}` · `GET /macro/rates` · `GET /macro/indicators` · `GET /macro/indicators/{indicator}` · `GET /macro/treasury/curve` · `GET /macro/treasury/series` · `GET /cot/signals` · `GET /cot/extremes` |
+| Factors and rates | `GET /factors` · `GET /factors/{dataset}` · `GET /factors/exposure/{ticker}` · `GET /risk/{ticker}` · `GET /ratios/{ticker}` · `GET /scores/{ticker}` · `GET /macro/rates` · `GET /macro/indicators` · `GET /macro/indicators/{indicator}` · `GET /macro/treasury/curve` · `GET /macro/treasury/series` · `GET /cot/signals` · `GET /cot/extremes` |
 | Technical analysis | `GET /technical/{ticker}` · `GET /technical/{ticker}/multi` · `GET /technical/{ticker}/chart` · `GET /technical/screen` |
 | News | `GET /news/{ticker}` · `GET /news/feed` |
 | Assets | `GET /assets/by-isin/{isin}` · `GET /listings` |

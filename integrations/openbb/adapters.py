@@ -1303,3 +1303,104 @@ def format_cot_extremes_table(extremes_obj: Any) -> List[Dict[str, Any]]:
     for code in data.get("missing") or []:
         rows.append({"Market": "No report stored", "Code": code})
     return rows
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Ratios and scores by fiscal year (type: "table")
+# ──────────────────────────────────────────────────────────────────────────────
+
+RATIO_FAMILIES = ("profitability", "liquidity", "efficiency", "solvency", "valuation")
+SCORES = (
+    ("piotroski", "Piotroski F-score"),
+    ("altman_z_double_prime", "Altman Z''"),
+    ("altman_z_original", "Altman Z (original)"),
+    ("beneish", "Beneish M-score"),
+    ("ohlson", "Ohlson O-score"),
+)
+
+
+def _shown(measure: Dict[str, Any]) -> Any:
+    """A figure as the table shows it: ratios as percentages, days to one decimal, the
+    others rounded; empty when it cannot be measured."""
+    value = _to_num(measure.get("value"))
+    if not isinstance(value, (int, float)):
+        return None
+    unit = measure.get("unit")
+    if unit == "ratio":
+        return _percent(value)
+    if unit == "days":
+        return round(value, 1)
+    if unit == "amount":
+        return round(value)
+    return round(value, 4)
+
+
+def _note(measure: Dict[str, Any]) -> Optional[str]:
+    """Why a figure is empty, or what to know about it (derived lines, two sources)."""
+    if measure.get("value") is None:
+        missing = measure.get("missing") or []
+        reason = measure.get("reason") or "not measured"
+        return f"{reason}: {', '.join(missing)}" if missing else reason
+    notes = list(measure.get("warnings") or [])
+    if measure.get("derived_inputs"):
+        notes.append("derived: " + ", ".join(measure["derived_inputs"]))
+    if measure.get("mixed_sources"):
+        notes.append("sources: " + ", ".join(measure.get("sources") or []))
+    return "; ".join(notes) or None
+
+
+def format_ratios_table(ratios_obj: Any) -> List[Dict[str, Any]]:
+    """Ratios of a listing (``GET /ratios/{ticker}``) as AgGrid rows: one row per ratio,
+    one column per fiscal year (most recent first), and the note of the latest year."""
+    data = _to_dict(ratios_obj)
+    years = [_to_dict(year) for year in data.get("years") or []]
+    rows: List[Dict[str, Any]] = []
+    if not years:
+        return rows
+    for family in RATIO_FAMILIES:
+        for key, latest in (years[0].get(family) or {}).items():
+            row: Dict[str, Any] = {"Family": family.capitalize(), "Ratio": key}
+            for year in years:
+                measure = (year.get(family) or {}).get(key) or {}
+                row[str(_to_plain_value(year.get("period_end")))] = _shown(measure)
+            row["Note"] = _note(latest)
+            rows.append(row)
+    return rows
+
+
+def format_scores_table(scores_obj: Any) -> List[Dict[str, Any]]:
+    """Scores of a listing (``GET /scores/{ticker}``) as AgGrid rows: each score, then its
+    components, one column per fiscal year, with the zone and the note of the latest year."""
+    data = _to_dict(scores_obj)
+    years = [_to_dict(year) for year in data.get("years") or []]
+    rows: List[Dict[str, Any]] = []
+    if not years:
+        return rows
+    for key, label in SCORES:
+        latest = years[0].get(key) or {}
+        row: Dict[str, Any] = {"Score": label}
+        for year in years:
+            score = year.get(key) or {}
+            value = _to_num(score.get("value"))
+            row[str(_to_plain_value(year.get("period_end")))] = (
+                round(value, 4) if isinstance(value, (int, float)) else None
+            )
+        probability = _to_num(latest.get("probability"))
+        zone = latest.get("zone")
+        if isinstance(probability, (int, float)):
+            zone = f"probability {_percent(probability)}"
+        row["Zone"] = zone
+        row["Note"] = latest.get("reason") or "; ".join(latest.get("notes") or []) or None
+        rows.append(row)
+        for component in latest.get("components") or {}:
+            line: Dict[str, Any] = {"Score": f"  · {component}"}
+            for year in years:
+                measure = ((year.get(key) or {}).get("components") or {}).get(component) or {}
+                value = _to_num(measure.get("value"))
+                line[str(_to_plain_value(year.get("period_end")))] = (
+                    round(value, 4) if isinstance(value, (int, float)) else None
+                )
+            line["Zone"] = None
+            line["Note"] = _note((latest.get("components") or {}).get(component) or {})
+            rows.append(line)
+    return rows

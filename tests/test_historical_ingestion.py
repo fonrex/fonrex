@@ -169,6 +169,8 @@ class TestHistoricalIngestion(unittest.TestCase):
             "technical:AAPL:1D:rsi:14",
             "dcf:AAPL:fcf:default",
             "risk:AAPL:3y:0.95:::",
+            "ratios:AAPL:5y:::",
+            "scores:AAPL:5y:::",
         ]
         kept = [
             "history:TSLA:1D:None:None::",

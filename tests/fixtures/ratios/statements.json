@@ -1,0 +1,43 @@
+{
+  "description": "Three fiscal years of a made-up industrial filer in US dollars (millions), closing on 31 December, and its share price at the end of the last year: the fixed statements the FinanceToolkit reference values of tests/test_ratios_reference.py were computed on.",
+  "currency": "USD",
+  "years": {
+    "2023-12-31": {
+      "revenue": 81250.4, "gross_profit": 30418.7, "operating_income": 11233.9,
+      "depreciation_amortization": 3104.2, "net_income": 7720.5, "tax_provision": 2151.8,
+      "income_before_tax": 9872.3, "interest_expense": 611.4, "sga_expense": 12870.1,
+      "total_assets": 102417.6, "total_liabilities": 61208.3, "total_equity": 41209.3,
+      "total_debt": 24180.2, "cash_and_equivalents": 9811.4, "short_term_investments": 2240.0,
+      "accounts_receivable": 11903.7, "inventory": 9402.8, "accounts_payable": 8117.9,
+      "total_current_assets": 38215.3, "total_current_liabilities": 27640.1,
+      "ppe_net": 34502.6, "long_term_debt": 19870.5, "retained_earnings": 28406.2,
+      "operating_cashflow": 10544.8, "capex": 4120.7, "dividends_paid": 2311.0,
+      "shares_basic": 1561.2, "shares_diluted": 1574.9, "minority_interest": 744.1
+    },
+    "2024-12-31": {
+      "revenue": 86931.2, "gross_profit": 32570.4, "operating_income": 12290.6,
+      "depreciation_amortization": 3288.9, "net_income": 8406.1, "tax_provision": 2359.0,
+      "income_before_tax": 10765.1, "interest_expense": 640.2, "sga_expense": 13512.6,
+      "total_assets": 108902.3, "total_liabilities": 64110.7, "total_equity": 44791.6,
+      "total_debt": 25311.9, "cash_and_equivalents": 10402.6, "short_term_investments": 2105.3,
+      "accounts_receivable": 12988.0, "inventory": 9871.5, "accounts_payable": 8542.2,
+      "total_current_assets": 40877.9, "total_current_liabilities": 28115.4,
+      "ppe_net": 36615.8, "long_term_debt": 20514.2, "retained_earnings": 32102.9,
+      "operating_cashflow": 11907.3, "capex": 4588.1, "dividends_paid": 2480.6,
+      "shares_basic": 1549.8, "shares_diluted": 1561.7, "minority_interest": 780.5
+    },
+    "2025-12-31": {
+      "revenue": 91877.9, "gross_profit": 35102.3, "operating_income": 13401.2,
+      "depreciation_amortization": 3502.4, "net_income": 9310.7, "tax_provision": 2512.6,
+      "income_before_tax": 11823.3, "interest_expense": 702.8, "sga_expense": 14055.3,
+      "total_assets": 114388.1, "total_liabilities": 66094.5, "total_equity": 48293.6,
+      "total_debt": 26044.7, "cash_and_equivalents": 11630.2, "short_term_investments": 1987.6,
+      "accounts_receivable": 14420.9, "inventory": 10118.4, "accounts_payable": 9204.7,
+      "total_current_assets": 43912.6, "total_current_liabilities": 29001.8,
+      "ppe_net": 38220.1, "long_term_debt": 20102.3, "retained_earnings": 36450.4,
+      "operating_cashflow": 12880.5, "capex": 4902.3, "dividends_paid": 2655.9,
+      "shares_basic": 1538.6, "shares_diluted": 1550.2, "minority_interest": 812.0
+    }
+  },
+  "market": {"price_date": "2025-12-31", "price": 142.37}
+}

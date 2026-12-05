@@ -212,6 +212,22 @@
             "w": 12,
             "h": 12,
             "state": { "params": { "years": "3", "confidence": "0.95" } }
+          },
+          {
+            "i": "fonrex_ratios",
+            "x": 12,
+            "y": 12,
+            "w": 12,
+            "h": 12,
+            "state": { "params": { "years": "5" } }
+          },
+          {
+            "i": "fonrex_scores",
+            "x": 0,
+            "y": 24,
+            "w": 24,
+            "h": 14,
+            "state": { "params": { "years": "5" } }
           }
         ]
       }
@@ -233,7 +249,9 @@
           "fonrex_technical_chart",
           "fonrex_technical_multi",
           "fonrex_factor_exposure",
-          "fonrex_risk"
+          "fonrex_risk",
+          "fonrex_ratios",
+          "fonrex_scores"
         ]
       }
     ]

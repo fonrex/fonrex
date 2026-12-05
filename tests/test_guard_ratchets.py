@@ -376,6 +376,12 @@ RATCHETS = [
         budgets_never_rise,
     ),
     Ratchet(
+        "pure calculation packages",
+        "tests/test_exception_boundaries.py",
+        python_constant("PURE_CALCULATION_PACKAGES"),
+        guarded_paths_never_dropped,
+    ),
+    Ratchet(
         "recovery functions of the realtime worker",
         "tests/test_exception_boundaries.py",
         python_constant("WORKER_RECOVERY_FUNCTIONS"),

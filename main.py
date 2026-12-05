@@ -46,6 +46,7 @@ from financials.sec_check import ESEF_NOT_COMPARED, SecCheck
 from financials.sec_cik import SecCikResolver, SqlCikStore
 from financials.sec_statements import SecStatements
 from financials.service import FinancialsAggregator
+from financials.statement_years_reader import StatementYears
 from historical.ingestion_service import HistoricalIngestionService
 from macro.cot_reports import CotReports
 from macro.ecb_service import ECBService
@@ -73,14 +74,18 @@ from routers.macro import router as macro_router
 from routers.monitoring import router as monitoring_router
 from routers.news import router as news_router
 from routers.openbb import router as openbb_router
+from routers.ratios import router as ratios_router
 from routers.realtime import router as realtime_router
 from routers.risk import router as risk_router
+from routers.scores import router as scores_router
 from routers.sec import router as sec_router
 from routers.specialized import router as specialized_router
 from routers.technical import router as technical_router
 from routers.valuation import router as valuation_router
 from usage_recorder import UsageRecorder, is_logged_path, stored_ip, stored_user_agent
 from valuation.dcf_service import DCFService
+from valuation.fiscal_year_prices import FiscalYearPrices
+from valuation.ratios_service import RatiosService
 
 # Logging configuration
 logging.basicConfig(level=logging.INFO)
@@ -179,6 +184,8 @@ app.include_router(macro_router)
 app.include_router(cot_router)
 app.include_router(factors_router)
 app.include_router(risk_router)
+app.include_router(ratios_router)
+app.include_router(scores_router)
 app.include_router(sec_router)
 app.include_router(esef_router)
 
@@ -380,6 +387,7 @@ def configure_application_state(application: FastAPI):
         "sonia_rates",
         "long_rates",
         "risk_service",
+        "ratios_service",
         "validation_layer",
         "usage_recorder",
     ):
@@ -628,6 +636,20 @@ async def startup_event(application: FastAPI):
         logger.warning("⚠️ Risk metrics not started: %s", exc)
 
     try:
+        if async_resources:
+            session_factory = async_resources.session_factory
+            state.ratios_service = RatiosService(
+                StatementYears(session_factory, state.sec_statements, state.esef_statements),
+                FiscalYearPrices(session_factory, EcbExchangeRates(session_factory)),
+            )
+            logger.info("🧮 Ratios and scores started")
+        else:
+            logger.warning("⚠️ DATABASE_URL not set — ratios and scores disabled")
+    except Exception as exc:
+        state.ratios_service = None
+        logger.warning("⚠️ Ratios and scores not started: %s", exc)
+
+    try:
         # The 10-year rates of the OECD, for the discount rate of a valuation.
         oecd_provider = getattr(state, "oecd_provider", None)
         state.long_rates = (
@@ -774,6 +796,7 @@ async def shutdown_event(application: FastAPI):
         "sonia_rates",
         "long_rates",
         "risk_service",
+        "ratios_service",
         "usage_recorder",
     ):
         setattr(state, state_name, None)

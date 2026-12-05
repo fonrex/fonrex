@@ -122,6 +122,8 @@ You can also use formulas directly in any cell:
 | `=FONREX_INTRINSIC_VALUE("AIR.PA")` | DCF consensus value |
 | `=FONREX_RSI("AAPL")` | 14-period RSI |
 | `=FONREX_RISK("AIR.PA", "sharpe", 3)` | One risk metric over the last 3 years of daily prices stored (1 to 10): `volatility` (default), `return`, `max_drawdown`, `calmar`, `var`, `cvar` (historical, 95 %), `sharpe`, `sortino` or `risk_free_rate`. A ratio (0.2 = 20 %), losses negative; `N/A` and the reason when Sharpe or Sortino has no rate |
+| `=FONREX_RATIO("AIR.PA", "roe", 2025)` | One financial ratio of the fiscal year ending in 2025 (the latest when the year is left out), from the statements stored: margins, returns and yields as fractions (0.2 = 20 %), turnovers and coverages as multiples, `dso`, `dio`, `dpo` and `cash_conversion_cycle` in days (e.g. `gross_margin`, `net_margin`, `roe`, `roic`, `current_ratio`, `debt_to_equity`, `interest_coverage`, `pe`, `ev_ebitda`, `fcf_yield`); `N/A` and the reason when it cannot be measured |
+| `=FONREX_SCORE("AIR.PA", "piotroski", 2025)` | One score of the fiscal year: `piotroski` (default, 0 to 9), `altman` (Z''), `altman_original` (Z of 1968, on the market value), `beneish` or `ohlson`; `N/A` and the reason (a missing component, a bank or an insurer) |
 
 > ⚠️ **30-minute cache**: Custom formulas are cached by Google for 30 minutes. For fresh data, use the **Refresh** buttons in the menu instead of these formulas.
 

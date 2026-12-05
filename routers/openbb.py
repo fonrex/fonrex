@@ -36,7 +36,9 @@ from integrations.openbb.adapters import (
     format_macro_indicators_metric,
     format_macro_rates_metric,
     format_quote_metric,
+    format_ratios_table,
     format_risk_table,
+    format_scores_table,
     format_sec_check_table,
     format_technical_chart_overlay,
     format_technical_multi_chart,
@@ -85,12 +87,14 @@ from routers.news import (
     get_news_service,
     get_ticker_news,
 )
+from routers.ratios import get_ratios_cache, get_ratios_of_listing, get_ratios_service
 from routers.realtime import (
     get_quote,
     get_quotes_batch,
     get_realtime_worker,
 )
 from routers.risk import get_risk_cache, get_risk_of_listing, get_risk_service
+from routers.scores import get_scores_of_listing
 from routers.sec import check_statements_against_sec, get_sec_check, get_sec_statements
 from routers.specialized import (
     get_etf_details,
@@ -473,6 +477,48 @@ async def get_openbb_risk(
         cache=cache,
     )
     return format_risk_table(res)
+
+
+@router.get("/ratios/{ticker}")
+async def get_openbb_ratios(
+    ticker: str,
+    years: int = Query(5, ge=1, le=10),
+    service=Depends(get_ratios_service),
+    cache=Depends(get_ratios_cache),
+) -> List[Dict[str, Any]]:
+    """Return the ratios of a listing by fiscal year as an AgGrid table."""
+    res = await get_ratios_of_listing(
+        ticker=ticker,
+        years=years,
+        currency=None,
+        exchange=None,
+        isin=None,
+        force_refresh=False,
+        service=service,
+        cache=cache,
+    )
+    return format_ratios_table(res)
+
+
+@router.get("/scores/{ticker}")
+async def get_openbb_scores(
+    ticker: str,
+    years: int = Query(5, ge=1, le=10),
+    service=Depends(get_ratios_service),
+    cache=Depends(get_ratios_cache),
+) -> List[Dict[str, Any]]:
+    """Return the quality and distress scores of a listing as an AgGrid table."""
+    res = await get_scores_of_listing(
+        ticker=ticker,
+        years=years,
+        currency=None,
+        exchange=None,
+        isin=None,
+        force_refresh=False,
+        service=service,
+        cache=cache,
+    )
+    return format_scores_table(res)
 
 
 @router.get("/sec/{ticker}/check")

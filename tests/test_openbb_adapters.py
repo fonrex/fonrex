@@ -17,7 +17,9 @@ from integrations.openbb.adapters import (
     format_indicator_chart,
     format_macro_rates_metric,
     format_quote_metric,
+    format_ratios_table,
     format_risk_table,
+    format_scores_table,
     format_technical_chart_overlay,
     format_technical_multi_chart,
 )
@@ -606,3 +608,104 @@ def test_format_factor_returns_chart():
     assert (size["x"], size["y"]) == (["2026-07-31"], [0.02])  # a missing value is skipped
     assert figure["layout"]["title"] == "Europe 3 factors — cumulative returns (USD)"
     assert format_factor_returns_chart({"dataset": "us_3"})["data"] == []
+
+
+def _measure(value, unit="ratio", **extra):
+    return {
+        "value": value,
+        "unit": unit,
+        "reason": extra.get("reason"),
+        "missing": extra.get("missing", []),
+        "sources": extra.get("sources", ["sec"]),
+        "mixed_sources": extra.get("mixed_sources", False),
+        "derived_inputs": extra.get("derived_inputs", []),
+        "warnings": extra.get("warnings", []),
+    }
+
+
+def test_format_ratios_table_one_row_per_ratio_one_column_per_year():
+    years = [
+        {
+            "period_end": "2025-12-31",
+            "profitability": {
+                "roe": _measure(0.2),
+                "effective_tax_rate": _measure(0.25, derived_inputs=["income_before_tax"]),
+            },
+            "efficiency": {"dso": _measure(54.4432, "days")},
+            "valuation": {
+                "pe": _measure(None, "times", reason="no_price"),
+                "market_cap": _measure(1234567.8, "amount"),
+            },
+        },
+        {
+            "period_end": "2024-12-31",
+            "profitability": {"roe": _measure(0.18)},
+            "efficiency": {"dso": _measure(None, "days", reason="no_previous_year")},
+            "valuation": {},
+        },
+    ]
+    rows = format_ratios_table({"years": years})
+    by_ratio = {row["Ratio"]: row for row in rows}
+    assert by_ratio["roe"] == {
+        "Family": "Profitability",
+        "Ratio": "roe",
+        "2025-12-31": "20.00%",
+        "2024-12-31": "18.00%",
+        "Note": None,
+    }
+    assert by_ratio["effective_tax_rate"]["Note"] == "derived: income_before_tax"
+    assert by_ratio["dso"]["2025-12-31"] == 54.4
+    assert by_ratio["dso"]["2024-12-31"] is None
+    assert by_ratio["pe"]["Note"] == "no_price"
+    assert by_ratio["market_cap"]["2025-12-31"] == 1234568
+    assert format_ratios_table({"years": []}) == []
+
+
+def test_format_ratios_table_names_the_lines_missing_and_two_sources():
+    years = [
+        {
+            "period_end": "2025-12-31",
+            "solvency": {
+                "debt_to_equity": _measure(
+                    None, "times", reason="line_not_published", missing=["total_debt"]
+                ),
+                "debt_to_assets": _measure(0.3, mixed_sources=True, sources=["esef", "yahoo"]),
+            },
+        }
+    ]
+    by_ratio = {row["Ratio"]: row for row in format_ratios_table({"years": years})}
+    assert by_ratio["debt_to_equity"]["Note"] == "line_not_published: total_debt"
+    assert by_ratio["debt_to_assets"]["Note"] == "sources: esef, yahoo"
+
+
+def test_format_scores_table_scores_then_their_components():
+    def score(value, zone=None, probability=None, reason=None, components=None, notes=()):
+        return {
+            "model": "m",
+            "value": value,
+            "zone": zone,
+            "probability": probability,
+            "reason": reason,
+            "components": components or {},
+            "notes": list(notes),
+        }
+
+    years = [
+        {
+            "period_end": "2025-12-31",
+            "piotroski": score(8, components={"roa_positive": _measure(1, "flag")}),
+            "altman_z_double_prime": score(3.44842, zone="safe"),
+            "altman_z_original": score(None, reason="missing_components"),
+            "beneish": score(-2.5347, zone="unlikely_manipulator"),
+            "ohlson": score(-3.2888, probability=0.03596, notes=("size: in US dollars",)),
+        }
+    ]
+    rows = format_scores_table({"years": years})
+    assert rows[0] == {"Score": "Piotroski F-score", "2025-12-31": 8, "Zone": None, "Note": None}
+    assert rows[1] == {"Score": "  · roa_positive", "2025-12-31": 1, "Zone": None, "Note": None}
+    by_score = {row["Score"]: row for row in rows}
+    assert by_score["Altman Z''"]["Zone"] == "safe"
+    assert by_score["Altman Z (original)"]["Note"] == "missing_components"
+    assert by_score["Ohlson O-score"]["Zone"] == "probability 3.60%"
+    assert by_score["Ohlson O-score"]["Note"] == "size: in US dollars"
+    assert format_scores_table({}) == []

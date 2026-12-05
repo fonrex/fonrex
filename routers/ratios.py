@@ -1,0 +1,155 @@
+"""HTTP route of the ratios of a listing by fiscal year (``/ratios``)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import ValidationError
+
+from cache.adapters import ResilientAsyncJsonCache
+from ratios.inputs import MarketInputs, Measure
+from ratios.reasons import Reason
+from schemas.ratios import (
+    MarketInfo,
+    MeasureInfo,
+    RatiosResponse,
+    RatiosYear,
+    StatementSources,
+)
+from valuation.ratios_service import DEFAULT_YEARS, RatiosError, RatiosResult, RatiosService
+
+router = APIRouter(prefix="/ratios", tags=["Ratios and scores"])
+
+# Statements change a few times a year and the price of a past year end never: a day.
+RATIOS_CACHE_TTL = 24 * 3600
+
+YearsParameter = Query(DEFAULT_YEARS, ge=1, le=10, description="Fiscal years given")
+CurrencyParameter = Query(None, description="Currency of the listing to read")
+ExchangeParameter = Query(None, description="Exchange of the listing to read")
+IsinParameter = Query(None, description="Instrument of the listing to read")
+ForceParameter = Query(False, description="Measure again instead of the cached answer")
+
+
+def get_ratios_service(request: Request) -> RatiosService:
+    # The service is built even when the database is refused at startup (rule 24).
+    if getattr(request.app.state, "db_available", True) is False:
+        raise HTTPException(status_code=503, detail="Database schema unavailable or outdated")
+    service = getattr(request.app.state, "ratios_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="Ratios unavailable (no database)")
+    return service
+
+
+def get_ratios_cache(request: Request) -> Optional[ResilientAsyncJsonCache]:
+    redis_client = getattr(request.app.state, "redis_client", None)
+    return ResilientAsyncJsonCache(redis_client) if redis_client is not None else None
+
+
+def cache_key(
+    kind: str,
+    ticker: str,
+    years: int,
+    currency: Optional[str],
+    exchange: Optional[str],
+    isin: Optional[str],
+) -> str:
+    """Every parameter that changes the answer (rule 19)."""
+    listing = ":".join((value or "").upper() for value in (currency, exchange, isin))
+    return f"{kind}:{ticker.upper()}:{years}y:{listing}"
+
+
+def worth_caching(markets: list[MarketInputs]) -> bool:
+    """An answer without exchange rate is not kept: the ECB rates may not be loaded yet,
+    and the cached answer would hide the valuation for a day."""
+    return all(market.blocking_reason is not Reason.NO_FX_RATE for market in markets)
+
+
+def measure_info(measure: Measure) -> MeasureInfo:
+    return MeasureInfo(
+        value=float(measure.value) if measure.value is not None else None,
+        unit=measure.unit,
+        reason=measure.reason.value if measure.reason is not None else None,
+        missing=list(measure.missing),
+        sources=sorted(measure.sources),
+        mixed_sources=measure.mixed_sources,
+        derived_inputs=list(measure.derived_inputs),
+        warnings=list(measure.warnings),
+    )
+
+
+def family_info(family: Mapping[str, Measure]) -> dict[str, MeasureInfo]:
+    return {key: measure_info(measure) for key, measure in family.items()}
+
+
+def market_info(market: MarketInputs) -> MarketInfo:
+    reason = market.blocking_reason
+    return MarketInfo(
+        price=float(market.price) if market.price is not None else None,
+        price_date=market.price_date,
+        fx_rate=float(market.fx_rate) if market.fx_rate is not None else None,
+        shares=float(market.shares) if market.shares is not None else None,
+        shares_kind=market.shares_kind,
+        reason=reason.value if reason is not None else None,
+    )
+
+
+def response_of(result: RatiosResult, years: int) -> RatiosResponse:
+    return RatiosResponse(
+        ticker=result.listing.ticker,
+        listing=result.listing.as_dict(),
+        years_asked=years,
+        statements=StatementSources(filing=result.filing_source),
+        years=[
+            RatiosYear(
+                period_end=item.year.period_end,
+                currency=item.year.currency,
+                primary_source=item.year.primary_source,
+                classified_balance_sheet=item.year.classified_balance_sheet,
+                market=market_info(item.market),
+                warnings=list(item.year.warnings),
+                **{name: family_info(family) for name, family in item.families.items()},
+            )
+            for item in result.years
+        ],
+        warnings=result.warnings,
+    )
+
+
+@router.get("/{ticker}", response_model=RatiosResponse)
+async def get_ratios_of_listing(
+    ticker: str,
+    years: int = YearsParameter,
+    currency: Optional[str] = CurrencyParameter,
+    exchange: Optional[str] = ExchangeParameter,
+    isin: Optional[str] = IsinParameter,
+    force_refresh: bool = ForceParameter,
+    service: RatiosService = Depends(get_ratios_service),
+    cache: Optional[ResilientAsyncJsonCache] = Depends(get_ratios_cache),
+) -> RatiosResponse:
+    """Financial ratios of a listing by fiscal year, most recent first.
+
+    Profitability, liquidity, efficiency, solvency and valuation (at the share price of
+    the fiscal year end), from the SEC or ESEF filing first, then Yahoo's statements for
+    the same year. Each ratio gives its unit, the sources of its lines, the lines derived
+    or not published, and the reason it is null when it is.
+    """
+    key = cache_key("ratios", ticker, years, currency, exchange, isin)
+    if cache is not None and not force_refresh:
+        cached = await cache.get(key)
+        if cached:
+            try:
+                return RatiosResponse.model_validate_json(cached)
+            except ValidationError:
+                pass  # an entry of an older shape is measured again
+    try:
+        result = await service.ratios(
+            ticker, years=years, currency=currency, exchange=exchange, isin=isin
+        )
+    except RatiosError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from error
+    response = response_of(result, years)
+    if cache is not None and worth_caching([item.market for item in result.years]):
+        await cache.setex(key, RATIOS_CACHE_TTL, response.model_dump_json())
+    return response

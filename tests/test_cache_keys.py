@@ -340,3 +340,23 @@ def test_risk_answers_are_cached_per_window_confidence_and_listing():
     assert keys[0] == "risk:AI:3y:0.95:::"
     # The same request written in another case shares its entry.
     assert risk_cache_key("ai", 3, 0.95, "usd", None, None) == keys[3]
+
+
+# ── /ratios and /scores ──────────────────────────────────────────────────────
+
+
+def test_ratio_and_score_answers_are_cached_per_years_and_listing():
+    from routers.ratios import cache_key
+
+    keys = [
+        cache_key("ratios", "AI", 5, None, None, None),
+        cache_key("ratios", "AI", 3, None, None, None),
+        cache_key("ratios", "AI", 5, "USD", None, None),
+        cache_key("ratios", "AI", 5, None, "XPAR", None),
+        cache_key("ratios", "AI", 5, None, None, "FR0000120073"),
+        cache_key("scores", "AI", 5, None, None, None),
+    ]
+    assert len(set(keys)) == len(keys)
+    assert keys[0] == "ratios:AI:5y:::"
+    # The same request written in another case shares its entry.
+    assert cache_key("ratios", "ai", 5, "usd", None, None) == keys[2]

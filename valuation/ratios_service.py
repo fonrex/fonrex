@@ -1,0 +1,182 @@
+"""The ratios and scores of a listing, by fiscal year, from what the database holds.
+
+The listing a request designates gives its instrument; the statements of the instrument
+are read with their sources (``financials/statement_years_reader.py``), the share price of
+each fiscal year end in the currency of the statements (``valuation/fiscal_year_prices.py``),
+and the engines compute (``ratios/engine.py``, ``scores/``). Nothing is asked to a source
+during a request.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from decimal import Decimal
+
+from financials.statement_years import StatementYear, previous_of
+from financials.statement_years_reader import StatementYears, StoredStatements
+from ratios.engine import Family, measure_ratios
+from ratios.inputs import ONE, MarketInputs
+from ratios.market import FX_DAYS, last_on_or_before
+from scores.altman import Z_DOUBLE_PRIME, Z_ORIGINAL, altman
+from scores.beneish import beneish
+from scores.common import Score
+from scores.ohlson import ohlson
+from scores.piotroski import piotroski
+from valuation.fiscal_year_prices import FiscalYearPrices, Listing
+
+DEFAULT_YEARS = 5
+USD = "USD"
+
+
+class RatiosError(Exception):
+    """The ratios of a listing cannot be given; ``status`` is the HTTP status to answer."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class RatiosYear:
+    year: StatementYear
+    market: MarketInputs
+    families: dict[str, Family]
+
+
+@dataclass
+class ScoresYear:
+    year: StatementYear
+    scores: dict[str, Score]
+
+
+@dataclass
+class _Read:
+    listing: Listing
+    stored: StoredStatements
+    years: list[StatementYear]
+    market: dict[date, MarketInputs]
+
+
+@dataclass
+class RatiosResult:
+    listing: Listing
+    filing_source: str | None
+    years: list[RatiosYear]
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ScoresResult:
+    listing: Listing
+    filing_source: str | None
+    years: list[ScoresYear]
+    warnings: list[str] = field(default_factory=list)
+
+
+class RatiosService:
+    """Measures the ratios and scores of a listing from what the database holds."""
+
+    def __init__(self, statements: StatementYears, prices: FiscalYearPrices) -> None:
+        self.statements = statements
+        self.prices = prices
+
+    async def _read(
+        self,
+        ticker: str,
+        years: int,
+        currency: str | None,
+        exchange: str | None,
+        isin: str | None,
+    ) -> _Read:
+        listing = await self.prices.listing(ticker, currency, exchange, isin)
+        if listing is None:
+            raise RatiosError(404, f"No listing found for {ticker}")
+        stored = await self.statements.read(listing.asset_id, listing.ticker)
+        if not stored.years:
+            raise RatiosError(
+                404,
+                f"No annual statements stored for {listing.ticker}: enrich it with "
+                f"GET /fundamental/deep?ticker={listing.ticker}&refresh=true, or read its "
+                f"filings with POST /sec/{listing.ticker}/refresh or "
+                f"POST /esef/{listing.ticker}/refresh",
+            )
+        kept = stored.years[:years]
+        market = await self.prices.market(listing, kept)
+        return _Read(listing, stored, kept, market)
+
+    async def ratios(
+        self,
+        ticker: str,
+        years: int = DEFAULT_YEARS,
+        currency: str | None = None,
+        exchange: str | None = None,
+        isin: str | None = None,
+    ) -> RatiosResult:
+        read = await self._read(ticker, years, currency, exchange, isin)
+        financial = read.stored.financial_company
+        measured = []
+        for position, year in enumerate(read.years):
+            previous = previous_of(read.stored.years, position)
+            measured.append(
+                RatiosYear(
+                    year,
+                    read.market[year.period_end],
+                    measure_ratios(
+                        year.inputs(financial_company=financial),
+                        previous.inputs(financial_company=financial) if previous else None,
+                        read.market[year.period_end],
+                    ),
+                )
+            )
+        return RatiosResult(
+            read.listing, read.stored.filing_source, measured, list(read.stored.warnings)
+        )
+
+    async def _dollars_per_unit(self, year: StatementYear) -> Decimal | None:
+        """US dollars for one unit of the currency of the statements, at the year end."""
+        if year.currency == USD:
+            return ONE
+        if self.prices.fx_rates is None:
+            return None
+        rates = await self.prices.fx_rates.rates(
+            year.currency, USD, year.period_end - timedelta(days=FX_DAYS), year.period_end
+        )
+        day = last_on_or_before(rates, year.period_end, FX_DAYS)
+        return rates[day] if day is not None else None
+
+    async def scores(
+        self,
+        ticker: str,
+        years: int = DEFAULT_YEARS,
+        currency: str | None = None,
+        exchange: str | None = None,
+        isin: str | None = None,
+    ) -> ScoresResult:
+        read = await self._read(ticker, years, currency, exchange, isin)
+        financial = read.stored.financial_company
+        measured = []
+        for position, year in enumerate(read.years):
+            previous = previous_of(read.stored.years, position)
+            before_previous = previous_of(read.stored.years, position + 1) if previous else None
+            current = year.inputs(financial_company=financial)
+            earlier = previous.inputs(financial_company=financial) if previous else None
+            oldest = (
+                before_previous.inputs(financial_company=financial) if before_previous else None
+            )
+            z = altman(current, read.market[year.period_end])
+            measured.append(
+                ScoresYear(
+                    year,
+                    {
+                        "piotroski": piotroski(current, earlier, oldest),
+                        "altman_z_double_prime": z[Z_DOUBLE_PRIME],
+                        "altman_z_original": z[Z_ORIGINAL],
+                        "beneish": beneish(current, earlier),
+                        "ohlson": ohlson(current, earlier, await self._dollars_per_unit(year)),
+                    },
+                )
+            )
+        return ScoresResult(
+            read.listing, read.stored.filing_source, measured, list(read.stored.warnings)
+        )

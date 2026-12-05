@@ -177,6 +177,7 @@ How far each feature follows this split today:
 | Commitments of Traders | `routers/cot.py` | `macro/cot_reports.py` | No — the router calls the service directly |
 | Factors | `routers/factors.py` | `factors/store.py`, `factors/french_library.py`, `factors/exposure.py` | No — the router calls the factor library directly |
 | Risk | `routers/risk.py` | `risk/service.py`, `risk/metrics.py`, `macro/risk_free_rates.py` | No — the router calls the service directly; the metrics are pure calculations |
+| Ratios and scores | `routers/ratios.py`, `routers/scores.py` | `valuation/ratios_service.py`, `financials/statement_years_reader.py`, `valuation/fiscal_year_prices.py`, `ratios/`, `scores/` | Partly — the engines read values only, and their packages may import no framework or store (`tests/test_exception_boundaries.py`); the service reads the database through two adapters |
 | Operations | `routers/admin.py` | `database/maintenance.py`, `cache/service.py` | No |
 | OpenBB | `routers/openbb.py` | calls the route functions of the other routers | — |
 
@@ -323,6 +324,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `scores/beneish.py` | Beneish M-score: eight indices comparing the fiscal year with the year before; an index whose line is read from another concept than the year before is not measured. |
 | `scores/ohlson.py` | Ohlson O-score and its probability of bankruptcy; the size term on the total assets in US dollars at the fiscal year end rate, without price-level deflator. |
 | `valuation/fiscal_year_prices.py` | The listing a request designates, its traded daily closes (by `asset_listing_id`) and the stored ECB rates (nothing asked to the ECB during a request), turned into the market figures of each fiscal year end by `ratios/market.py`. |
+| `valuation/ratios_service.py` | The ratios and scores of a listing by fiscal year: the listing and its instrument, the stored statements with their sources, the market figures of each fiscal year end, the fiscal year before (and the one before it for Piotroski) read even when not given; the US dollar rate of each year end for Ohlson's size; no listing or no statements stored answer 404 with the calls that would read them. |
 | `factors/cost_of_equity.py` | Cost of equity from the Fama/French factors for the valuation: betas of the listing and long-run premia of the factors of its region. |
 | `scripts/load_factors.py` | Command line download of the factor files into the database. |
 | `scripts/load_fx_rates.py` | Command line download of the ECB reference rates of the euro into the database. |
@@ -337,6 +339,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `schemas/sec.py` | Pydantic v2 schemas of the SEC routes: statements as filed, the check against Yahoo, the refresh. |
 | `schemas/esef.py` | Pydantic v2 schemas of the ESEF routes: statements as filed with the link of their filing, the check against Yahoo, the filings of the index and their reading, the refresh. |
 | `schemas/risk.py` | Pydantic v2 schema of the risk route: the metrics as ratios, the drawdown with its dates, the risk-free rate used or why there is none. |
+| `schemas/ratios.py` | Pydantic v2 schemas of the ratio and score routes: each figure a `float` with its unit, sources, lines derived or not published, warnings and the reason it is null; the market figures of each fiscal year end; each score with its components, zone or probability and notes. |
 | `schemas/factors.py` | Pydantic v2 schemas of the factor routes: datasets, what is stored of a file, series of factor returns. |
 | `monitoring/__init__.py` | Monitoring package exposing `ValidationLayer` and `CanaryMonitor`. |
 | `monitoring/models.py` | Pydantic-independent business models for canary results and statuses. |
@@ -353,6 +356,8 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `routers/sec.py` | HTTP routes of the annual statements filed with the SEC: statements, check against Yahoo, refresh; the instrument of the ticker, then its verified CIK. |
 | `routers/esef.py` | HTTP routes of the ESEF filings of European listed companies: statements, check against Yahoo, filings, refresh; the instrument of the ticker, then its verified LEI. |
 | `routers/risk.py` | HTTP route of the risk of a listing, its answer kept 6 hours in Redis under a key holding every parameter. |
+| `routers/ratios.py` | HTTP route of the ratios of a listing by fiscal year, its answer kept 24 hours in Redis under a key holding every parameter, not kept without an exchange rate. |
+| `routers/scores.py` | HTTP route of the quality and distress scores of a listing by fiscal year, cached as the ratios. |
 | `routers/factors.py` | HTTP routes of the factor returns: the datasets, the series of one dataset, the refresh of the files. |
 | `historical/providers.py` | yfinance and TradingView connectors for retrieving historical bars, and the choice between them (`fetch`): yfinance with the verified symbol, TradingView only for a line quoted in the currency of the listing. |
 | `historical/normalization.py` | Pure OHLCV validation, deduplication, and normalization rules. |
@@ -446,6 +451,8 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | POST | `/factors/refresh` | Download files of the library (`dataset`, `frequency`, `force`) |
 | GET | `/factors/exposure/{ticker}` | Exposure of a listing to the Fama/French factors (`model` ff3, ff5 or carhart; `frequency`, `window`, `end`, `region`): betas, alpha, R², on returns in US dollars |
 | GET | `/risk/{ticker}` | Risk of a listing over its last `years` of daily closes (1 to 10, 3 by default): annualized return and volatility, maximum drawdown, historical and Gaussian VaR and CVaR at `confidence` (0.95 by default), Calmar, Sharpe and Sortino on the 3-month rate of its currency, and the rate used or why there is none (`currency`, `exchange`, `isin` choose the listing; `force_refresh` measures again) |
+| GET | `/ratios/{ticker}` | Financial ratios of a listing by fiscal year, most recent first (`years` 1 to 10, 5 by default): profitability, liquidity, efficiency, solvency and valuation at the share price of each fiscal year end, from the SEC or ESEF filing first then Yahoo's statements for the same year; each ratio with its unit, sources, lines derived or not published, and the reason it is null (`currency`, `exchange`, `isin` choose the listing; `force_refresh` measures again) |
+| GET | `/scores/{ticker}` | Piotroski F-score, Altman Z'' and original Z, Beneish M-score and Ohlson O-score of a listing by fiscal year, each with its components, zone or probability, and the reason it is null (same parameters as `/ratios/{ticker}`) |
 
 OpenBB Workspace routes (`routers/openbb.py`). Each one calls the route function of the Fonrex route it adapts, with the same parameters, and reshapes the answer (see [Integrations](docs/monitoring-and-integrations.md#integrations)):
 
@@ -506,6 +513,8 @@ What is cached, and for how long:
 | `GET /news/{ticker}` | `news:{ticker}:{limit}:{language}` | 1 800 s (30 min) | `NEWS_CACHE_TTL` |
 | `GET /dcf/*` | `dcf:{TICKER}:…` | 21 600 s (6 h) | `DCF_CACHE_TTL` |
 | `GET /risk/{ticker}` | `risk:{TICKER}:{years}y:{confidence}:{currency}:{exchange}:{isin}` | 21 600 s (6 h) | `RISK_CACHE_TTL` |
+| `GET /ratios/{ticker}` | `ratios:{TICKER}:{years}y:{currency}:{exchange}:{isin}` | 86 400 s (24 h) | `RATIOS_CACHE_TTL` |
+| `GET /scores/{ticker}` | `scores:{TICKER}:{years}y:{currency}:{exchange}:{isin}` | 86 400 s (24 h) | `RATIOS_CACHE_TTL` |
 | FRED series | `macro:fred:{series}` | 21 600 s (6 h) | `MACRO_RATES_CACHE_TTL` |
 | Last realtime quote | `quote:{ticker}` | 60 s | `REALTIME_QUOTE_TTL` |
 | Provider health summary | `provider:health:summary` | 3 600 s (1 h) | `monitoring/canary_monitor.py` |
@@ -514,10 +523,11 @@ What is cached, and for how long:
 
 Invalidation:
 
-- An ingestion drops the `history`, `eod`, `technical`, `dcf` and `risk` entries of the ticker.
+- An ingestion drops the `history`, `eod`, `technical`, `dcf`, `risk`, `ratios` and `scores` entries of the ticker. A reading of the SEC or of the ESEF does not: the ratios and scores of the ticker are measured again after 24 hours, or with `force_refresh`.
+- `GET /ratios/{ticker}` and `GET /scores/{ticker}` answer 503 when the startup refused the database, and do not keep an answer whose market figures lack an exchange rate (the ECB rates not loaded yet).
 - `GET /risk/{ticker}` answers 503 when the startup refused the database (`db_available` false), and does not keep an answer without the risk-free rate of a currency that has a source (OECD, Bank of England or Treasury not answering, rates not loaded yet): the next request measures again.
 - `GET /dcf/{ticker}` and `GET /dcf/{ticker}/compare` do not keep a valuation made on `DCF_RISK_FREE_RATE` (`env_fallback`) when the currency of its statements has a source (ECB, FRED or Treasury, OECD not answering, 10-year rates not loaded yet): the next request values again. A currency without source (`HKD`...) is kept.
-- `POST /cache/clear` and `POST /cache/clear/{ticker}` delete `eod:*` entries only; `GET /cache/stats` counts the same entries. The other caches expire on their own, or are bypassed per request (`nocache` on `/fundamental`, `refresh` on `/fundamental/deep` and the specialised routes, `force_refresh` on `/news/{ticker}`, `/dcf/*` and `/risk/{ticker}`).
+- `POST /cache/clear` and `POST /cache/clear/{ticker}` delete `eod:*` entries only; `GET /cache/stats` counts the same entries. The other caches expire on their own, or are bypassed per request (`nocache` on `/fundamental`, `refresh` on `/fundamental/deep` and the specialised routes, `force_refresh` on `/news/{ticker}`, `/dcf/*`, `/risk/{ticker}`, `/ratios/{ticker}` and `/scores/{ticker}`).
 
 Application logs go to the standard output (`logging.basicConfig(level=INFO)`), read with `docker compose logs`.
 

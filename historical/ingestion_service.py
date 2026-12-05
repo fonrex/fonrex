@@ -23,8 +23,9 @@ from schemas.historical import IngestResult
 logger = logging.getLogger(__name__)
 
 # First segment of the cache keys holding answers computed from stored prices:
-# /ticker/{symbol}/history, /eod/{ticker}, /technical/{ticker}, /dcf/{ticker}, /risk/{ticker}.
-PRICE_CACHE_PREFIXES = ("history", "eod", "technical", "dcf", "risk")
+# /ticker/{symbol}/history, /eod/{ticker}, /technical/{ticker}, /dcf/{ticker}, /risk/{ticker},
+# /ratios/{ticker} and /scores/{ticker} (the share price of each fiscal year end).
+PRICE_CACHE_PREFIXES = ("history", "eod", "technical", "dcf", "risk", "ratios", "scores")
 
 
 class HistoricalIngestionService:

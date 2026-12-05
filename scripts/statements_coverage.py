@@ -17,7 +17,9 @@ leaves out the instruments of the financial sector (``sector`` or ``gic_sector``
 filled only for the instruments Yahoo enriched), a third the fiscal years whose
 balance sheet is not presented as current and non-current
 (``classified_balance_sheet``: read from the facts of a filing, guessed from the
-lines Yahoo gives), whatever the sector.
+lines Yahoo gives), whatever the sector. Yahoo's guess is made from its current
+totals, so the third table gives no figure (``n/a``, ``null`` in JSON) for those
+lines of Yahoo: filtered by their own presence, they would read about 100 %.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from database.lifecycle import AsyncDatabaseResources
 from database.price_series import resolve_price_series_async
 from financials.esef_lei import LeiResolver, SqlLeiStore
 from financials.esef_statements import EsefStatements
-from financials.fiscal_years import fiscal_years
+from financials.fiscal_years import CURRENT_TOTALS, fiscal_years
 from financials.sec_cik import NO_STATEMENTS_QUOTE_TYPES, SecCikResolver, SecTableError, SqlCikStore
 from financials.sec_statements import SecStatements
 from models import Asset, FinancialStatement
@@ -95,11 +97,12 @@ def coverage(
     without_financials: bool = False,
     without_unclassified: bool = False,
     lines=LINES,
-) -> dict[str, dict[str, tuple[int, int]]]:
+) -> dict[str, dict[str, tuple[int, int] | None]]:
     """For each source and line: (instruments whose latest year holds it, instruments).
 
     ``without_unclassified`` leaves out a balance sheet known not to be presented as
     current and non-current; a year without balance sheet (``None``) stays counted.
+    Yahoo's current totals are then ``None``: its guess is made from them.
     """
     counts = {source: {line: [0, 0] for line in lines} for source in SOURCES}
     for latest in latests:
@@ -113,21 +116,29 @@ def coverage(
             if latest.figures.get(line) is not None:
                 cell[0] += 1
     return {
-        source: {line: (filled, total) for line, (filled, total) in by_line.items()}
+        source: {
+            line: None
+            if without_unclassified and source == "yahoo" and line in CURRENT_TOTALS
+            else (filled, total)
+            for line, (filled, total) in by_line.items()
+        }
         for source, by_line in counts.items()
     }
 
 
-def _cell(filled: int, total: int) -> str:
+def _cell(counted: tuple[int, int] | None) -> str:
+    if counted is None:
+        return "n/a"
+    filled, total = counted
     if not total:
         return "—"
     return f"{round(100 * filled / total)} % ({filled}/{total})"
 
 
-def render(counts: dict[str, dict[str, tuple[int, int]]], title: str) -> str:
+def render(counts: dict[str, dict[str, tuple[int, int] | None]], title: str) -> str:
     lines = [f"### {title}", "", "| Line | Yahoo | SEC | ESEF |", "|---|---|---|---|"]
     for line in next(iter(counts.values())):
-        cells = " | ".join(_cell(*counts[source][line]) for source in SOURCES)
+        cells = " | ".join(_cell(counts[source][line]) for source in SOURCES)
         lines.append(f"| `{line}` | {cells} |")
     return "\n".join(lines)
 
@@ -244,7 +255,7 @@ async def main(argv: list[str] | None = None) -> int:
         print(
             render(
                 classified,
-                "Without unclassified balance sheets (Yahoo: guessed from its lines)",
+                "Without unclassified balance sheets (Yahoo: guessed from its current totals)",
             )
         )
     return 0

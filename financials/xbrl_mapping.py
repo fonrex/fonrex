@@ -23,8 +23,9 @@ repurchases) are positive amounts, flows may be negative. A figure the company
 does not publish (a bank has no operating income) stays ``None``: a bank or an
 insurer has an unclassified balance sheet, so its current assets and liabilities
 stay ``None`` too, never zero, and ``FiscalYear.classified_balance_sheet`` tells
-such a balance sheet from a line the company did not tag. Only published facts are read: a figure the
-company does not tag (the income before tax of Airbus) is never computed here.
+such a balance sheet from a line the company did not tag. Only published facts are
+read: a figure the company does not tag (the income before tax of Airbus) is never
+computed here.
 """
 
 from __future__ import annotations

@@ -125,6 +125,32 @@ class TestCoverage:
             "total_current_assets": (1, 2)
         }
 
+    def test_yahoo_current_totals_are_not_counted_by_their_own_guess(self):
+        # Yahoo's presentation is guessed from its current totals: filtered by that
+        # guess, they would only count the years that hold them. The filings are read
+        # from their own facts, other lines of Yahoo stay counted.
+        latests = [
+            Latest("yahoo", 1, False, {"total_current_assets": Decimal(1), "ppe_net": None}, True),
+            Latest("yahoo", 2, False, {"total_current_assets": None, "ppe_net": Decimal(2)}, False),
+            Latest("sec", 1, False, {"total_current_assets": None, "ppe_net": None}, True),
+        ]
+        lines = ("total_current_assets", "total_current_liabilities", "ppe_net")
+        counts = coverage(latests, without_unclassified=True, lines=lines)
+        assert counts["yahoo"] == {
+            "total_current_assets": None,
+            "total_current_liabilities": None,
+            "ppe_net": (0, 1),
+        }
+        assert counts["sec"]["total_current_assets"] == (0, 1)
+        assert coverage(latests, lines=lines)["yahoo"]["total_current_assets"] == (1, 2)
+
+    def test_a_line_without_figure_in_the_table(self):
+        latests = [Latest("yahoo", 1, False, {"total_current_assets": Decimal(1)}, True)]
+        counts = coverage(latests, without_unclassified=True, lines=("total_current_assets",))
+        assert render(counts, "Classified").splitlines()[-1] == (
+            "| `total_current_assets` | n/a | — | — |"
+        )
+
     def test_the_table(self):
         counts = coverage(self.latests(), lines=("total_current_assets",))
         assert render(counts, "Every instrument").splitlines() == [
@@ -178,6 +204,7 @@ class TestScript:
         assert answer["all"]["sec"]["ppe_net"] == [0, 3]
         assert answer["non_financial"]["sec"]["total_current_assets"] == [1, 2]
         assert answer["classified"]["sec"]["total_current_assets"] == [2, 2]
+        assert answer["classified"]["yahoo"]["total_current_assets"] is None  # n/a
 
     async def test_the_three_tables(self, monkeypatch, capsys):
         class Resources:
@@ -201,7 +228,7 @@ class TestScript:
         assert titles == [
             "### Every instrument",
             "### Without banks and insurers",
-            "### Without unclassified balance sheets (Yahoo: guessed from its lines)",
+            "### Without unclassified balance sheets (Yahoo: guessed from its current totals)",
         ]
 
     async def test_no_database(self, monkeypatch, capsys):

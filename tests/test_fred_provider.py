@@ -49,6 +49,34 @@ class TestRealAnswer:
         assert observations[-1] == ShortRate("USA", date(2025, 1, 1), Decimal("128.801"))
 
 
+class TestWholeSeries:
+    """The whole answer of FRED, captured on 2026-12-05 (``gnp_deflator.csv``)."""
+
+    def test_every_year_from_1929_to_2025(self):
+        observations = parse_fred_csv(fixture("gnp_deflator.csv"), GNP_DEFLATOR)
+
+        years = [item.period.year for item in observations]
+        assert years == list(range(1929, 2026))
+        assert {item.area for item in observations} == {"USA"}
+        assert all(item.period.month == 1 and item.period.day == 1 for item in observations)
+
+    def test_the_base_years(self):
+        by_year = {
+            item.period.year: item.value
+            for item in parse_fred_csv(fixture("gnp_deflator.csv"), GNP_DEFLATOR)
+        }
+        assert by_year[2017] == Decimal("100.000")  # the base of FRED
+        assert by_year[1968] == Decimal("18.246")  # the base of Ohlson
+        assert by_year[1933] == Decimal("6.500")  # a price level can fall: no check of order
+
+    def test_the_reduced_rows_are_those_of_the_whole_answer(self):
+        whole = {
+            item.period: item for item in parse_fred_csv(fixture("gnp_deflator.csv"), GNP_DEFLATOR)
+        }
+        for item in parse_fred_csv(fixture("gnp_deflator_reduced.csv"), GNP_DEFLATOR):
+            assert whole[item.period] == item
+
+
 class TestAnswersThatCannotBeRead:
     @pytest.mark.parametrize(
         ("text", "message"),

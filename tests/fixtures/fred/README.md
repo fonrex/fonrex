@@ -10,10 +10,8 @@ https://fred.stlouisfed.org/graph/fredgraph.csv?id=A001RD3A086NBEA&cosd=1929-01-
 
 | File | What it shows |
 |---|---|
-| `gnp_deflator_reduced.csv` | Rows of the answer read on 2026-12-05 through a web fetch (not a capture of the raw bytes): the header `observation_date,A001RD3A086NBEA`, the first three years (1929 to 1931), 1968 (the base year of Ohlson's index) and the last three (2023 to 2025). The values are those FRED published that day; the other years are left out |
-
-To be captured again in full from an instance (the raw bytes, line ends kept), then
-the test of the whole series added beside the reduced one:
+| `gnp_deflator.csv` | The whole answer, captured on 2026-12-05 with the command below (raw bytes, `\n` line ends): the header `observation_date,A001RD3A086NBEA` and the 97 years from 1929 to 2025 |
+| `gnp_deflator_reduced.csv` | Seven rows of the same answer, read earlier that day through a web fetch: the first three years (1929 to 1931), 1968 (the base year of Ohlson's index) and the last three (2023 to 2025). A test checks that they are those of the whole answer; the test of `scripts/load_short_rates.py` on PostgreSQL reads them |
 
 ```bash
 curl -s -o tests/fixtures/fred/gnp_deflator.csv \
@@ -24,4 +22,7 @@ What the answer showed:
 
 - the date column is `observation_date` (FRED wrote `DATE` before 2025);
 - a year is dated by its first day; the year 2025 was published on 2026-12-05;
-- 1968 is 18.246, 2025 is 128.801: on a 1968 base, 2025 is about 706.
+- 2017 is 100.000 (the base of FRED), 1968 is 18.246, 2025 is 128.801: on a 1968 base,
+  2025 is about 706;
+- the index fell in 7 years (1930 to 1933 among them): the order of the values is not
+  checked.

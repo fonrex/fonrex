@@ -191,3 +191,17 @@ class TestDeliberateDifferences:
         assert float(score.value) == pytest.approx(
             self.OHLSON_O_SCORE - 0.407 * math.log(1.08), rel=1e-12, abs=0
         )
+
+
+class TestOhlsonOnOhlsonScale:
+    def test_the_deflated_score_is_the_financetoolkit_score_plus_the_index_term(self):
+        """FinanceToolkit takes ln of the nominal total assets; deflated by the GNP
+        price-level index, the size is lower by ln(index) and the score higher by
+        0.407 x ln(index): about 2.7 for the price level of 2024."""
+        index = Decimal("125.496") / Decimal("18.246") * 100
+        score = ohlson(YEARS[0], YEARS[1], Decimal(1), index, 2024)
+        assert float(score.value) == pytest.approx(
+            TestReferenceValues.SCORES["ohlson_o_score"] + 0.407 * math.log(float(index)),
+            rel=1e-12,
+            abs=0,
+        )

@@ -138,6 +138,31 @@ class TestService:
         # No rate stored at the end of 2024: no size, no score.
         assert result.years[1].scores["ohlson"].components["size"].reason.value == "no_fx_rate"
 
+    async def test_ohlson_reads_the_price_level_index_of_the_year_before(self):
+        class Levels:
+            async def series(self, area, start=None, end=None):
+                assert area == "USA"
+                return [
+                    (date(1968, 1, 1), Decimal("18.246")),
+                    (date(2023, 1, 1), Decimal("122.361")),
+                    (date(2024, 1, 1), Decimal("125.496")),
+                ]
+
+        statements = RatiosService(FakeStatements(), FakePrices(), Levels())
+        result = await statements.scores("XYZ", years=2)
+        latest, before = (item.scores["ohlson"] for item in result.years)
+        index_2024 = Decimal("125.496") / Decimal("18.246") * 100
+        assert latest.components["size"].value == (Decimal("114388.1") / index_2024).ln()
+        assert "price-level index of 2024" in latest.notes[0]
+        assert latest.zone in ("likely_bankrupt", "unlikely_bankrupt")
+        assert "price-level index of 2023" in before.notes[0]
+
+    async def test_ohlson_without_store_of_the_index_says_so(self):
+        result = await service().scores("XYZ", years=1)
+        ohlson = result.years[0].scores["ohlson"]
+        assert ohlson.zone is None
+        assert ohlson.notes[1] == "no store of the GNP price-level index"
+
     async def test_a_bank_is_given_no_distress_or_manipulation_score(self):
         result = await service(FakeStatements(financial=True)).scores("JPM", years=1)
         scores = result.years[0].scores

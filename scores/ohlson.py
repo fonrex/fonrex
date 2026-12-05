@@ -14,14 +14,21 @@ As in FinanceToolkit 2.3.4 (``ohlson_model.py``), but for the size term:
 O = -1.32 - 0.407 SIZE + 6.03 TLTA - 1.43 WCTA + 0.0757 CLCA - 1.72 OENEG - 2.37 NITA
 - 1.83 FUTL + 0.285 INTWO - 0.521 CHIN; probability = 1 / (1 + e^-O).
 
-**The size term.** ``ln`` of an amount depends on its currency: in yen it is about 5
-higher than in euros, two points of O-score. Ohlson's coefficients were estimated on US
-companies, in dollars deflated by the US GNP price-level index (1968 = 100). Fonrex
-converts the total assets to US dollars at the rate of the fiscal year end and applies
-no deflator: the scores of two currencies can be compared, and those of a dollar filer
-are those of FinanceToolkit (``ln`` of nominal total assets). Without the deflator the
-scores sit below Ohlson's scale (about 2.6 for the price level of the 2020s, after
-FinanceToolkit's note), so his cut-off of a 0.038 probability does not apply here.
+**The size term.** Ohlson (1980): "SIZE = log(total assets/GNP price-level index). The
+index assumes a base value of 100 for 1968. Total assets are as reported in dollars. The
+index year is as of the year prior to the year of the balance sheet date." Fonrex
+converts the total assets to US dollars at the rate of the fiscal year end (``ln`` of an
+amount depends on its currency: in yen it is about 5 higher than in euros, two points of
+O-score; the coefficients were estimated in dollars, so a local price index would put
+each company on another scale), and divides them by the US GNP price-level index of the
+year before the fiscal year end, rebased on 1968 (``macro/price_levels.py``, FRED). The
+probability is then on Ohlson's scale, and the zone tells it from his cut-off: above a
+0.038 probability, a likely bankruptcy.
+
+Without the index (not loaded yet), the size is the ``ln`` of the total assets in
+dollars, undeflated, as FinanceToolkit takes it for a dollar filer: the scores of two
+currencies still compare, but they sit about 2.7 below Ohlson's scale (0.407 x ln 706
+for the price level of 2025), so the score is given without zone, and the notes say so.
 """
 
 from __future__ import annotations
@@ -46,13 +53,24 @@ WEIGHTS = {
     "intwo": Decimal("0.285"),
     "chin": Decimal("-0.521"),
 }
-SIZE_BASIS = (
+CUT_OFF = Decimal("0.038")  # Ohlson's probability cut-off
+UNDEFLATED_BASIS = (
     "size: ln of total assets in US dollars at the fiscal year end rate, no price-level "
     "deflator; Ohlson's 0.038 cut-off does not apply on this scale"
 )
 
 
-def _size(year: YearInputs, usd_per_unit: Decimal | None) -> Measure:
+def deflated_basis(index_year: int) -> str:
+    return (
+        "size: ln of total assets in US dollars at the fiscal year end rate over the US GNP "
+        f"price-level index of {index_year} (1968 = 100), as Ohlson (1980); "
+        f"above a {CUT_OFF} probability, a likely bankruptcy"
+    )
+
+
+def _size(
+    year: YearInputs, usd_per_unit: Decimal | None, price_level: Decimal | None = None
+) -> Measure:
     o = Operands(INDEX)
     assets = o.line(year, "total_assets")
     if usd_per_unit is None:
@@ -61,6 +79,8 @@ def _size(year: YearInputs, usd_per_unit: Decimal | None) -> Measure:
     if assets is None:
         return o.result(None)
     in_dollars = assets * usd_per_unit
+    if price_level is not None:
+        in_dollars = in_dollars / price_level
     if in_dollars <= 0:
         o.stop(Reason.NON_POSITIVE_AMOUNT)
         return o.result(None)
@@ -73,7 +93,10 @@ def _quotient(year: YearInputs, numerator: str, denominator: str) -> Measure:
 
 
 def components(
-    year: YearInputs, previous: YearInputs | None, usd_per_unit: Decimal | None
+    year: YearInputs,
+    previous: YearInputs | None,
+    usd_per_unit: Decimal | None,
+    price_level: Decimal | None = None,
 ) -> dict[str, Measure]:
     """The nine terms of the O-score of the fiscal year."""
     wcta = Operands(INDEX)
@@ -102,7 +125,7 @@ def components(
     )
 
     return {
-        "size": _size(year, usd_per_unit),
+        "size": _size(year, usd_per_unit, price_level),
         "tlta": _quotient(year, "total_liabilities", "total_assets"),
         "wcta": wcta.result(wcta.divide(working_capital, wcta.line(year, "total_assets"))),
         "clca": _quotient(year, "total_current_liabilities", "total_current_assets"),
@@ -116,11 +139,20 @@ def components(
     }
 
 
-def ohlson(year: YearInputs, previous: YearInputs | None, usd_per_unit: Decimal | None) -> Score:
+def ohlson(
+    year: YearInputs,
+    previous: YearInputs | None,
+    usd_per_unit: Decimal | None,
+    price_level: Decimal | None = None,
+    price_level_year: int | None = None,
+    price_level_note: str | None = None,
+) -> Score:
     """The O-score of the fiscal year and its probability of bankruptcy.
 
     ``usd_per_unit``: US dollars for one unit of the currency of the statements (1 for a
-    dollar filer), ``None`` when no rate is known.
+    dollar filer), ``None`` when no rate is known. ``price_level``: the US GNP
+    price-level index of ``price_level_year`` (the year before the fiscal year end,
+    1968 = 100), ``None`` when it is not stored; ``price_level_note`` says why.
     """
     refused = not_applicable(MODEL, year)
     if refused is not None:
@@ -129,10 +161,24 @@ def ohlson(year: YearInputs, previous: YearInputs | None, usd_per_unit: Decimal 
     def weighted(values: Mapping[str, Decimal]) -> Decimal:
         return CONSTANT + sum((WEIGHTS[key] * values[key] for key in WEIGHTS), ZERO)
 
+    deflated = price_level is not None and price_level_year is not None
+    if deflated:
+        assert price_level_year is not None
+        notes: tuple[str, ...] = (deflated_basis(price_level_year),)
+    else:
+        notes = (UNDEFLATED_BASIS,) + ((price_level_note,) if price_level_note else ())
     score, value = combine(
-        MODEL, components(year, previous, usd_per_unit), weighted, notes=(SIZE_BASIS,)
+        MODEL,
+        components(year, previous, usd_per_unit, price_level if deflated else None),
+        weighted,
+        notes=notes,
     )
     if value is None:
         return score
     probability = ONE / (ONE + (-value).exp())
-    return Score(MODEL, value, None, score.components, probability=probability, notes=(SIZE_BASIS,))
+    zone = None
+    if deflated:
+        zone = "likely_bankrupt" if probability > CUT_OFF else "unlikely_bankrupt"
+    return Score(
+        MODEL, value, None, score.components, zone=zone, probability=probability, notes=notes
+    )

@@ -55,7 +55,7 @@ from macro.fred_service import FREDService
 from macro.fx_rates import EcbExchangeRates
 from macro.long_rates import LongRateRepository
 from macro.risk_free_rates import RiskFreeRateRepository
-from macro.short_rates import OECD_LONG_SERIES, SONIA_SERIES, ShortRates
+from macro.short_rates import GNP_DEFLATOR_SERIES, OECD_LONG_SERIES, SONIA_SERIES, ShortRates
 from macro.treasury_curves import TreasuryCurves
 from monitoring.canary_monitor import CanaryMonitor
 from monitoring.validation_layer import ValidationLayer
@@ -642,6 +642,7 @@ async def startup_event(application: FastAPI):
             state.ratios_service = RatiosService(
                 StatementYears(session_factory, state.sec_statements, state.esef_statements),
                 FiscalYearPrices(session_factory, EcbExchangeRates(session_factory)),
+                ShortRates(session_factory, None, series=GNP_DEFLATOR_SERIES),
             )
             logger.info("🧮 Ratios and scores started")
         else:

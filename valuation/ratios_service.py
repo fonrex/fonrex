@@ -12,9 +12,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import Protocol
 
 from financials.statement_years import StatementYear, previous_of
 from financials.statement_years_reader import StatementYears, StoredStatements
+from macro.price_levels import PriceLevel, rebased_index
 from ratios.engine import Family, measure_ratios
 from ratios.inputs import ONE, MarketInputs
 from ratios.market import FX_DAYS, last_on_or_before
@@ -27,6 +29,17 @@ from valuation.fiscal_year_prices import FiscalYearPrices, Listing
 
 DEFAULT_YEARS = 5
 USD = "USD"
+# Ohlson (1980): "the index year is as of the year prior to the year of the balance sheet
+# date".
+PRICE_LEVEL_LAG_YEARS = 1
+
+
+class PriceLevelsPort(Protocol):
+    """The stored US GNP price-level index (``ShortRates`` of ``GNP_DEFLATOR_SERIES``)."""
+
+    async def series(
+        self, area: str, start: date | None = None, end: date | None = None
+    ) -> list[tuple[date, Decimal]]: ...
 
 
 class RatiosError(Exception):
@@ -77,9 +90,15 @@ class ScoresResult:
 class RatiosService:
     """Measures the ratios and scores of a listing from what the database holds."""
 
-    def __init__(self, statements: StatementYears, prices: FiscalYearPrices) -> None:
+    def __init__(
+        self,
+        statements: StatementYears,
+        prices: FiscalYearPrices,
+        price_levels: PriceLevelsPort | None = None,
+    ) -> None:
         self.statements = statements
         self.prices = prices
+        self.price_levels = price_levels
 
     async def _read(
         self,
@@ -145,6 +164,12 @@ class RatiosService:
         day = last_on_or_before(rates, year.period_end, FX_DAYS)
         return rates[day] if day is not None else None
 
+    def _price_level(self, levels: list[tuple[date, Decimal]], year: StatementYear) -> PriceLevel:
+        """The index of the year before the fiscal year end, on the 1968 base."""
+        if self.price_levels is None:
+            return PriceLevel(None, None, "no store of the GNP price-level index")
+        return rebased_index(levels, year.period_end.year - PRICE_LEVEL_LAG_YEARS)
+
     async def scores(
         self,
         ticker: str,
@@ -155,9 +180,11 @@ class RatiosService:
     ) -> ScoresResult:
         read = await self._read(ticker, years, currency, exchange, isin)
         financial = read.stored.financial_company
+        levels = await self.price_levels.series("USA") if self.price_levels else []
         measured = []
         for position, year in enumerate(read.years):
             previous = previous_of(read.stored.years, position)
+            level = self._price_level(levels, year)
             before_previous = previous_of(read.stored.years, position + 1) if previous else None
             current = year.inputs(financial_company=financial)
             earlier = previous.inputs(financial_company=financial) if previous else None
@@ -173,7 +200,14 @@ class RatiosService:
                         "altman_z_double_prime": z[Z_DOUBLE_PRIME],
                         "altman_z_original": z[Z_ORIGINAL],
                         "beneish": beneish(current, earlier),
-                        "ohlson": ohlson(current, earlier, await self._dollars_per_unit(year)),
+                        "ohlson": ohlson(
+                            current,
+                            earlier,
+                            await self._dollars_per_unit(year),
+                            level.index,
+                            level.year,
+                            level.reason,
+                        ),
                     },
                 )
             )

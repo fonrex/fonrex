@@ -289,3 +289,53 @@ def test_ohlson_does_not_apply_to_an_unclassified_balance_sheet():
     assert ohlson(year(classified=False, **O_N), None, Decimal(1)).reason is (
         Reason.UNCLASSIFIED_BALANCE_SHEET
     )
+
+
+def test_ohlson_deflated_by_the_price_level_index_is_on_ohlson_scale():
+    """Ohlson (1980): total assets in dollars over the GNP price-level index, 1968 = 100."""
+    index = Decimal("125.496") / Decimal("18.246") * 100  # 2024, about 688
+    score = ohlson(year(**O_N), year(N1, net_income=-20), Decimal(1), index, 2024)
+    assert score.components["size"].value == (Decimal(1000) / index).ln()
+    assert score.value == _o_score((Decimal(1000) / index).ln())
+    assert score.zone == (
+        "likely_bankrupt" if score.probability > Decimal("0.038") else "unlikely_bankrupt"
+    )
+    assert score.notes == (
+        "size: ln of total assets in US dollars at the fiscal year end rate over the US GNP "
+        "price-level index of 2024 (1968 = 100), as Ohlson (1980); above a 0.038 "
+        "probability, a likely bankruptcy",
+    )
+
+
+def test_ohlson_zones_on_both_sides_of_the_cut_off():
+    big = dict(
+        O_N,
+        total_assets=10**9,
+        total_liabilities=6 * 10**8,
+        total_current_assets=4 * 10**8,
+        total_current_liabilities=2 * 10**8,
+        net_income=5 * 10**7,
+        operating_cashflow=8 * 10**7,
+    )
+    healthy = ohlson(year(**big), year(N1, net_income=4 * 10**7), Decimal(1), Decimal(700), 2024)
+    assert (healthy.zone, healthy.probability < Decimal("0.038")) == ("unlikely_bankrupt", True)
+    weak = dict(O_N, total_liabilities=1100, net_income=-80, operating_cashflow=-10)
+    failing = ohlson(year(**weak), year(N1, net_income=-30), Decimal(1), Decimal(700), 2024)
+    assert (failing.zone, failing.probability > Decimal("0.038")) == ("likely_bankrupt", True)
+
+
+def test_ohlson_without_the_index_has_no_zone_and_says_why():
+    score = ohlson(
+        year(**O_N),
+        year(N1, net_income=-20),
+        Decimal(1),
+        None,
+        None,
+        "no GNP price-level index for 2024 nor the 1 year(s) before",
+    )
+    assert score.zone is None
+    assert score.notes == (
+        "size: ln of total assets in US dollars at the fiscal year end rate, no price-level "
+        "deflator; Ohlson's 0.038 cut-off does not apply on this scale",
+        "no GNP price-level index for 2024 nor the 1 year(s) before",
+    )

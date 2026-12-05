@@ -510,6 +510,99 @@ function FONREX_RISK(ticker, metric, years) {
   }
 }
 
+// The families of /ratios/{ticker}, where FONREX_RATIO looks for a ratio.
+const FONREX_RATIO_FAMILIES = ['profitability', 'liquidity', 'efficiency', 'solvency', 'valuation'];
+// The scores of FONREX_SCORE and the field of the answer of /scores/{ticker} each reads.
+const FONREX_SCORE_FIELDS = {
+  piotroski: 'piotroski',
+  altman: 'altman_z_double_prime',
+  altman_original: 'altman_z_original',
+  beneish: 'beneish',
+  ohlson: 'ohlson',
+};
+
+/** The fiscal year of an answer of /ratios or /scores: the latest, or the one ending in `year`. */
+function fonrexFiscalYear_(data, year) {
+  const years = data.years || [];
+  if (!year) return years[0];
+  const wanted = String(Math.round(Number(year)));
+  return years.find((item) => String(item.period_end).slice(0, 4) === wanted);
+}
+
+/**
+ * =FONREX_RATIO("AIR.PA", "roe", 2025) — Returns one financial ratio of a ticker
+ * for a fiscal year, computed in your instance from its stored statements.
+ *
+ * Ratios (margins, returns, yields) are fractions (0.2 = 20 %); turnovers and
+ * coverages are multiples; dso, dio, dpo and cash_conversion_cycle are days.
+ * A ratio that cannot be measured says why.
+ *
+ * @param {string} ticker The stock symbol (e.g. AIR.PA, AAPL)
+ * @param {string} ratio  e.g. gross_margin, net_margin, roe, roic, current_ratio, dso, debt_to_equity, pe, ev_ebitda
+ * @param {number} year   Year the fiscal year ends in (default: the latest stored)
+ * @return {number|string} The ratio or a message
+ * @customfunction
+ */
+function FONREX_RATIO(ticker, ratio, year) {
+  const apiKey = PropertiesService.getUserProperties().getProperty('FONREX_API_KEY');
+  if (!apiKey) return 'Configure API key first';
+  const name = String(ratio || '').trim().toLowerCase();
+  if (!name) return 'Name a ratio (e.g. roe)';
+  try {
+    const data = fetchFonrexEndpoint(
+      `/ratios/${encodeURIComponent(ticker)}?years=${year ? 10 : 1}`, apiKey
+    );
+    const fiscal = fonrexFiscalYear_(data, year);
+    if (!fiscal) return 'N/A: no fiscal year ending in ' + year;
+    for (const family of FONREX_RATIO_FAMILIES) {
+      const measure = (fiscal[family] || {})[name];
+      if (measure) {
+        if (measure.value !== null && measure.value !== undefined) return measure.value;
+        return 'N/A: ' + (measure.reason || 'not measured');
+      }
+    }
+    return 'Unknown ratio: ' + name;
+  } catch (e) {
+    return 'Error: ' + e.message;
+  }
+}
+
+/**
+ * =FONREX_SCORE("AIR.PA", "piotroski", 2025) — Returns one quality or distress
+ * score of a ticker for a fiscal year, computed in your instance.
+ *
+ * altman is the Z'' score (for every non-financial company), altman_original
+ * the 1968 Z score (on the market value). A score that cannot be measured says
+ * why (a missing component, a bank or an insurer).
+ *
+ * @param {string} ticker The stock symbol (e.g. AIR.PA, AAPL)
+ * @param {string} score  piotroski (default), altman, altman_original, beneish or ohlson
+ * @param {number} year   Year the fiscal year ends in (default: the latest stored)
+ * @return {number|string} The score or a message
+ * @customfunction
+ */
+function FONREX_SCORE(ticker, score, year) {
+  const apiKey = PropertiesService.getUserProperties().getProperty('FONREX_API_KEY');
+  if (!apiKey) return 'Configure API key first';
+  const name = String(score || 'piotroski').trim().toLowerCase();
+  const field = FONREX_SCORE_FIELDS[name];
+  if (!field) {
+    return 'Unknown score: use ' + Object.keys(FONREX_SCORE_FIELDS).join(', ');
+  }
+  try {
+    const data = fetchFonrexEndpoint(
+      `/scores/${encodeURIComponent(ticker)}?years=${year ? 10 : 1}`, apiKey
+    );
+    const fiscal = fonrexFiscalYear_(data, year);
+    if (!fiscal) return 'N/A: no fiscal year ending in ' + year;
+    const result = fiscal[field] || {};
+    if (result.value !== null && result.value !== undefined) return result.value;
+    return 'N/A: ' + (result.reason || 'not measured');
+  } catch (e) {
+    return 'Error: ' + e.message;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 6. UTILITIES
 // ---------------------------------------------------------------------------

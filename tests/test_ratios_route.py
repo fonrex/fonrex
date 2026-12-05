@@ -315,3 +315,22 @@ class TestScoresRoute:
     def test_without_service(self, client):
         app.state.ratios_service = None
         assert client.get("/scores/XYZ").status_code == 503
+
+
+class TestOpenBB:
+    def test_the_ratios_widget_shares_the_answer_of_the_route(self, client):
+        rows = client.get("/openbb/ratios/XYZ?years=2").json()
+        roe = next(row for row in rows if row["Ratio"] == "roe")
+        assert roe["2025-12-31"] == "20.00%"
+        assert list(app.state.redis_client.entries) == ["ratios:XYZ:2y:::"]
+
+    def test_the_scores_widget(self, client):
+        rows = client.get("/openbb/scores/XYZ?years=1").json()
+        assert rows[0]["Score"] == "Piotroski F-score"
+        assert rows[0]["2025-12-31"] == 8
+        assert list(app.state.redis_client.entries) == ["scores:XYZ:1y:::"]
+
+    def test_the_widgets_without_service(self, client):
+        app.state.ratios_service = None
+        assert client.get("/openbb/ratios/XYZ").status_code == 503
+        assert client.get("/openbb/scores/XYZ").status_code == 503

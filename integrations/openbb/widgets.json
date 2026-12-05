@@ -787,6 +787,66 @@
       }
     ]
   },
+  "fonrex_ratios": {
+    "name": "Fonrex Ratios",
+    "description": "Financial ratios of a listing by fiscal year: margins, ROA, ROE, ROIC, liquidity, turnovers and days, solvency, and valuation at the share price of each year end, from the SEC or ESEF filing first then Yahoo; why a ratio is empty, and its derived lines or mixed sources",
+    "category": "Fundamentals",
+    "type": "table",
+    "endpoint": "openbb/ratios/{ticker}",
+    "gridData": {
+      "w": 12,
+      "h": 12
+    },
+    "source": [
+      "Fonrex"
+    ],
+    "params": [
+      {
+        "paramName": "ticker",
+        "value": "AAPL",
+        "label": "Ticker",
+        "type": "text",
+        "description": "Ticker of a listing whose statements are stored (e.g. AAPL, AIR.PA)"
+      },
+      {
+        "paramName": "years",
+        "value": "5",
+        "label": "Years",
+        "type": "text",
+        "description": "Fiscal years given, most recent first (1 to 10)"
+      }
+    ]
+  },
+  "fonrex_scores": {
+    "name": "Fonrex Scores",
+    "description": "Quality and distress scores of a listing by fiscal year: Piotroski F-score, Altman Z'' and original Z, Beneish M-score and Ohlson O-score with their components, zones or probability, and why a score is empty",
+    "category": "Fundamentals",
+    "type": "table",
+    "endpoint": "openbb/scores/{ticker}",
+    "gridData": {
+      "w": 24,
+      "h": 14
+    },
+    "source": [
+      "Fonrex"
+    ],
+    "params": [
+      {
+        "paramName": "ticker",
+        "value": "AAPL",
+        "label": "Ticker",
+        "type": "text",
+        "description": "Ticker of a listing whose statements are stored (e.g. AAPL, AIR.PA)"
+      },
+      {
+        "paramName": "years",
+        "value": "5",
+        "label": "Years",
+        "type": "text",
+        "description": "Fiscal years given, most recent first (1 to 10)"
+      }
+    ]
+  },
   "fonrex_factor_exposure": {
     "name": "Fonrex Factor Exposure",
     "description": "Exposure of a listing to the Fama/French factors (Kenneth French Data Library): alpha, betas with t-stats, R², on returns in US dollars",

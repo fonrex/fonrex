@@ -14,8 +14,12 @@
       "total_assets": 359241000000, "total_liabilities": 285508000000, "total_equity": 73733000000,
       "cash_and_equivalents": 35934000000, "long_term_debt": 78328000000,
       "operating_cashflow": 111482000000, "capex": 12715000000,
-      "dividends_paid": 15421000000, "stock_repurchases": 90711000000
+      "dividends_paid": 15421000000, "stock_repurchases": 90711000000,
+      "total_current_assets": 147957000000, "total_current_liabilities": 165631000000,
+      "ppe_net": 49834000000, "accounts_payable": 69860000000,
+      "income_before_tax": 132729000000, "accounts_receivable": 39777000000
     },
+    "classified_balance_sheet": true,
     "revenue_concept": "RevenueFromContractWithCustomerExcludingAssessedTax",
     "left_out": "the 10-Q facts: quarters (about 90 days) and nine months (about 270 days)"
   },
@@ -25,9 +29,12 @@
       "revenue": 182447000000, "net_income": 57048000000, "eps_diluted": 20.02,
       "total_assets": 4424900000000, "total_equity": 362438000000,
       "operating_cashflow": -147782000000,
-      "operating_income": null, "capex": null
+      "operating_income": null, "capex": null,
+      "total_current_assets": null, "total_current_liabilities": null,
+      "income_before_tax": 72595000000, "long_term_debt": 435206000000
     },
-    "note": "a bank publishes no operating income nor capex: the figures stay null, not zero"
+    "classified_balance_sheet": false,
+    "note": "a bank publishes no operating income nor capex, and no current assets nor liabilities: the figures stay null, not zero; its long-term debt is the only total it tags, with the leases and the current maturities"
   },
   "companyfacts_sap.json": {
     "currency": "EUR",
@@ -35,12 +42,18 @@
       "revenue": 36800000000, "gross_profit": 26814000000, "operating_income": 9617000000,
       "net_income": 7161000000, "eps_diluted": 6.1, "total_assets": 70362000000,
       "total_equity": 44586000000, "cash_and_equivalents": 8220000000,
-      "operating_cashflow": 9156000000, "capex": 739000000, "dividends_paid": 2743000000
+      "operating_cashflow": 9156000000, "capex": 739000000, "dividends_paid": 2743000000,
+      "total_current_assets": 20256000000, "total_current_liabilities": 17416000000,
+      "ppe_net": 4497000000, "accounts_payable": 2431000000,
+      "income_before_tax": 10270000000, "accounts_receivable": 5790000000,
+      "depreciation_amortization": 1311000000
     },
     "2024-12-31": {
       "total_assets": 74237000000, "total_liabilities": 28431000000,
       "total_equity": 45438000000, "operating_cashflow": 5207000000
     },
+    "classified_balance_sheet": true,
+    "note_lines": "ppe_net with the right-of-use assets, the only total SAP tags; the trade receivables (5790000000) before the trade and other receivables (6675000000)",
     "note": "2024 restated in the 20-F filed on 2026-02-26 (total assets 74122000000 -> 74237000000): the latest filing wins"
   },
   "companyfacts_nvs.json": {
@@ -48,8 +61,12 @@
     "2025-12-31": {
       "revenue": 54532000000, "operating_income": 17644000000, "net_income": 13984000000,
       "eps_diluted": 7.15, "total_assets": 110949000000, "capex": 1548000000,
-      "dividends_paid": 7818000000
+      "dividends_paid": 7818000000,
+      "total_current_assets": 30460000000, "total_current_liabilities": 27278000000,
+      "ppe_net": 10782000000, "income_before_tax": 16352000000,
+      "accounts_receivable": 8937000000
     },
+    "classified_balance_sheet": true,
     "revenue_concept": "RevenueFromSaleOfGoods",
     "note": "Novartis does not publish ifrs-full:Revenue"
   },

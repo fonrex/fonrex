@@ -24,6 +24,14 @@ How they were reduced, nothing else changed (key order, numbers and text are as 
 The full answers are large: 3.8 MB for Apple, 4.9 MB for Microsoft, 8 MB for
 JPMorgan. `expected.json` gives what a reading must find.
 
-The concepts added later to the mapping (the lines of the ratios, migration 030) are
-not in these files: `tests/test_xbrl_mapping.py` tests them on answers of one fact per
-concept, until the files are captured again with them.
+The concepts added to the mapping since (the lines of the ratios of migration 030, the
+totals that tell how a balance sheet is presented, the wider IFRS and US GAAP concepts)
+were added on 2026-12-05 from new answers of the same four requests, reduced by the
+same rules and keeping only the facts filed up to 2026-10-16, so that no figure tested
+before changes. The concepts captured on 2026-10-16 are kept as they were: since then,
+the SEC moved the `frame` attribute of the facts that Apple's 10-K of 2026 repeats to
+that filing, left out here, so the concepts added later have no `frame` on those facts.
+A concept is added only where the company tags it: Novartis tags its payables to suppliers
+without "current" (`TradeAndOtherPayablesToTradeSuppliers`, not read), so its accounts
+payable stay `null`; SAP tags no property, plant and equipment without the right-of-use
+assets.

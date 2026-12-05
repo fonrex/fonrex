@@ -1683,7 +1683,7 @@ class TestSecStatementsOnPostgres:
             "SAP SE",
             date(2026, 2, 26),
         )
-        assert first.facts == 26  # 13 concepts, two fiscal years, latest filing each
+        assert first.facts == 76  # 38 concepts, two fiscal years, latest filing each
         assert (await service.refresh(1)).status == "fresh"
         provider.company_facts.assert_awaited_once_with("0001000184")
 

@@ -267,8 +267,8 @@ def us_gaap_answer(**facts: tuple[str | None, int]) -> dict:
 class TestLinesOfTheRatios:
     """The lines added for the ratios and scores (issue #70, phase 3), US GAAP side.
 
-    The reduced answers of ``tests/fixtures/sec/`` hold only the concepts read before;
-    these answers carry one fact per concept.
+    Their figures on the real answers are in ``expected.json``; these answers carry one
+    fact per concept, to test the order of the concepts of a line.
     """
 
     YEAR = "2025-01-01"
@@ -427,6 +427,11 @@ class TestBalancePresentation:
         year = self.year(Assets=(None, 5000), AssetsNoncurrent=(None, 3000))
         assert year.classified_balance_sheet is True
         assert year.value("total_current_assets") is None  # not published, never computed
+
+    @pytest.mark.parametrize("name", list(COMPANIES))
+    def test_the_presentation_of_the_real_answers(self, name):
+        latest = next(iter(years(name).values()))
+        assert latest.classified_balance_sheet is EXPECTED[name]["classified_balance_sheet"]
 
     def test_total_assets_without_any_current_total(self):
         assert self.year(Assets=(None, 5000)).classified_balance_sheet is False

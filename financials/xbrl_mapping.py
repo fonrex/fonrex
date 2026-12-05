@@ -192,11 +192,14 @@ COLUMNS: tuple[Column, ...] = (
     ),
     # The receivables from customers first (days sales outstanding), as for the
     # payables: TotalEnergies, Novo Nordisk and Airbus tag only them. The wider
-    # trade and other receivables (Pernod Ricard) only without them.
+    # trade and other receivables (Pernod Ricard) only without them. US GAAP: the
+    # same receivables tagged without "current" (equal to the current ones for two
+    # listed filers in three that tag both), then the receivables with the other
+    # current receivables; never the loans and notes (a lender's book).
     _column(
         "accounts_receivable",
         "balance",
-        ("AccountsReceivableNetCurrent",),
+        ("AccountsReceivableNetCurrent", "AccountsReceivableNet", "ReceivablesNetCurrent"),
         ("CurrentTradeReceivables", "TradeAndOtherCurrentReceivables"),
     ),
     _column("inventory", "balance", ("InventoryNet",), ("Inventories",)),
@@ -207,10 +210,18 @@ COLUMNS: tuple[Column, ...] = (
         ("IntangibleAssetsNetExcludingGoodwill",),
         ("IntangibleAssetsOtherThanGoodwill",),
     ),
+    # Without the debt alone, the debt with the finance leases, as for the net PPE:
+    # between 0.91 and 1.16 times the debt alone for eight listed filers in ten that
+    # tag both.
     _column(
         "long_term_debt",
         "balance",
-        ("LongTermDebtNoncurrent", "LongTermDebt"),
+        (
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+        ),
         ("LongtermBorrowings",),
     ),
     _column(
@@ -253,11 +264,13 @@ COLUMNS: tuple[Column, ...] = (
         ("PropertyPlantAndEquipment", "PropertyPlantAndEquipmentIncludingRightofuseAssets"),
     ),
     # The payables to the suppliers first (days payable); the wider trade and other
-    # payables only without them. US GAAP: never the accrued liabilities added.
+    # payables only without them. US GAAP: the trade payables when the payables are
+    # not tagged; never the accrued liabilities added (2.5 to 2.7 times the payables at
+    # the median of the listed filers that tag both).
     _column(
         "accounts_payable",
         "balance",
-        ("AccountsPayableCurrent",),
+        ("AccountsPayableCurrent", "AccountsPayableTradeCurrent"),
         ("TradeAndOtherCurrentPayablesToTradeSuppliers", "TradeAndOtherCurrentPayables"),
     ),
     # Cash flow statement
@@ -298,10 +311,12 @@ COLUMNS: tuple[Column, ...] = (
             "DividendsPaidClassifiedAsFinancingActivities",
         ),
     ),
+    # Without the common shares alone, the repurchases of any equity (preferred
+    # shares included): the same amount for most filers that tag both.
     _column(
         "stock_repurchases",
         "cashflow",
-        ("PaymentsForRepurchaseOfCommonStock",),
+        ("PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"),
         ("PaymentsToAcquireOrRedeemEntitysShares",),
     ),
     _column(

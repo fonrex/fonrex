@@ -1,7 +1,7 @@
 """FinanceToolkit fed from a Fonrex instance, through its HTTP API.
 
 A notebook is not on the server: it reads the API of the instance with a read-only key,
-never its database. This file needs pandas only, and runs outside the API image (it is
+never its database, and calls only routes that write nothing. This file needs pandas only, and runs outside the API image (it is
 left out by ``.dockerignore``): copy it next to the notebook, or import it from a clone.
 FinanceToolkit is not a dependency of Fonrex; install it where the notebook runs. The
 caller passes the HTTP client of the instance (an ``httpx`` client with the key in its
@@ -13,8 +13,11 @@ What it reads:
   (the SEC or ESEF filing first, then Yahoo for the same year and currency), payments as
   positive amounts. They are written under FinanceToolkit's normalized names
   (``LINE_NAMES``), so that no ``format_location`` is needed.
-* ``GET /eod/{ticker}?period=max``: the daily closes of the listing (``/eod`` ingests a
-  listing it holds nothing of).
+* ``GET /ticker/{symbol}/history``: the daily prices stored for the listing. This route
+  only reads, unlike ``GET /eod``, which ingests a listing it holds nothing of and so
+  writes to the database and asks a provider, even with a read-only key. Prices not
+  stored yet are ingested beforehand with ``POST /historical/ingest`` and a full-access
+  key.
 
 A ticker the instance holds no statements of is left out of the inputs; one it holds no
 prices of gets empty prices (NaN), since FinanceToolkit computes the market ratios of no
@@ -129,6 +132,16 @@ ASSUMED_ZERO: tuple[str, ...] = ("Preferred Stock", "Minority Interest")
 OUTFLOWS = frozenset({"capex", "dividends_paid", "stock_repurchases"})
 
 PRICE_FIELDS = ("Open", "High", "Low", "Close", "Adj Close")
+
+#: The columns of FinanceToolkit's prices, each from a field of a stored bar.
+HISTORY_COLUMNS = {
+    "Open": "open",
+    "High": "high",
+    "Low": "low",
+    "Close": "close",
+    "Adj Close": "adj_close",
+    "Volume": "volume",
+}
 
 
 class JsonClient(Protocol):
@@ -258,15 +271,30 @@ def statement_frames(
 def price_frame(
     ticker: str, answer: Mapping[str, Any], statements_currency: str | None = None
 ) -> tuple[pd.DataFrame, list[str]]:
-    """The daily prices of one ticker from its ``GET /eod`` answer, in the major unit of
-    the listing's currency; and what the reader must know."""
+    """The daily prices of one ticker from its ``GET /ticker/{symbol}/history`` answer, in
+    the major unit of the listing's currency; and what the reader must know.
+
+    A price not stored stays NaN, never 0; an adjusted close not stored is the close."""
     warnings: list[str] = []
-    frame = pd.DataFrame(answer["data"])
-    if frame.empty:
-        return frame, [f"{ticker}: no daily prices stored"]
-    frame["Date"] = pd.to_datetime(frame["Date"])
-    frame = frame.set_index("Date").sort_index()
-    frame = frame[[*PRICE_FIELDS, "Volume"]].astype("float64")
+    bars = pd.DataFrame(answer["data"])
+    if bars.empty:
+        return bars, [
+            f"{ticker}: no daily prices stored: ingest them with POST /historical/ingest "
+            "and a full-access key"
+        ]
+    # A bar is stored at midnight UTC of its session date: that date is the day.
+    days = (
+        pd.to_datetime(bars["time"], utc=True, format="ISO8601").dt.tz_localize(None).dt.normalize()
+    )
+    frame = pd.DataFrame(
+        {
+            field: pd.to_numeric(bars.get(column), errors="coerce")
+            for field, column in HISTORY_COLUMNS.items()
+        }
+    ).astype("float64")
+    frame["Adj Close"] = frame["Adj Close"].fillna(frame["Close"])
+    frame.index = pd.DatetimeIndex(days, name="Date")
+    frame = frame.sort_index()
     listing = answer.get("listing") or {}
     currency = (listing.get("currency") or "").strip()
     code = "GBX" if currency == "GBp" else currency.upper()
@@ -311,8 +339,8 @@ def toolkit_inputs(
     prices: Mapping[str, Mapping[str, Any]],
     warnings: Iterable[str] = (),
 ) -> ToolkitInputs:
-    """The inputs of ``Toolkit`` from the ``GET /statements`` and ``GET /eod`` answers of
-    each ticker; ``warnings`` are put first in those of the inputs.
+    """The inputs of ``Toolkit`` from the ``GET /statements`` and
+    ``GET /ticker/{symbol}/history`` answers of each ticker; ``warnings`` are put first in those of the inputs.
 
     A ticker without prices gets empty ones (NaN): FinanceToolkit would compute the market
     ratios of no ticker if one were missing, and would download the prices of every ticker
@@ -348,8 +376,7 @@ def toolkit_inputs(
             )
         notes_of_inputs.append(
             f"{', '.join(missing)}: prices left empty, so that FinanceToolkit downloads none: "
-            "no market ratio for "
-            + ("it" if len(missing) == 1 else "them")
+            "no market ratio for " + ("it" if len(missing) == 1 else "them")
         )
     historical = (
         pd.concat(histories, axis=1, sort=True).swaplevel(0, 1, axis=1).sort_index(axis=1)
@@ -407,7 +434,7 @@ def fetch_inputs(
         path = quote(ticker, safe="")
         for url, params, answers, what in (
             (f"/statements/{path}", {"years": years, **chosen}, statements, "statements"),
-            (f"/eod/{path}", {"period": "max", **chosen}, prices, "daily prices"),
+            (f"/ticker/{path}/history", {"interval": "1D", **chosen}, prices, "daily prices"),
         ):
             answer, reason = _json(client, url, params)
             if answer is None:

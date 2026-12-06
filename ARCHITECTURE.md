@@ -251,7 +251,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `scripts/seed_database.py` | Imports the default catalogue, then optionally enriches it and ingests daily prices (`make db-seed`). |
 | `scripts/check_coverage_distribution.py` | Coverage floor of each module, checked by `make ci`, and the coverage summary published by the CI. |
 | `scripts/example_realtime_client.py` | Example client of the realtime REST and WebSocket routes. |
-| `integrations/financetoolkit/fonrex_financetoolkit.py` | Client side, left out of the API image: the inputs of FinanceToolkit's `Toolkit` from `GET /statements/{ticker}` and `GET /eod/{ticker}` of an instance, read with a client the caller passes (pandas only). |
+| `integrations/financetoolkit/fonrex_financetoolkit.py` | Client side, left out of the API image: the inputs of FinanceToolkit's `Toolkit` from `GET /statements/{ticker}` and `GET /ticker/{symbol}/history` of an instance (routes that write nothing), read with a client the caller passes (pandas only). |
 | `fonrex-sheets-connector/Code.gs` | Google Apps Script of the spreadsheet template: reads fundamentals, DCF and indicators from the user's instance. |
 | `financials/provider_runner.py` | Parallel orchestration of fundamental providers with mappings, timeouts, `raw_providers`, and optional injection of `ValidationLayer` for real-time outlier filtering. |
 | `financials/enrichment/adapters.py` | Concrete yfinance adapters and ticker normalization injected into use cases by the HTTP router. |

@@ -6,10 +6,9 @@ levels, field and ticker, for the prices), and the statements are read from the 
 ``GET /statements/{ticker}`` route on the fixed statements of the reference values.
 """
 
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
-import httpx
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -62,19 +61,22 @@ def statements_answer(**extra):
     return answer
 
 
-def eod_answer(currency="USD"):
+def history_answer(currency="USD"):
+    """A ``GET /ticker/{symbol}/history`` answer: bars at midnight UTC, most recent first."""
     return {
         "ticker": "ACME",
         "listing": {"ticker": "ACME", "currency": currency},
+        "interval": "1D",
+        "count": 2,
         "data": [
             {
-                "Date": day,
-                "Open": price,
-                "High": price,
-                "Low": price,
-                "Close": price,
-                "Adj Close": price,
-                "Volume": 10,
+                "time": f"{day}T00:00:00Z",
+                "open": price,
+                "high": price,
+                "low": price,
+                "close": price,
+                "adj_close": price,
+                "volume": 10,
             }
             for day, price in (("2025-09-26", 150.0), ("2025-09-25", 148.0))
         ],
@@ -166,29 +168,47 @@ class TestStatements:
 
 class TestPrices:
     def test_daily_prices_oldest_first(self):
-        frame, warnings = ft.price_frame("ACME", eod_answer(), "USD")
+        frame, warnings = ft.price_frame("ACME", history_answer(), "USD")
         assert list(frame.index) == [pd.Timestamp("2025-09-25"), pd.Timestamp("2025-09-26")]
         assert list(frame.columns) == ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
         assert warnings == []
 
     @pytest.mark.parametrize("currency", ["GBp", "GBX"])
     def test_pence_are_divided_into_pounds(self, currency):
-        frame, warnings = ft.price_frame("ACME", eod_answer(currency), "GBP")
+        frame, warnings = ft.price_frame("ACME", history_answer(currency), "GBP")
         assert frame["Adj Close"].iloc[-1] == 1.5
         assert frame["Volume"].iloc[-1] == 10
         assert warnings == ["ACME: prices in GBX divided by 100 into GBP"]
 
     def test_prices_and_statements_in_two_currencies_are_said(self):
-        _, warnings = ft.price_frame("ACME", eod_answer("USD"), "EUR")
+        _, warnings = ft.price_frame("ACME", history_answer("USD"), "EUR")
         assert warnings == [
             "ACME: prices in USD, statements in EUR: the valuation ratios of "
             "FinanceToolkit would mix both currencies"
         ]
 
+    def test_the_day_is_the_session_date_with_or_without_a_zone(self):
+        answer = history_answer()
+        answer["data"][0]["time"] = "2025-09-26T00:00:00"
+        frame, _ = ft.price_frame("ACME", answer, "USD")
+        assert list(frame.index) == [pd.Timestamp("2025-09-25"), pd.Timestamp("2025-09-26")]
+
+    def test_a_price_not_stored_is_nan_never_zero(self):
+        answer = history_answer()
+        answer["data"][0].update(open=None, high=None, low=None, adj_close=None)
+        frame, _ = ft.price_frame("ACME", answer, "USD")
+        latest = frame.loc[pd.Timestamp("2025-09-26")]
+        assert latest[["Open", "High", "Low"]].isna().all()
+        # An adjusted close not stored is the close, as /eod gives it.
+        assert latest["Adj Close"] == latest["Close"] == 150.0
+
     def test_no_prices(self):
         frame, warnings = ft.price_frame("ACME", {"data": []})
         assert frame.empty
-        assert warnings == ["ACME: no daily prices stored"]
+        assert warnings == [
+            "ACME: no daily prices stored: ingest them with POST /historical/ingest "
+            "and a full-access key"
+        ]
 
     def test_the_minor_units_are_those_of_fonrex(self):
         assert {
@@ -200,7 +220,7 @@ class TestToolkitInputs:
     def test_the_format_toolkit_takes(self):
         inputs = ft.toolkit_inputs(
             {"ACME": statements_answer(), "OTHER": statements_answer()},
-            {"ACME": eod_answer(), "OTHER": eod_answer()},
+            {"ACME": history_answer(), "OTHER": history_answer()},
         )
         assert inputs.tickers == ["ACME", "OTHER"]
         for frame in (inputs.balance, inputs.income, inputs.cash):
@@ -212,7 +232,7 @@ class TestToolkitInputs:
         assert inputs.start_date == "2023-09-29"
 
     def test_the_arguments_set_up_no_download(self):
-        inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {"ACME": eod_answer()})
+        inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {"ACME": history_answer()})
         kwargs = inputs.toolkit_kwargs()
         assert (kwargs["api_key"], kwargs["use_cached_data"], kwargs["benchmark_ticker"]) == (
             "",
@@ -225,13 +245,11 @@ class TestToolkitInputs:
     def test_a_ticker_without_prices_gets_empty_ones(self):
         # FinanceToolkit computes the market ratios of no ticker when one is missing.
         inputs = ft.toolkit_inputs(
-            {"ACME": statements_answer(), "OTHER": statements_answer()}, {"ACME": eod_answer()}
+            {"ACME": statements_answer(), "OTHER": statements_answer()}, {"ACME": history_answer()}
         )
         assert inputs.historical[("Close", "ACME")].iloc[-1] == 150.0
         assert inputs.historical[("Close", "OTHER")].isna().all()
-        assert list(inputs.historical.index) == list(
-            inputs.historical[("Close", "ACME")].index
-        )
+        assert list(inputs.historical.index) == list(inputs.historical[("Close", "ACME")].index)
         assert "OTHER: no daily prices read" in inputs.warnings
         assert (
             "OTHER: prices left empty, so that FinanceToolkit downloads none: "
@@ -253,36 +271,62 @@ class TestToolkitInputs:
             ft.toolkit_inputs({}, {})
 
 
-class InstanceClient:
-    """The instance: ``/statements`` answered by the real route, ``/eod`` canned."""
+class FakeQuery:
+    """The stored bars of the listing, as ``QueryService.get_history`` reads them."""
 
-    def __init__(self, client):
-        self.client = client
-        self.calls = []
+    def __init__(self):
         self.without_prices = set()
+
+    async def get_history(self, ticker, start_date=None, end_date=None, interval="1D", **_):
+        if ticker in self.without_prices:
+            return []
+        return [
+            {
+                "time": datetime(2025, 9, day, tzinfo=timezone.utc),
+                "open": None,
+                "high": price,
+                "low": price,
+                "close": price,
+                "adj_close": None,
+                "volume": 10,
+            }
+            for day, price in ((26, 150.0), (25, 148.0))
+        ]
+
+    async def get_listing(self, ticker, currency=None, exchange=None, isin=None):
+        return {"ticker": ticker, "isin": None, "currency": "USD", "exchange": "XNAS"}
+
+
+class InstanceClient:
+    """The instance: ``/statements`` and ``/ticker/{symbol}/history`` answered by the real
+    routes."""
+
+    def __init__(self, client, query):
+        self.client = client
+        self.query = query
+        self.calls = []
+
+    @property
+    def without_prices(self):
+        return self.query.without_prices
 
     def get(self, url, *, params=None):
         self.calls.append((url, dict(params or {})))
-        if url.startswith("/eod/"):
-            request = httpx.Request("GET", url)
-            if url.removeprefix("/eod/") in self.without_prices:
-                # What /eod answers when it holds no bar and could fetch none.
-                body = {"error": "No data found", "reason": "no verified Yahoo symbol"}
-                return httpx.Response(404, json=body, request=request)
-            return httpx.Response(200, json=eod_answer(), request=request)
         return self.client.get(url, params=params)
 
 
 @pytest.fixture
 def instance():
-    names = ("ratios_service", "redis_client", "db_available")
+    names = ("ratios_service", "query_service", "redis_client", "db_available")
     originals = {name: getattr(app.state, name, None) for name in names}
     with TestClient(app) as test_client:
         started = {name: getattr(app.state, name, None) for name in names}
+        query = FakeQuery()
         app.state.ratios_service = service()
+        app.state.query_service = query
         app.state.redis_client = None
         app.state.db_available = True
-        yield InstanceClient(test_client)
+        yield InstanceClient(test_client, query)
         for name, value in started.items():
             setattr(app.state, name, value)
     for name, value in originals.items():
@@ -302,15 +346,19 @@ class TestFromTheInstance:
         assert inputs.balance.loc[("XYZ", "Minority Interest"), "2025-12-31"] == pytest.approx(
             latest["minority_interest"]
         )
+        prices = inputs.historical.xs("XYZ", axis=1, level=1)
+        assert list(prices.index) == [pd.Timestamp("2025-09-25"), pd.Timestamp("2025-09-26")]
+        assert prices["Open"].isna().all()
+        assert prices["Adj Close"].iloc[-1] == 150.0
         assert instance.calls == [
             ("/statements/XYZ", {"years": 3}),
-            ("/eod/XYZ", {"period": "max"}),
+            ("/ticker/XYZ/history", {"interval": "1D"}),
         ]
 
     def test_the_listing_chosen_is_asked(self, instance):
         ft.fetch_inputs(instance, ["XYZ"], listings={"XYZ": {"exchange": "XNYS"}})
         assert instance.calls[0] == ("/statements/XYZ", {"years": 10, "exchange": "XNYS"})
-        assert instance.calls[1] == ("/eod/XYZ", {"period": "max", "exchange": "XNYS"})
+        assert instance.calls[1] == ("/ticker/XYZ/history", {"interval": "1D", "exchange": "XNYS"})
 
     def test_a_derived_line_and_a_changed_concept_reach_the_warnings(self, instance):
         year = StatementYear(
@@ -335,7 +383,12 @@ class TestFromTheInstance:
         inputs = ft.fetch_inputs(instance, ["XYZ"])
         assert inputs.tickers == ["XYZ"]
         assert inputs.historical[("Close", "XYZ")].isna().all()
-        assert inputs.warnings[0] == "XYZ: no daily prices: no verified Yahoo symbol"
+        assert (
+            "XYZ: no daily prices stored: ingest them with POST /historical/ingest "
+            "and a full-access key"
+        ) in inputs.warnings
+        # The read-only route: /eod would ingest the listing with a read-only key.
+        assert not any(url.startswith("/eod/") for url, _ in instance.calls)
 
     def test_a_ticker_without_statements_is_left_out(self, instance):
         app.state.ratios_service = service(FakeStatements(years=[]))

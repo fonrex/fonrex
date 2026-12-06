@@ -1,4 +1,5 @@
-"""The ratios and scores of a listing, by fiscal year, from what the database holds.
+"""The statements, ratios and scores of a listing, by fiscal year, from what the database
+holds.
 
 The listing a request designates gives its instrument; the statements of the instrument
 are read with their sources (``financials/statement_years_reader.py``), the share price of
@@ -79,6 +80,17 @@ class _Read:
 
 
 @dataclass
+class StatementsResult:
+    """The lines of each fiscal year as the engines read them, most recent first."""
+
+    listing: Listing
+    filing_source: str | None
+    financial_company: bool
+    years: list[StatementYear]
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RatiosResult:
     listing: Listing
     filing_source: str | None
@@ -116,14 +128,13 @@ class RatiosService:
         # each autumn, and nothing else would read it.
         self.refresh_price_levels = refresh_price_levels
 
-    async def _read(
+    async def _stored(
         self,
         ticker: str,
-        years: int,
         currency: str | None,
         exchange: str | None,
         isin: str | None,
-    ) -> _Read:
+    ) -> tuple[Listing, StoredStatements]:
         listing = await self.prices.listing(ticker, currency, exchange, isin)
         if listing is None:
             raise RatiosError(404, f"No listing found for {ticker}")
@@ -136,9 +147,38 @@ class RatiosService:
                 f"filings with POST /sec/{listing.ticker}/refresh or "
                 f"POST /esef/{listing.ticker}/refresh",
             )
+        return listing, stored
+
+    async def _read(
+        self,
+        ticker: str,
+        years: int,
+        currency: str | None,
+        exchange: str | None,
+        isin: str | None,
+    ) -> _Read:
+        listing, stored = await self._stored(ticker, currency, exchange, isin)
         kept = stored.years[:years]
         market = await self.prices.market(listing, kept)
         return _Read(listing, stored, kept, market)
+
+    async def statement_lines(
+        self,
+        ticker: str,
+        years: int = DEFAULT_YEARS,
+        currency: str | None = None,
+        exchange: str | None = None,
+        isin: str | None = None,
+    ) -> StatementsResult:
+        """The lines the ratios and scores read, without the share prices."""
+        listing, stored = await self._stored(ticker, currency, exchange, isin)
+        return StatementsResult(
+            listing,
+            stored.filing_source,
+            stored.financial_company,
+            stored.years[:years],
+            list(stored.warnings),
+        )
 
     async def ratios(
         self,

@@ -177,7 +177,7 @@ How far each feature follows this split today:
 | Commitments of Traders | `routers/cot.py` | `macro/cot_reports.py` | No — the router calls the service directly |
 | Factors | `routers/factors.py` | `factors/store.py`, `factors/french_library.py`, `factors/exposure.py` | No — the router calls the factor library directly |
 | Risk | `routers/risk.py` | `risk/service.py`, `risk/metrics.py`, `macro/risk_free_rates.py` | No — the router calls the service directly; the metrics are pure calculations |
-| Ratios and scores | `routers/ratios.py`, `routers/scores.py` | `valuation/ratios_service.py`, `financials/statement_years_reader.py`, `valuation/fiscal_year_prices.py`, `ratios/`, `scores/` | Partly — the engines read values only, and their packages may import no framework or store (`tests/test_exception_boundaries.py`); the service reads the database through two adapters |
+| Ratios and scores | `routers/ratios.py`, `routers/scores.py`, `routers/statements.py` | `valuation/ratios_service.py`, `financials/statement_years_reader.py`, `valuation/fiscal_year_prices.py`, `ratios/`, `scores/` | Partly — the engines read values only, and their packages may import no framework or store (`tests/test_exception_boundaries.py`); the service reads the database through two adapters |
 | Operations | `routers/admin.py` | `database/maintenance.py`, `cache/service.py` | No |
 | OpenBB | `routers/openbb.py` | calls the route functions of the other routers | — |
 
@@ -359,6 +359,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `routers/risk.py` | HTTP route of the risk of a listing, its answer kept 6 hours in Redis under a key holding every parameter. |
 | `routers/ratios.py` | HTTP route of the ratios of a listing by fiscal year, its answer kept 24 hours in Redis under a key holding every parameter, not kept without an exchange rate. |
 | `routers/scores.py` | HTTP route of the quality and distress scores of a listing by fiscal year, cached as the ratios; an answer whose Ohlson score lacks the price-level index is not kept. |
+| `routers/statements.py` | HTTP route of the statement lines the ratios and scores read, by fiscal year, each with its source, concept and whether it is derived; not cached (an enrichment would leave a cached answer behind). |
 | `routers/factors.py` | HTTP routes of the factor returns: the datasets, the series of one dataset, the refresh of the files. |
 | `historical/providers.py` | yfinance and TradingView connectors for retrieving historical bars, and the choice between them (`fetch`): yfinance with the verified symbol, TradingView only for a line quoted in the currency of the listing. |
 | `historical/normalization.py` | Pure OHLCV validation, deduplication, and normalization rules. |
@@ -454,6 +455,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/risk/{ticker}` | Risk of a listing over its last `years` of daily closes (1 to 10, 3 by default): annualized return and volatility, maximum drawdown, historical and Gaussian VaR and CVaR at `confidence` (0.95 by default), Calmar, Sharpe and Sortino on the 3-month rate of its currency, and the rate used or why there is none (`currency`, `exchange`, `isin` choose the listing; `force_refresh` measures again) |
 | GET | `/ratios/{ticker}` | Financial ratios of a listing by fiscal year, most recent first (`years` 1 to 10, 5 by default): profitability, liquidity, efficiency, solvency and valuation at the share price of each fiscal year end, from the SEC or ESEF filing first then Yahoo's statements for the same year; each ratio with its unit, sources, lines derived or not published, and the reason it is null (`currency`, `exchange`, `isin` choose the listing; `force_refresh` measures again) |
 | GET | `/scores/{ticker}` | Piotroski F-score, Altman Z'' and original Z, Beneish M-score and Ohlson O-score of a listing by fiscal year, each with its components, zone or probability, and the reason it is null (same parameters as `/ratios/{ticker}`) |
+| GET | `/statements/{ticker}` | The annual statement lines the ratios and scores read, by fiscal year, most recent first: the SEC or ESEF filing first, then Yahoo's statements for the same year and currency, each line with its source, concept and whether it is derived, payments as positive amounts, and the concepts changed from the year before (same parameters as `/ratios/{ticker}`, without `force_refresh`: not cached) |
 
 OpenBB Workspace routes (`routers/openbb.py`). Each one calls the route function of the Fonrex route it adapts, with the same parameters, and reshapes the answer (see [Integrations](docs/monitoring-and-integrations.md#integrations)):
 

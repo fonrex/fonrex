@@ -80,6 +80,7 @@ from routers.risk import router as risk_router
 from routers.scores import router as scores_router
 from routers.sec import router as sec_router
 from routers.specialized import router as specialized_router
+from routers.statements import router as statements_router
 from routers.technical import router as technical_router
 from routers.valuation import router as valuation_router
 from usage_recorder import UsageRecorder, is_logged_path, stored_ip, stored_user_agent
@@ -186,6 +187,7 @@ app.include_router(factors_router)
 app.include_router(risk_router)
 app.include_router(ratios_router)
 app.include_router(scores_router)
+app.include_router(statements_router)
 app.include_router(sec_router)
 app.include_router(esef_router)
 

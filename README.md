@@ -140,7 +140,8 @@ the SONIA of the Bank of England for the pound, OECD for 24 other currencies).
 liquidity, efficiency, solvency, valuation at the share price of each year end) and
 `GET /scores/{ticker}` its Piotroski, Altman, Beneish and Ohlson scores with their components,
 from the SEC or ESEF filing first, then Yahoo's statements; each figure names its sources and
-says why it is `null` when it is.
+says why it is `null` when it is. `GET /statements/{ticker}` gives the statement lines they read,
+each with its source, for a notebook.
 
 ### News (7 providers)
 
@@ -169,7 +170,7 @@ Finance, deduplicated by URL and by title similarity.
 | SEC filings | `GET /sec/{ticker}/statements` · `GET /sec/{ticker}/check` · `POST /sec/{ticker}/refresh` |
 | ESEF filings (Europe) | `GET /esef/{ticker}/statements` · `GET /esef/{ticker}/check` · `GET /esef/{ticker}/filings` · `POST /esef/{ticker}/refresh` |
 | Valuation | `GET /dcf/{ticker}` · `POST /dcf/{ticker}` · `GET /dcf/{ticker}/compare` · `GET /dcf/{ticker}/sensitivity` |
-| Factors and rates | `GET /factors` · `GET /factors/{dataset}` · `GET /factors/exposure/{ticker}` · `GET /risk/{ticker}` · `GET /ratios/{ticker}` · `GET /scores/{ticker}` · `GET /macro/rates` · `GET /macro/indicators` · `GET /macro/indicators/{indicator}` · `GET /macro/treasury/curve` · `GET /macro/treasury/series` · `GET /cot/signals` · `GET /cot/extremes` |
+| Factors and rates | `GET /factors` · `GET /factors/{dataset}` · `GET /factors/exposure/{ticker}` · `GET /risk/{ticker}` · `GET /ratios/{ticker}` · `GET /scores/{ticker}` · `GET /statements/{ticker}` · `GET /macro/rates` · `GET /macro/indicators` · `GET /macro/indicators/{indicator}` · `GET /macro/treasury/curve` · `GET /macro/treasury/series` · `GET /cot/signals` · `GET /cot/extremes` |
 | Technical analysis | `GET /technical/{ticker}` · `GET /technical/{ticker}/multi` · `GET /technical/{ticker}/chart` · `GET /technical/screen` |
 | News | `GET /news/{ticker}` · `GET /news/feed` |
 | Assets | `GET /assets/by-isin/{isin}` · `GET /listings` |

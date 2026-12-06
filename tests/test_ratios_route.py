@@ -1,4 +1,5 @@
-"""The ratios and scores of a listing, and GET /ratios/{ticker} and GET /scores/{ticker}.
+"""The statements, ratios and scores of a listing, and GET /statements/{ticker},
+GET /ratios/{ticker} and GET /scores/{ticker}.
 
 The statements are the fixed ones of ``tests/fixtures/ratios/statements.json`` (those of
 the FinanceToolkit reference values), read as the port gives them; the database is
@@ -13,10 +14,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from financials.statement_years import SEC, merge_years
+from financials.statement_years import SEC, YAHOO, StatementYear, merge_years
 from financials.statement_years_reader import StoredStatements
 from financials.xbrl_mapping import Figure, FiscalYear
 from main import app
+from ratios.inputs import ConceptChange, Line
 from ratios.market import market_inputs
 from valuation.fiscal_year_prices import Listing
 from valuation.ratios_service import RatiosError, RatiosService
@@ -236,6 +238,27 @@ class TestService:
         ):
             assert scores[name].reason.value == "financial_company", name
 
+    async def test_the_statements_of_each_fiscal_year_without_prices(self):
+        class NoMarket(FakePrices):
+            async def market(self, listing, years):
+                raise AssertionError("the statements read no share price")
+
+        result = await service(prices=NoMarket()).statement_lines("XYZ", years=2)
+        assert [year.period_end for year in result.years] == [
+            date(2025, 12, 31),
+            date(2024, 12, 31),
+        ]
+        assert (result.filing_source, result.financial_company) == (SEC, False)
+        assert result.years[0].lines["revenue"].value == Decimal("91877.9")
+
+    async def test_the_statements_of_no_listing_or_no_year(self):
+        with pytest.raises(RatiosError) as no_listing:
+            await service(prices=FakePrices(listing=False)).statement_lines("ACME")
+        assert no_listing.value.status == 404
+        with pytest.raises(RatiosError) as nothing:
+            await service(FakeStatements(years=[])).statement_lines("ACME")
+        assert nothing.value.status == 404
+
     async def test_no_listing_and_no_statements(self):
         with pytest.raises(RatiosError) as no_listing:
             await service(prices=FakePrices(listing=False)).ratios("ACME")
@@ -370,6 +393,83 @@ class TestRatiosRoute:
             503,
             "Database schema unavailable or outdated",
         )
+
+
+class TestStatementsRoute:
+    def test_the_lines_by_fiscal_year_with_their_source(self, client):
+        answer = client.get("/statements/xyz?years=2").json()
+        assert (answer["ticker"], answer["years_asked"], answer["statements"]) == (
+            "XYZ",
+            2,
+            {"filing": "sec"},
+        )
+        assert answer["financial_company"] is False
+        assert "positive amounts" in answer["signs"]
+        latest = answer["years"][0]
+        assert (latest["period_end"], latest["currency"], latest["primary_source"]) == (
+            "2025-12-31",
+            "USD",
+            "sec",
+        )
+        assert latest["classified_balance_sheet"] is True
+        assert latest["lines"]["capex"] == {
+            "value": 4902.3,
+            "source": "sec",
+            "concept": "capex",
+            "derived": False,
+        }
+        assert set(latest["lines"]) == set(DATA["years"]["2025-12-31"])
+        assert [year["period_end"] for year in answer["years"]] == ["2025-12-31", "2024-12-31"]
+
+    def test_a_derived_line_a_yahoo_line_and_a_changed_concept(self, client):
+        year = StatementYear(
+            date(2025, 12, 31),
+            "EUR",
+            SEC,
+            {
+                "revenue": Line(Decimal("10"), SEC, "Revenue"),
+                "income_before_tax": Line(
+                    Decimal("3"), SEC, "ProfitLoss + IncomeTaxExpense", derived=True
+                ),
+                "inventory": Line(Decimal("2"), YAHOO),
+            },
+            classified_balance_sheet=None,
+            warnings=("ppe_net read from another concept than in 2024",),
+            concept_changes={"ppe_net": ConceptChange("PropertyPlantAndEquipment", "Other")},
+        )
+        app.state.ratios_service = service(FakeStatements(years=[year], warnings=["note"]))
+        answer = client.get("/statements/XYZ").json()
+        lines = answer["years"][0]["lines"]
+        assert lines["income_before_tax"]["derived"] is True
+        assert lines["inventory"] == {
+            "value": 2.0,
+            "source": "yahoo",
+            "concept": None,
+            "derived": False,
+        }
+        assert answer["years"][0]["concept_changes"] == {
+            "ppe_net": {"previous": "PropertyPlantAndEquipment", "current": "Other"}
+        }
+        assert answer["years"][0]["warnings"] == ["ppe_net read from another concept than in 2024"]
+        assert answer["warnings"] == ["note"]
+
+    def test_never_cached(self, client):
+        client.get("/statements/XYZ")
+        assert app.state.redis_client.entries == {}
+
+    def test_a_bank_is_said(self, client):
+        app.state.ratios_service = service(FakeStatements(financial=True))
+        assert client.get("/statements/JPM").json()["financial_company"] is True
+
+    @pytest.mark.parametrize("query", ["years=0", "years=11"])
+    def test_parameters_refused(self, client, query):
+        assert client.get(f"/statements/XYZ?{query}").status_code == 422
+
+    def test_no_listing_and_no_service(self, client):
+        app.state.ratios_service = service(prices=FakePrices(listing=False))
+        assert client.get("/statements/ACME").status_code == 404
+        app.state.ratios_service = None
+        assert client.get("/statements/XYZ").status_code == 503
 
 
 class TestScoresRoute:

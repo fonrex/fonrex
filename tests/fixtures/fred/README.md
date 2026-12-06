@@ -21,7 +21,8 @@ curl -s -o tests/fixtures/fred/gnp_deflator.csv \
 What the answer showed:
 
 - the date column is `observation_date` (FRED wrote `DATE` before 2025);
-- a year is dated by its first day; the year 2025 was published on 2026-12-05;
+- a year is dated by its first day; the last year of the answer read on 2026-12-05 is 2025
+  (the BEA publishes a year some nine months after its end);
 - 2017 is 100.000 (the base of FRED), 1968 is 18.246, 2025 is 128.801: on a 1968 base,
   2025 is about 706;
 - the index fell in 7 years (1930 to 1933 among them): the order of the values is not

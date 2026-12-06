@@ -25,7 +25,9 @@ insurer has an unclassified balance sheet, so its current assets and liabilities
 stay ``None`` too, never zero, and ``FiscalYear.classified_balance_sheet`` tells
 such a balance sheet from a line the company did not tag. Only published facts are
 read: a figure the company does not tag (the income before tax of Airbus) is never
-computed here.
+computed here. ``COMPONENTS`` are read the same way: published parts (the borrowings, the
+lease liabilities, the selling and the administrative expenses...) from which the ratios
+derive a figure, and the minority interests, none of them a column of the statements.
 """
 
 from __future__ import annotations
@@ -56,7 +58,8 @@ SHARES = "shares"
 
 @dataclass(frozen=True)
 class Column:
-    """A column of ``financial_statements`` and the concepts that can fill it, in order."""
+    """A column of ``financial_statements`` (or a part of ``COMPONENTS``) and the concepts
+    that can fill it, in order."""
 
     name: str
     statement: str  # "income" | "balance" | "cashflow"
@@ -339,6 +342,107 @@ COLUMNS: tuple[Column, ...] = (
 )
 
 COLUMNS_BY_NAME = {column.name: column for column in COLUMNS}
+
+# The parts the ratios derive a figure from, and the minority interests: published facts
+# that are not columns of ``financial_statements`` (Yahoo has no such line), read into
+# ``FiscalYear.figures`` like the columns. Measured on the frames of the SEC (fiscal year
+# 2025, filers listed on the NYSE, the Nasdaq and the Cboe) and on ESEF filings of 2025;
+# ``financials/statement_years.py`` says how each derived figure is summed.
+COMPONENTS: tuple[Column, ...] = (
+    # The borrowings, current and non-current, in one total (US GAAP 6.1 %).
+    _column("borrowings", "balance", ("DebtLongtermAndShorttermCombinedAmount",), ("Borrowings",)),
+    # The long-term debt with its current maturities (US GAAP 38.9 % without the total).
+    _column(
+        "long_term_debt_with_current",
+        "balance",
+        ("LongTermDebt", "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"),
+        (),
+    ),
+    # The non-current borrowings: the debt maturing after a year.
+    _column(
+        "noncurrent_borrowings",
+        "balance",
+        ("LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"),
+        ("NoncurrentPortionOfNoncurrentBorrowings", "LongtermBorrowings"),
+    ),
+    # The current borrowings: short-term debt and current maturities together.
+    _column(
+        "current_borrowings",
+        "balance",
+        ("DebtCurrent",),
+        ("CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",),
+    ),
+    # The current maturities of the long-term debt alone.
+    _column(
+        "current_long_term_debt",
+        "balance",
+        ("LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"),
+        ("CurrentPortionOfLongtermBorrowings",),
+    ),
+    # The short-term borrowings alone (commercial paper when nothing else is tagged).
+    _column(
+        "short_term_borrowings",
+        "balance",
+        ("ShortTermBorrowings", "CommercialPaper"),
+        ("ShorttermBorrowings",),
+    ),
+    # The lease liabilities: every lease under IFRS 16; the operating leases under US GAAP,
+    # whose finance leases are most often presented within the debt lines (76.7 %).
+    _column("lease_liabilities", "balance", ("OperatingLeaseLiability",), ("LeaseLiabilities",)),
+    _column(
+        "current_lease_liabilities",
+        "balance",
+        ("OperatingLeaseLiabilityCurrent",),
+        ("CurrentLeaseLiabilities",),
+    ),
+    _column(
+        "noncurrent_lease_liabilities",
+        "balance",
+        ("OperatingLeaseLiabilityNoncurrent",),
+        ("NoncurrentLeaseLiabilities",),
+    ),
+    # The equity of the minority shareholders (US GAAP 28.1 %).
+    _column("minority_interest", "balance", ("MinorityInterest",), ("NoncontrollingInterests",)),
+    # The total of the balance sheet (US GAAP 98.5 %).
+    _column(
+        "equity_and_liabilities",
+        "balance",
+        ("LiabilitiesAndStockholdersEquity",),
+        ("EquityAndLiabilities",),
+    ),
+    # The equity with the minority interests (``total_equity`` is the owners' part).
+    _column(
+        "equity_with_minorities",
+        "balance",
+        ("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",),
+        ("Equity",),
+    ),
+    # US GAAP: the redeemable shares between the liabilities and the equity, in neither.
+    _column(
+        "temporary_equity",
+        "balance",
+        (
+            "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
+            "TemporaryEquityCarryingAmountAttributableToParent",
+            "RedeemableNoncontrollingInterestEquityCarryingAmount",
+        ),
+        (),
+    ),
+    # The selling and the administrative expenses, when the SG&A is not tagged in one line.
+    _column(
+        "selling_expense",
+        "income",
+        ("SellingAndMarketingExpense", "SellingExpense"),
+        ("SellingExpense", "DistributionCosts"),
+    ),
+    _column(
+        "administrative_expense",
+        "income",
+        ("GeneralAndAdministrativeExpense",),
+        ("AdministrativeExpense",),
+    ),
+)
+COMPONENTS_BY_NAME = {column.name: column for column in COMPONENTS}
 # The totals of a balance sheet presented as current and non-current (IAS 1, ASC 210),
 # the variants other than held for sale included. A bank, an insurer or a company
 # that presents its balance sheet by liquidity tags none of them: its current assets
@@ -355,7 +459,7 @@ BALANCE_PRESENTATION_CONCEPTS = frozenset(
 )
 # The concepts Fonrex reads: only their facts are kept.
 MAPPED_CONCEPTS = (
-    frozenset(pair for column in COLUMNS for pair in column.concepts)
+    frozenset(pair for column in (*COLUMNS, *COMPONENTS) for pair in column.concepts)
     | BALANCE_PRESENTATION_CONCEPTS
 )
 # The columns that date a fiscal year: a year is a period one of them covers.
@@ -566,7 +670,7 @@ def annual_statements(rows: Iterable[FactRow]) -> list[FiscalYear]:
     years = []
     for end in year_ends:
         year = FiscalYear(end, currency)
-        for column in COLUMNS:
+        for column in (*COLUMNS, *COMPONENTS):
             unit = _unit_for(column, currency)
             for taxonomy, concept in column.concepts:
                 row = _fact_at(by_key, by_concept, taxonomy, concept, unit, end, column.instant)

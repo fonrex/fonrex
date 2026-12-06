@@ -18,6 +18,7 @@ from financials.xbrl_mapping import (
     BALANCE_PRESENTATION_CONCEPTS,
     COLUMNS,
     COLUMNS_BY_NAME,
+    COMPONENTS,
     MAPPED_CONCEPTS,
     FactRow,
     XbrlError,
@@ -46,6 +47,81 @@ def years(name: str):
         year.period_end: year
         for year in annual_statements(facts_to_rows(COMPANIES[name], facts(name)))
     }
+
+
+class TestComponents:
+    """The parts the ratios derive a figure from, read from the real answers of the SEC
+    (values as filed, read in the JSON of the fixtures)."""
+
+    def test_no_component_is_a_column_of_the_statements(self):
+        stored = {column.name for column in FinancialStatement.__table__.columns}
+        assert not {column.name for column in COMPONENTS} & stored
+        assert not {column.name for column in COMPONENTS} & set(COLUMNS_BY_NAME)
+        assert {pair for column in COMPONENTS for pair in column.concepts} <= MAPPED_CONCEPTS
+
+    def test_the_debt_leases_and_expenses_of_apple(self):
+        apple = years("companyfacts_aapl.json")[date(2025, 9, 27)]
+        assert {
+            name: (apple.value(name), apple.figures[name].concept)
+            for name in (
+                "long_term_debt_with_current",
+                "noncurrent_borrowings",
+                "current_long_term_debt",
+                "short_term_borrowings",
+                "lease_liabilities",
+                "equity_and_liabilities",
+                "selling_expense",
+                "administrative_expense",
+            )
+        } == {
+            "long_term_debt_with_current": (Decimal("90678000000"), "LongTermDebt"),
+            "noncurrent_borrowings": (Decimal("78328000000"), "LongTermDebtNoncurrent"),
+            "current_long_term_debt": (Decimal("12350000000"), "LongTermDebtCurrent"),
+            "short_term_borrowings": (Decimal("7979000000"), "CommercialPaper"),
+            "lease_liabilities": (Decimal("12490000000"), "OperatingLeaseLiability"),
+            "equity_and_liabilities": (
+                Decimal("359241000000"),
+                "LiabilitiesAndStockholdersEquity",
+            ),
+            "selling_expense": (Decimal("19524000000"), "SellingAndMarketingExpense"),
+            "administrative_expense": (Decimal("8077000000"), "GeneralAndAdministrativeExpense"),
+        }
+        assert "borrowings" not in apple.figures and "minority_interest" not in apple.figures
+
+    def test_the_borrowings_leases_and_minorities_of_sap_in_euros(self):
+        sap = years("companyfacts_sap.json")[date(2025, 12, 31)]
+        assert sap.currency == "EUR"
+        assert {
+            name: sap.value(name)
+            for name in (
+                "borrowings",
+                "noncurrent_borrowings",
+                "current_borrowings",
+                "lease_liabilities",
+                "minority_interest",
+                "equity_and_liabilities",
+                "equity_with_minorities",
+            )
+        } == {
+            "borrowings": Decimal("6150000000"),
+            "noncurrent_borrowings": Decimal("4550000000"),
+            "current_borrowings": Decimal("1600000000"),
+            "lease_liabilities": Decimal("1684000000"),
+            "minority_interest": Decimal("488000000"),
+            "equity_and_liabilities": Decimal("70362000000"),
+            "equity_with_minorities": Decimal("45073000000"),
+        }
+        # SAP's total borrowings are its current and non-current ones, leases apart.
+        assert sap.value("borrowings") == sap.value("noncurrent_borrowings") + sap.value(
+            "current_borrowings"
+        )
+
+    def test_a_bank_tags_its_long_term_debt_with_current_maturities(self):
+        jpm = years("companyfacts_jpm.json")[date(2025, 12, 31)]
+        assert jpm.figures["long_term_debt_with_current"].concept == (
+            "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"
+        )
+        assert jpm.value("short_term_borrowings") == Decimal("64776000000")
 
 
 class TestColumns:

@@ -25,7 +25,15 @@ Conventions:
   income), EBITDA (operating income + D&A), free cash flow (operating cash flow −
   capex), net debt (total debt − cash − short-term investments), cash and short-term
   investments, goodwill and intangibles: computed the way Fonrex computes them, and only
-  from lines that are all there. A line Fonrex does not publish is absent, never zero.
+  from lines that are all there. A line Fonrex does not publish is absent, never zero,
+  with one exception below.
+* **Preferred stock and minority interests.** Fonrex reads no preferred stock line, and
+  its own enterprise value and price to book leave it out; its enterprise value adds the
+  minority interests only when they are published. FinanceToolkit computes neither
+  without the lines: they are written as 0 when Fonrex has no figure (``ASSUMED_ZERO``),
+  so that its P/B, book value per share and enterprise value ratios follow the convention
+  of Fonrex, and ``warnings`` names the years. For an issuer with preferred shares or
+  minority interests not published, those figures are understated or overstated.
 * **Periods.** The columns are the fiscal year ends (``"2025-09-27"``): FinanceToolkit
   labels each with the calendar year most of the fiscal year falls in.
 * **Currencies.** Prices of a listing quoted in a minor unit (pence ``GBX``, ``ZAC``,
@@ -104,6 +112,10 @@ LINE_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
         "stock_repurchases": ("Common Stock Purchased",),
     },
 }
+
+#: Balance sheet lines written as 0 when Fonrex has no figure: the convention of its own
+#: enterprise value and price to book, without which FinanceToolkit computes neither.
+ASSUMED_ZERO: tuple[str, ...] = ("Preferred Stock", "Minority Interest")
 
 #: Outflows, positive in Fonrex, negative in FinanceToolkit's statements.
 OUTFLOWS = frozenset({"capex", "dividends_paid", "stock_repurchases"})
@@ -196,6 +208,7 @@ def statement_frames(
             f"{ticker}: a bank or an insurer: the liquidity ratios and the distress scores "
             "do not describe it"
         )
+    assumed: dict[str, list[str]] = {}
     for year in answer["years"]:
         period = str(year["period_end"])
         lines = year["lines"]
@@ -209,6 +222,10 @@ def statement_frames(
                     column[label] = -abs(value) if line in OUTFLOWS else value
         for statement, values in _computed(lines).items():
             columns[statement][period].update(values)
+        for label in ASSUMED_ZERO:
+            if label not in columns["balance"][period]:
+                columns["balance"][period][label] = 0.0
+                assumed.setdefault(label, []).append(period)
         derived = sorted(name for name, line in lines.items() if line.get("derived"))
         if derived:
             warnings.append(f"{ticker} {period}: derived by Fonrex: {', '.join(derived)}")
@@ -217,6 +234,11 @@ def statement_frames(
                 f"{ticker} {period}: {name} read from {change.get('current')} "
                 f"instead of {change.get('previous')} the year before"
             )
+    for label, periods in assumed.items():
+        warnings.append(
+            f"{ticker}: {label} written as 0 for {', '.join(periods)}, as in the enterprise "
+            "value and price to book of Fonrex, which has no figure for it"
+        )
     frames = {
         statement: pd.DataFrame(by_period, dtype="float64")
         for statement, by_period in columns.items()

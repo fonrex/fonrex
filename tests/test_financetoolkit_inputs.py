@@ -119,6 +119,29 @@ class TestStatements:
         assert "Inventory" not in frames["balance"].index
         assert pd.isna(frames["income"].loc["Gross Profit", "2024-09-28"])
 
+    def test_preferred_stock_is_zero_each_year_and_said(self):
+        frames, warnings = ft.statement_frames("ACME", statements_answer())
+        assert list(frames["balance"].loc["Preferred Stock"]) == [0.0, 0.0]
+        assert (
+            "ACME: Preferred Stock written as 0 for 2025-09-27, 2024-09-28, as in the "
+            "enterprise value and price to book of Fonrex, which has no figure for it"
+        ) in warnings
+
+    def test_minority_interests_are_zero_only_when_not_published(self):
+        answer = statements_answer()
+        answer["years"][0]["lines"]["minority_interest"] = line(6.0)
+        frames, warnings = ft.statement_frames("ACME", answer)
+        assert list(frames["balance"].loc["Minority Interest"]) == [6.0, 0.0]
+        assert (
+            "ACME: Minority Interest written as 0 for 2024-09-28, as in the enterprise value "
+            "and price to book of Fonrex, which has no figure for it"
+        ) in warnings
+
+    def test_no_year_no_preferred_stock(self):
+        frames, warnings = ft.statement_frames("ACME", statements_answer(years=[]))
+        assert frames["balance"].empty
+        assert not any("Preferred Stock" in text for text in warnings)
+
     def test_what_the_reader_must_know(self):
         answer = statements_answer(financial_company=True, warnings=["no SEC filer"])
         answer["years"][1]["currency"] = "EUR"

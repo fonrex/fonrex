@@ -73,9 +73,18 @@ Read `inputs.warnings` before using the figures. They tell you:
 - **Computed lines.** FinanceToolkit also reads cost of goods sold, EBIT, EBITDA, free
   cash flow, net debt, cash and short-term investments, and goodwill and intangibles. The
   helper computes them the way Fonrex does, and only when every line they need is there.
-  A line Fonrex does not have is left out, never set to zero. One exception: short-term
-  investments that are not published count as zero in the net debt, as in the ratios of
-  Fonrex.
+  A line Fonrex does not have is left out, never set to zero. Two exceptions, both
+  conventions of Fonrex's own ratios: short-term investments that are not published count
+  as zero in the net debt, and the preferred stock and minority interests (below).
+- **Preferred stock and minority interests.** Fonrex reads no preferred stock line, and
+  its own enterprise value and price to book leave it out; its enterprise value adds the
+  minority interests only when they are published. FinanceToolkit computes neither
+  without these lines, so the helper writes `Preferred Stock`, and `Minority Interest`
+  when Fonrex has no figure, as 0; `warnings` names the years. Its P/B, book value per
+  share and enterprise value ratios then follow Fonrex's convention (on 2026-12-06,
+  Apple's enterprise value of 2025 was 4,115 billion dollars in FinanceToolkit, its price
+  to book 55.3). For an issuer with preferred shares, or minority interests it does not
+  publish, those figures are off by them.
 - **Periods.** The columns are the fiscal year ends. FinanceToolkit labels each one with
   the calendar year most of the fiscal year falls in, and values its market ratios at the
   price of that calendar year end. Fonrex uses the price of the fiscal year end, so for an
@@ -111,13 +120,13 @@ logs that the line is missing and gives no figure, rather than a wrong one:
 | FinanceToolkit figure | Line it needs | From Fonrex |
 | --- | --- | --- |
 | Piotroski F-score | `Common Stock Issued` | `GET /scores/{ticker}` (share criterion on the share count) |
-| Price to book, book value per share, enterprise value, EV/EBITDA, EV/sales, and so `collect_valuation_ratios()` | `Preferred Stock` | `GET /ratios/{ticker}` (`pb`, `enterprise_value`, `ev_ebitda`, `ev_sales`) |
 | Dividend yield | `Dividends` per share in the prices | `GET /ratios/{ticker}` (`dividend_yield`, from the cash flow statement) |
 | Return on tangible assets, asset coverage | `Goodwill` (when the company publishes none) | — |
 | Cash tax rate, interest paid ratios, funds from operations to debt, operating profitability | `Income Taxes Paid`, `Interest Paid`, `Stock Based Compensation`, `Deferred Tax Liabilities`, `Prepaids` | — |
 
-Call the ratios one by one (`toolkit.ratios.get_price_to_earnings_ratio()`), not
-`collect_valuation_ratios()`, which fails as a whole when one of its ratios lacks a line.
+`collect_valuation_ratios()` fails as a whole, because its dividend yield has no
+dividends: call its ratios one by one (`toolkit.ratios.get_price_to_book_ratio()`,
+`get_enterprise_value()`, `get_ev_to_ebitda_ratio()`, `get_price_to_earnings_ratio()`).
 
 ## Differences from the figures of Fonrex
 

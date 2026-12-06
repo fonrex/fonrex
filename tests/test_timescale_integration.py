@@ -1683,7 +1683,9 @@ class TestSecStatementsOnPostgres:
             "SAP SE",
             date(2026, 2, 26),
         )
-        assert first.facts == 76  # 38 concepts, two fiscal years, latest filing each
+        # 47 concepts, two fiscal years, latest filing each; the short-term borrowings are
+        # tagged at 2024-09-30 only.
+        assert first.facts == 93
         assert (await service.refresh(1)).status == "fresh"
         provider.company_facts.assert_awaited_once_with("0001000184")
 
@@ -1693,6 +1695,11 @@ class TestSecStatementsOnPostgres:
         assert years[0].currency == "EUR"
         assert years[0].value("revenue") == Decimal("36800000000")
         assert years[1].value("total_assets") == Decimal("74237000000")  # restated
+        # The parts the ratios derive a figure from are stored and read back too.
+        assert (years[0].value("borrowings"), years[0].value("lease_liabilities")) == (
+            Decimal("6150000000"),
+            Decimal("1684000000"),
+        )
 
     async def test_an_older_filing_read_later_does_not_replace_a_restatement(self, statements):
         service, provider, _ = statements

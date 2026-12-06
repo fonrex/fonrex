@@ -35,3 +35,10 @@ A concept is added only where the company tags it: Novartis tags its payables to
 without "current" (`TradeAndOtherPayablesToTradeSuppliers`, not read), so its accounts
 payable stay `null`; SAP tags no property, plant and equipment without the right-of-use
 assets.
+
+The parts the ratios derive a figure from (`COMPONENTS` of `financials/xbrl_mapping.py`:
+borrowings, lease liabilities, minority interests, equity and liabilities, selling and
+administrative expenses) were added on 2026-12-06 the same way: the same four requests,
+read from a browser, reduced by the same rules (facts of the annual filings, periods ending
+between 2024-06-01 and 2026-12-31, filed up to 2026-10-16, no `description`), appended
+after the concepts already there, which are kept as they were.

@@ -9,7 +9,7 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
-from test_esef_statements import AIRBUS, years_of_real_filings
+from test_esef_statements import AIRBUS, BNP, PERNOD, TOTAL, years_of_real_filings
 from test_xbrl_mapping import years as sec_years
 
 from financials.fiscal_years import FISCAL_YEAR_FIELDS, fiscal_years
@@ -144,6 +144,129 @@ def test_the_income_before_tax_of_airbus_is_derived_and_flagged():
     assert line.derived
     assert line.source == ESEF
     assert line.value == Decimal("5221000000") + Decimal("1390000000")
+
+
+def latest(filing: dict, source: str):
+    """The latest fiscal year of real filings, merged without Yahoo."""
+    return merge_years([filing[end] for end in sorted(filing, reverse=True)], source, [])[0]
+
+
+class TestDerivedFromComponents:
+    """D9, D10, D18: figures derived from the published parts, on real filings (values as
+    filed, read in the JSON of the fixtures)."""
+
+    def test_the_total_debt_of_apple_is_its_debt_paper_and_operating_leases(self):
+        year = latest(sec_years("companyfacts_aapl.json"), SEC)
+        line = year.lines["total_debt"]
+        assert line.derived and line.source == SEC
+        assert line.concept == "LongTermDebt + CommercialPaper + OperatingLeaseLiability"
+        assert line.value == Decimal("90678000000") + Decimal("7979000000") + Decimal("12490000000")
+
+    def test_the_total_debt_of_sap_is_its_borrowings_and_leases(self):
+        line = latest(sec_years("companyfacts_sap.json"), SEC).lines["total_debt"]
+        assert (line.value, line.concept) == (
+            Decimal("6150000000") + Decimal("1684000000"),
+            "Borrowings + LeaseLiabilities",
+        )
+
+    def test_the_total_debt_of_totalenergies_is_its_current_and_long_term_borrowings(self):
+        line = latest(years_of_real_filings(TOTAL), ESEF).lines["total_debt"]
+        assert line.value == Decimal("48995000000") + Decimal("12038000000")
+        assert line.concept == (
+            "LongtermBorrowings + CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"
+        )
+
+    def test_leases_without_borrowings_are_no_total_debt(self):
+        # Pernod Ricard tags its bonds, not its borrowings: no total debt, not its leases.
+        assert "total_debt" not in latest(years_of_real_filings(PERNOD), ESEF).lines
+
+    def test_a_part_not_tagged_next_to_the_non_current_debt_counts_as_zero(self):
+        filing = [
+            filing_year(
+                END,
+                noncurrent_borrowings=(800, "LongTermDebtNoncurrent"),
+                current_long_term_debt=(50, "LongTermDebtCurrent"),
+            )
+        ]
+        line = merge_years(filing, SEC, [])[0].lines["total_debt"]
+        assert (line.value, line.concept) == (850, "LongTermDebtNoncurrent + LongTermDebtCurrent")
+
+    def test_the_total_debt_yahoo_gives_for_the_year_comes_first(self):
+        filing = [filing_year(END, borrowings=(900, "DebtLongtermAndShorttermCombinedAmount"))]
+        rows = [stored("balance", END, total_debt=Decimal(1000))]
+        line = merge_years(filing, SEC, fiscal_years(rows))[0].lines["total_debt"]
+        assert (line.value, line.source, line.derived) == (1000, YAHOO, False)
+
+    def test_the_liabilities_of_pernod_and_totalenergies_are_derived(self):
+        pernod = latest(years_of_real_filings(PERNOD), ESEF).lines["total_liabilities"]
+        assert pernod.derived and pernod.concept == "EquityAndLiabilities - Equity"
+        assert pernod.value == Decimal("37080000000") - Decimal("16226000000")
+        total = latest(years_of_real_filings(TOTAL), ESEF).lines["total_liabilities"]
+        assert total.value == Decimal("291055000000") - Decimal("117523000000")
+
+    def test_the_derived_liabilities_match_those_tagged(self):
+        """Where the total is tagged, the formula finds it (SAP: within one million)."""
+        cases = [
+            sec_years("companyfacts_aapl.json"),
+            sec_years("companyfacts_jpm.json"),
+            sec_years("companyfacts_nvs.json"),
+            years_of_real_filings(AIRBUS),
+            years_of_real_filings(BNP),
+        ]
+        for filing in cases:
+            year = filing[max(filing)]
+            tagged = year.value("total_liabilities")
+            del year.figures["total_liabilities"]
+            source = SEC if year.figures["total_assets"].taxonomy == "us-gaap" else ESEF
+            (merged,) = merge_years([year], source, [])
+            assert merged.lines["total_liabilities"].value == tagged, year.period_end
+        sap = sec_years("companyfacts_sap.json")[date(2025, 12, 31)]
+        tagged = sap.value("total_liabilities")
+        del sap.figures["total_liabilities"]
+        assert merge_years([sap], SEC, [])[0].lines["total_liabilities"].value - tagged == (
+            Decimal("1000000")
+        )
+
+    def test_the_temporary_equity_is_left_out_of_the_liabilities(self):
+        filing = [
+            filing_year(
+                END,
+                equity_and_liabilities=(1000, "LiabilitiesAndStockholdersEquity"),
+                total_equity=(300, "StockholdersEquity"),
+                minority_interest=(20, "MinorityInterest"),
+                temporary_equity=(50, "TemporaryEquityCarryingAmountAttributableToParent"),
+            )
+        ]
+        line = merge_years(filing, SEC, [])[0].lines["total_liabilities"]
+        assert line.value == 1000 - 300 - 20 - 50
+        assert line.concept == (
+            "LiabilitiesAndStockholdersEquity - StockholdersEquity - MinorityInterest"
+            " - TemporaryEquityCarryingAmountAttributableToParent"
+        )
+
+    def test_the_sga_of_airbus_is_its_selling_and_administrative_expenses(self):
+        line = latest(years_of_real_filings(AIRBUS), ESEF).lines["sga_expense"]
+        assert (line.value, line.concept, line.derived) == (
+            Decimal("856000000") + Decimal("1722000000"),
+            "SellingExpense + AdministrativeExpense",
+            True,
+        )
+
+    def test_never_the_administrative_expenses_alone(self):
+        # SAP tags its administrative expenses, not its selling expenses (D14).
+        assert "sga_expense" not in latest(sec_years("companyfacts_sap.json"), SEC).lines
+
+    def test_the_minority_interests_are_a_line(self):
+        line = latest(years_of_real_filings(TOTAL), ESEF).lines["minority_interest"]
+        assert (line.value, line.concept, line.derived) == (
+            Decimal("2640000000"),
+            "NoncontrollingInterests",
+            False,
+        )
+
+    def test_the_parts_are_not_lines(self):
+        year = latest(sec_years("companyfacts_aapl.json"), SEC)
+        assert not {"borrowings", "lease_liabilities", "selling_expense"} & set(year.lines)
 
 
 def test_a_derived_figure_never_mixes_two_sources():

@@ -7,7 +7,9 @@
 
 For each source (Yahoo, the SEC, the ESEF filings) and each line the ratios and
 scores read (issue #70), the share of the instruments whose latest fiscal year
-holds the line, among the instruments that have a fiscal year from that source.
+holds the line, among the instruments that have a fiscal year from that source. A
+filing holds the total liabilities, the total debt or the SG&A when it publishes them
+or when the ratios derive them from its parts (``financials/statement_years.py``).
 The report reads the database only: nothing is asked to Yahoo, the SEC, GLEIF or
 filings.xbrl.org, and nothing is written. Run it after ``scripts/load_sec.py
 --force``, ``scripts/load_esef.py`` and an enrichment of the catalogue.
@@ -44,6 +46,7 @@ from financials.esef_statements import EsefStatements
 from financials.fiscal_years import CURRENT_TOTALS, fiscal_years
 from financials.sec_cik import NO_STATEMENTS_QUOTE_TYPES, SecCikResolver, SecTableError, SqlCikStore
 from financials.sec_statements import SecStatements
+from financials.statement_years import filing_derived
 from models import Asset, FinancialStatement
 
 SOURCES = ("yahoo", "sec", "esef")
@@ -65,7 +68,13 @@ LINES = (
     "sga_expense",
     "rd_expense",
     "stock_repurchases",
+    "total_liabilities",
+    "total_debt",
+    "minority_interest",
 )
+#: Lines a filing may give as a sum of its parts (``financials/statement_years.py``): a
+#: fiscal year holds them when published or derived. Yahoo's are read as stored.
+DERIVED_LINES = frozenset({"total_liabilities", "total_debt", "sga_expense"})
 FINANCIAL_SECTORS = frozenset({"financial services", "financials", "financial"})
 
 
@@ -83,7 +92,13 @@ class Latest:
 def figures_of(year: Any, lines: Iterable[str] = LINES) -> dict[str, Any]:
     """The lines of a fiscal year, whether read from Yahoo or from a filing."""
     if hasattr(year, "value"):  # financials.xbrl_mapping.FiscalYear
-        return {line: year.value(line) for line in lines}
+        derived = filing_derived(year, "filing")
+        return {
+            line: year.value(line)
+            if year.value(line) is not None or line not in DERIVED_LINES
+            else (derived[line].value if line in derived else None)
+            for line in lines
+        }
     return {line: getattr(year, line, None) for line in lines}
 
 

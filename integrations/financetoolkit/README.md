@@ -91,10 +91,33 @@ Read `inputs.warnings` before using the figures. They tell you:
 
 `toolkit_kwargs()` passes `api_key=""`, `use_cached_data=False` and
 `benchmark_ticker=None`. FinanceToolkit then has no Financial Modeling Prep plan, writes no
-cache and downloads no benchmark. A model that needs a risk-free rate (Sharpe, CAPM, WACC)
-still downloads US Treasury yields from Yahoo Finance, whatever the currency of the
-listing. `GET /risk/{ticker}` of your instance gives a Sharpe ratio on the short-term rate
-of the listing's own currency.
+cache and downloads no benchmark, and creating the `Toolkit` asks nothing.
+
+But the first figure that reads the prices (a market capitalization, a P/E, an Altman Z,
+a solvency ratio, a risk or performance figure) makes FinanceToolkit download the US
+Treasury yields from Yahoo Finance (`^IRX`, `^FVX`, `^TNX`, `^TYX`), even with the prices
+supplied: it computes the excess returns of the prices it is given. Without network
+access, that download fails, FinanceToolkit logs it and goes on: the market figures are
+still computed, but the Sharpe ratio and the other figures on a risk-free rate are not
+(its message then says `'Adj Close' is missing`, which is not the cause). Whatever the
+listing's currency, the rate is the US one: `GET /risk/{ticker}` of your instance gives a
+Sharpe ratio on the short-term rate of the listing's own currency.
+
+## What FinanceToolkit cannot compute from these statements
+
+Fonrex reads some lines but not every line FinanceToolkit asks for. FinanceToolkit then
+logs that the line is missing and gives no figure, rather than a wrong one:
+
+| FinanceToolkit figure | Line it needs | From Fonrex |
+| --- | --- | --- |
+| Piotroski F-score | `Common Stock Issued` | `GET /scores/{ticker}` (share criterion on the share count) |
+| Price to book, book value per share, enterprise value, EV/EBITDA, EV/sales, and so `collect_valuation_ratios()` | `Preferred Stock` | `GET /ratios/{ticker}` (`pb`, `enterprise_value`, `ev_ebitda`, `ev_sales`) |
+| Dividend yield | `Dividends` per share in the prices | `GET /ratios/{ticker}` (`dividend_yield`, from the cash flow statement) |
+| Return on tangible assets, asset coverage | `Goodwill` (when the company publishes none) | — |
+| Cash tax rate, interest paid ratios, funds from operations to debt, operating profitability | `Income Taxes Paid`, `Interest Paid`, `Stock Based Compensation`, `Deferred Tax Liabilities`, `Prepaids` | — |
+
+Call the ratios one by one (`toolkit.ratios.get_price_to_earnings_ratio()`), not
+`collect_valuation_ratios()`, which fails as a whole when one of its ratios lacks a line.
 
 ## Differences from the figures of Fonrex
 
@@ -110,3 +133,8 @@ differences come from FinanceToolkit's own conventions, not from the data:
 
 On the same statements, the shared figures match within 1e-12
 (`tests/test_ratios_reference.py`).
+
+Read on 2026-12-06 from an instance, with FinanceToolkit 2.3.4: Apple's net margin, ROE,
+ROA, current ratio and debt to equity of fiscal years 2024 to 2026 were those of
+`GET /ratios/AAPL`; its P/E differed by the price date (34.22 at the fiscal year end of
+2025, 36.42 at the calendar year end). A year not over takes the last price stored.

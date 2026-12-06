@@ -288,7 +288,7 @@ def toolkit_inputs(
         else:
             warnings.append(f"{ticker}: no daily prices read")
     historical = (
-        pd.concat(histories, axis=1).swaplevel(0, 1, axis=1).sort_index(axis=1)
+        pd.concat(histories, axis=1, sort=True).swaplevel(0, 1, axis=1).sort_index(axis=1)
         if histories
         else pd.DataFrame()
     )

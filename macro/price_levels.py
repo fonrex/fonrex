@@ -22,11 +22,19 @@ _HUNDRED = Decimal(100)
 
 @dataclass(frozen=True)
 class PriceLevel:
-    """The index of a year on the 1968 base, the year it was read for, or why there is none."""
+    """The index of a year on the 1968 base and the year it was read for, or why there is
+    none (``reason``); ``warning`` says when the index of an earlier year was taken."""
 
     index: Decimal | None
     year: int | None
     reason: str | None = None
+    warning: str | None = None
+
+    @property
+    def note(self) -> str | None:
+        """What a reader of the score must know about the index: why it is missing, or
+        that it is the one of an earlier year."""
+        return self.reason or self.warning
 
 
 def rebased_index(observations: Iterable[tuple[date, Decimal]], year: int) -> PriceLevel:
@@ -45,7 +53,13 @@ def rebased_index(observations: Iterable[tuple[date, Decimal]], year: int) -> Pr
     for candidate in range(year, year - CARRY_YEARS - 1, -1):
         value = by_year.get(candidate)
         if value is not None:
-            return PriceLevel(value / base * _HUNDRED, candidate)
+            warning = None
+            if candidate != year:
+                warning = (
+                    f"GNP price-level index of {year} not published yet: "
+                    f"the one of {candidate} taken"
+                )
+            return PriceLevel(value / base * _HUNDRED, candidate, warning=warning)
     return PriceLevel(
         None,
         None,

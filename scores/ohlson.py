@@ -152,7 +152,8 @@ def ohlson(
     ``usd_per_unit``: US dollars for one unit of the currency of the statements (1 for a
     dollar filer), ``None`` when no rate is known. ``price_level``: the US GNP
     price-level index of ``price_level_year`` (the year before the fiscal year end,
-    1968 = 100), ``None`` when it is not stored; ``price_level_note`` says why.
+    1968 = 100), ``None`` when it is not stored; ``price_level_note`` says why, or that
+    the index is the one of an earlier year.
     """
     refused = not_applicable(MODEL, year)
     if refused is not None:
@@ -162,11 +163,8 @@ def ohlson(
         return CONSTANT + sum((WEIGHTS[key] * values[key] for key in WEIGHTS), ZERO)
 
     deflated = price_level is not None and price_level_year is not None
-    if deflated:
-        assert price_level_year is not None
-        notes: tuple[str, ...] = (deflated_basis(price_level_year),)
-    else:
-        notes = (UNDEFLATED_BASIS,) + ((price_level_note,) if price_level_note else ())
+    basis = deflated_basis(price_level_year) if deflated and price_level_year else UNDEFLATED_BASIS
+    notes: tuple[str, ...] = (basis,) + ((price_level_note,) if price_level_note else ())
     score, value = combine(
         MODEL,
         components(year, previous, usd_per_unit, price_level if deflated else None),

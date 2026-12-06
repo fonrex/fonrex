@@ -28,6 +28,16 @@ def test_1968_is_100():
 def test_a_year_not_published_yet_takes_the_year_before_and_says_which():
     level = rebased_index(OBSERVATIONS, 2026)
     assert (level.year, level.index) == (2025, Decimal("128.801") / Decimal("18.246") * 100)
+    assert level.reason is None
+    assert (
+        level.warning
+        == level.note
+        == ("GNP price-level index of 2026 not published yet: the one of 2025 taken")
+    )
+
+
+def test_a_year_published_has_no_warning():
+    assert rebased_index(OBSERVATIONS, 2025).note is None
 
 
 def test_not_further_back_than_one_year():

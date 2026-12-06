@@ -3,6 +3,8 @@
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from ratios.inputs import ConceptChange, Line, MarketInputs, YearInputs
 from ratios.reasons import Reason
 from scores.altman import Z_DOUBLE_PRIME, Z_ORIGINAL, altman
@@ -297,9 +299,9 @@ def test_ohlson_deflated_by_the_price_level_index_is_on_ohlson_scale():
     score = ohlson(year(**O_N), year(N1, net_income=-20), Decimal(1), index, 2024)
     assert score.components["size"].value == (Decimal(1000) / index).ln()
     assert score.value == _o_score((Decimal(1000) / index).ln())
-    assert score.zone == (
-        "likely_bankrupt" if score.probability > Decimal("0.038") else "unlikely_bankrupt"
-    )
+    # O about 1.014, a probability of about 73 %: far above Ohlson's cut-off.
+    assert score.zone == "likely_bankrupt"
+    assert float(score.probability) == pytest.approx(0.7338075712732142)
     assert score.notes == (
         "size: ln of total assets in US dollars at the fiscal year end rate over the US GNP "
         "price-level index of 2024 (1968 = 100), as Ohlson (1980); above a 0.038 "
@@ -339,3 +341,10 @@ def test_ohlson_without_the_index_has_no_zone_and_says_why():
         "deflator; Ohlson's 0.038 cut-off does not apply on this scale",
         "no GNP price-level index for 2024 nor the 1 year(s) before",
     )
+
+
+def test_ohlson_says_when_the_index_is_the_one_of_an_earlier_year():
+    note = "GNP price-level index of 2025 not published yet: the one of 2024 taken"
+    score = ohlson(year(**O_N), year(N1, net_income=-20), Decimal(1), Decimal(700), 2024, note)
+    assert score.zone is not None
+    assert score.notes[1] == note

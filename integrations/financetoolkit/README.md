@@ -1,0 +1,112 @@
+# FinanceToolkit from your Fonrex instance
+
+[FinanceToolkit](https://github.com/JerBouma/FinanceToolkit) computes ratios, models and
+scores from statements and daily prices. It usually downloads them from Financial Modeling
+Prep or Yahoo Finance. This helper gives it your instance's data instead: the statements
+Fonrex has checked (the SEC or ESEF filing first, then Yahoo for the same year and
+currency) and your stored prices.
+
+It runs in a notebook, wherever FinanceToolkit runs. It reads the HTTP API of your
+instance with a read-only key and never touches the database. Neither the helper nor
+FinanceToolkit is in the API image: FinanceToolkit is not a dependency of Fonrex, and
+`.dockerignore` leaves this folder out.
+
+## Set-up
+
+In the notebook's environment:
+
+```bash
+pip install financetoolkit httpx pandas
+```
+
+Copy [`fonrex_financetoolkit.py`](fonrex_financetoolkit.py) next to the notebook. It needs
+pandas only, and you pass it the HTTP client. Then create a read-only key on the instance
+(`FONREX_READ_ONLY_API_KEYS` in `.env`): it can read every route the helper calls, and
+it cannot clear the cache, clean the database or ingest through a `POST`.
+
+## Use
+
+```python
+import httpx
+from financetoolkit import Toolkit
+from fonrex_financetoolkit import fetch_inputs
+
+headers = {"Authorization": "Bearer <read-only key>"}
+with httpx.Client(base_url="http://localhost:8000", headers=headers, timeout=60) as client:
+    inputs = fetch_inputs(client, ["AAPL", "MSFT"], years=10)
+
+for warning in inputs.warnings:
+    print(warning)
+
+toolkit = Toolkit(**inputs.toolkit_kwargs())
+toolkit.ratios.collect_profitability_ratios()
+toolkit.models.get_piotroski_score()
+```
+
+`listings` chooses one listing of a ticker shared by several, as the routes of Fonrex do:
+`fetch_inputs(client, ["AIR"], listings={"AIR": {"exchange": "XPAR"}})`.
+
+Read `inputs.warnings` before using the figures. They tell you:
+
+- which lines Fonrex derived rather than read from a filing (for example the income
+  before tax, the total debt or the total liabilities);
+- which lines were read from another concept than the year before;
+- whether the statements change currency over the years;
+- whether the company is a bank or an insurer;
+- whether the listing and the statements are in two currencies.
+
+## What the helper reads
+
+| Route | What for |
+| --- | --- |
+| `GET /statements/{ticker}?years=…` | The annual lines the ratios and scores of Fonrex read, each with its source |
+| `GET /eod/{ticker}?period=max` | The daily prices of the listing. `/eod` ingests a listing it holds nothing of |
+
+## Conventions
+
+- **Names.** Each line is written under FinanceToolkit's normalized names (for example
+  `total_equity` becomes both `Total Shareholder Equity` and `Total Equity`), so no
+  `format_location` is needed. The full map is `LINE_NAMES` in the helper.
+- **Signs.** Capital expenditure, dividends paid and shares repurchased are negative, as
+  in the statements FinanceToolkit downloads (outflows negative). Interest expense and
+  D&A stay positive. Fonrex itself serves them all as positive amounts.
+- **Computed lines.** FinanceToolkit also reads cost of goods sold, EBIT, EBITDA, free
+  cash flow, net debt, cash and short-term investments, and goodwill and intangibles. The
+  helper computes them the way Fonrex does, and only when every line they need is there.
+  A line Fonrex does not have is left out, never set to zero. One exception: short-term
+  investments that are not published count as zero in the net debt, as in the ratios of
+  Fonrex.
+- **Periods.** The columns are the fiscal year ends. FinanceToolkit labels each one with
+  the calendar year most of the fiscal year falls in, and values its market ratios at the
+  price of that calendar year end. Fonrex uses the price of the fiscal year end, so for an
+  issuer whose fiscal year does not end in December, the valuation ratios of the two
+  differ.
+- **Currencies.** Prices quoted in pence (`GBX`), `ZAC` or `ILA` are divided into the
+  major unit. Prices and statements in two currencies are not converted: FinanceToolkit's
+  valuation ratios would mix them, and a warning says so.
+- **The start date.** FinanceToolkit keeps the last five years by default.
+  `toolkit_kwargs()` sets `start_date` to the start of the earliest fiscal year read.
+
+## What still reaches the network
+
+`toolkit_kwargs()` passes `api_key=""`, `use_cached_data=False` and
+`benchmark_ticker=None`. FinanceToolkit then has no Financial Modeling Prep plan, writes no
+cache and downloads no benchmark. A model that needs a risk-free rate (Sharpe, CAPM, WACC)
+still downloads US Treasury yields from Yahoo Finance, whatever the currency of the
+listing. `GET /risk/{ticker}` of your instance gives a Sharpe ratio on the short-term rate
+of the listing's own currency.
+
+## Differences from the figures of Fonrex
+
+`GET /ratios/{ticker}` and `GET /scores/{ticker}` compute from the same lines. The
+differences come from FinanceToolkit's own conventions, not from the data:
+
+- the share price of the calendar year end;
+- the dividend yield;
+- net debt, from which Fonrex also subtracts the short-term investments;
+- Piotroski's share criterion;
+- Ohlson's size term, which Fonrex measures in US dollars deflated by the US GNP
+  price-level index.
+
+On the same statements, the shared figures match within 1e-12
+(`tests/test_ratios_reference.py`).

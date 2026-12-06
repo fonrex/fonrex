@@ -34,6 +34,8 @@ enriched_assets.csv
 
 # Tests and dev tools
 tests/
+# Client helpers that run in a notebook, not in the API
+integrations/financetoolkit/
 scratch/
 .pytest_cache/
 .ruff_cache/

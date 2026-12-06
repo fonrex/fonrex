@@ -1,0 +1,274 @@
+"""The FinanceToolkit inputs built from the answers of a Fonrex instance.
+
+FinanceToolkit is not installed: the frames are checked against the format its
+``Toolkit`` takes (two index levels, ticker and line, for the statements; two column
+levels, field and ticker, for the prices), and the statements are read from the real
+``GET /statements/{ticker}`` route on the fixed statements of the reference values.
+"""
+
+from datetime import date
+from decimal import Decimal
+
+import httpx
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+from test_ratios_route import DATA, FakeStatements, service
+
+from financials.statement_years import SEC, YAHOO, StatementYear
+from integrations.financetoolkit import fonrex_financetoolkit as ft
+from main import app
+from ratios.inputs import ConceptChange, Line
+from valuation.currency import MINOR_UNITS
+
+
+def line(value, source="sec", concept=None, derived=False):
+    return {"value": value, "source": source, "concept": concept, "derived": derived}
+
+
+def statements_answer(**extra):
+    answer = {
+        "ticker": "ACME",
+        "years": [
+            {
+                "period_end": "2025-09-27",
+                "currency": "USD",
+                "lines": {
+                    "revenue": line(100.0),
+                    "gross_profit": line(40.0),
+                    "operating_income": line(20.0),
+                    "depreciation_amortization": line(5.0),
+                    "operating_cashflow": line(30.0),
+                    "capex": line(8.0),
+                    "dividends_paid": line(3.0),
+                    "stock_repurchases": line(4.0),
+                    "total_debt": line(50.0, derived=True, concept="Borrowings + Leases"),
+                    "cash_and_equivalents": line(12.0),
+                    "total_equity": line(70.0),
+                },
+                "concept_changes": {
+                    "ppe_net": {"previous": "PropertyPlantAndEquipmentNet", "current": "Other"}
+                },
+            },
+            {
+                "period_end": "2024-09-28",
+                "currency": "USD",
+                "lines": {"revenue": line(90.0), "interest_expense": line(2.0, "yahoo")},
+            },
+        ],
+        "warnings": [],
+    }
+    answer.update(extra)
+    return answer
+
+
+def eod_answer(currency="USD"):
+    return {
+        "ticker": "ACME",
+        "listing": {"ticker": "ACME", "currency": currency},
+        "data": [
+            {
+                "Date": day,
+                "Open": price,
+                "High": price,
+                "Low": price,
+                "Close": price,
+                "Adj Close": price,
+                "Volume": 10,
+            }
+            for day, price in (("2025-09-26", 150.0), ("2025-09-25", 148.0))
+        ],
+    }
+
+
+class TestStatements:
+    def test_the_lines_under_the_names_of_financetoolkit(self):
+        frames, _ = ft.statement_frames("ACME", statements_answer())
+        income, balance, cash = frames["income"], frames["balance"], frames["cash"]
+        assert list(income.columns) == ["2025-09-27", "2024-09-28"]
+        assert income.loc["Revenue", "2025-09-27"] == 100.0
+        assert income.loc["Operating Income", "2025-09-27"] == income.loc["EBIT", "2025-09-27"]
+        assert balance.loc["Total Shareholder Equity", "2025-09-27"] == 70.0
+        assert balance.loc["Total Equity", "2025-09-27"] == 70.0
+        assert cash.loc["Operating Cash Flow", "2025-09-27"] == 30.0
+        assert income.loc["Interest Expense", "2024-09-28"] == 2.0
+
+    def test_outflows_are_negative_and_expenses_positive(self):
+        frames, _ = ft.statement_frames("ACME", statements_answer())
+        cash = frames["cash"]
+        assert cash.loc["Capital Expenditure", "2025-09-27"] == -8.0
+        assert cash.loc["Property, Plant and Equipment", "2025-09-27"] == -8.0
+        assert cash.loc["Dividends Paid", "2025-09-27"] == -3.0
+        assert cash.loc["Common Stock Purchased", "2025-09-27"] == -4.0
+        assert frames["income"].loc["Depreciation and Amortization", "2025-09-27"] == 5.0
+
+    def test_computed_lines_only_from_lines_all_published(self):
+        frames, _ = ft.statement_frames("ACME", statements_answer())
+        income, balance, cash = frames["income"], frames["balance"], frames["cash"]
+        assert income.loc["Cost of Goods Sold", "2025-09-27"] == 60.0
+        assert income.loc["EBITDA", "2025-09-27"] == 25.0
+        assert cash.loc["Free Cash Flow", "2025-09-27"] == 22.0
+        # Short-term investments not published count as zero, as in the ratios.
+        assert balance.loc["Net Debt", "2025-09-27"] == 38.0
+        # 2024: revenue without gross profit gives no cost of goods sold.
+        assert pd.isna(income.loc["Cost of Goods Sold", "2024-09-28"])
+        assert "Goodwill and Intangible Assets" not in balance.index
+
+    def test_a_line_not_published_is_absent_never_zero(self):
+        frames, _ = ft.statement_frames("ACME", statements_answer())
+        assert "Inventory" not in frames["balance"].index
+        assert pd.isna(frames["income"].loc["Gross Profit", "2024-09-28"])
+
+    def test_what_the_reader_must_know(self):
+        answer = statements_answer(financial_company=True, warnings=["no SEC filer"])
+        answer["years"][1]["currency"] = "EUR"
+        _, warnings = ft.statement_frames("ACME", answer)
+        assert warnings[0] == "ACME: no SEC filer"
+        assert any("several currencies (EUR, USD)" in text for text in warnings)
+        assert any("a bank or an insurer" in text for text in warnings)
+        assert "ACME 2025-09-27: derived by Fonrex: total_debt" in warnings
+        assert (
+            "ACME 2025-09-27: ppe_net read from Other instead of "
+            "PropertyPlantAndEquipmentNet the year before"
+        ) in warnings
+
+
+class TestPrices:
+    def test_daily_prices_oldest_first(self):
+        frame, warnings = ft.price_frame("ACME", eod_answer(), "USD")
+        assert list(frame.index) == [pd.Timestamp("2025-09-25"), pd.Timestamp("2025-09-26")]
+        assert list(frame.columns) == ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
+        assert warnings == []
+
+    @pytest.mark.parametrize("currency", ["GBp", "GBX"])
+    def test_pence_are_divided_into_pounds(self, currency):
+        frame, warnings = ft.price_frame("ACME", eod_answer(currency), "GBP")
+        assert frame["Adj Close"].iloc[-1] == 1.5
+        assert frame["Volume"].iloc[-1] == 10
+        assert warnings == ["ACME: prices in GBX divided by 100 into GBP"]
+
+    def test_prices_and_statements_in_two_currencies_are_said(self):
+        _, warnings = ft.price_frame("ACME", eod_answer("USD"), "EUR")
+        assert warnings == [
+            "ACME: prices in USD, statements in EUR: the valuation ratios of "
+            "FinanceToolkit would mix both currencies"
+        ]
+
+    def test_no_prices(self):
+        frame, warnings = ft.price_frame("ACME", {"data": []})
+        assert frame.empty
+        assert warnings == ["ACME: no daily prices stored"]
+
+    def test_the_minor_units_are_those_of_fonrex(self):
+        assert {
+            code: (major, Decimal(factor)) for code, (major, factor) in ft.MINOR_UNITS.items()
+        } == (MINOR_UNITS)
+
+
+class TestToolkitInputs:
+    def test_the_format_toolkit_takes(self):
+        inputs = ft.toolkit_inputs(
+            {"ACME": statements_answer(), "OTHER": statements_answer()},
+            {"ACME": eod_answer(), "OTHER": eod_answer()},
+        )
+        assert inputs.tickers == ["ACME", "OTHER"]
+        for frame in (inputs.balance, inputs.income, inputs.cash):
+            assert frame.index.nlevels == 2
+            assert set(frame.index.get_level_values(0)) == {"ACME", "OTHER"}
+        assert inputs.income.loc[("ACME", "Revenue"), "2025-09-27"] == 100.0
+        assert inputs.historical.columns.nlevels == 2
+        assert inputs.historical[("Adj Close", "OTHER")].iloc[-1] == 150.0
+        assert inputs.start_date == "2023-09-29"
+
+    def test_the_arguments_set_up_no_download(self):
+        inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {"ACME": eod_answer()})
+        kwargs = inputs.toolkit_kwargs()
+        assert (kwargs["api_key"], kwargs["use_cached_data"], kwargs["benchmark_ticker"]) == (
+            "",
+            False,
+            None,
+        )
+        assert kwargs["start_date"] == "2023-09-29"
+        assert kwargs["historical"] is inputs.historical
+
+    def test_a_ticker_without_prices(self):
+        inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {})
+        assert inputs.historical.empty
+        assert "ACME: no daily prices read" in inputs.warnings
+
+
+class InstanceClient:
+    """The instance: ``/statements`` answered by the real route, ``/eod`` canned."""
+
+    def __init__(self, client):
+        self.client = client
+        self.calls = []
+
+    def get(self, url, *, params=None):
+        self.calls.append((url, dict(params or {})))
+        if url.startswith("/eod/"):
+            return httpx.Response(200, json=eod_answer(), request=httpx.Request("GET", url))
+        return self.client.get(url, params=params)
+
+
+@pytest.fixture
+def instance():
+    names = ("ratios_service", "redis_client", "db_available")
+    originals = {name: getattr(app.state, name, None) for name in names}
+    with TestClient(app) as test_client:
+        started = {name: getattr(app.state, name, None) for name in names}
+        app.state.ratios_service = service()
+        app.state.redis_client = None
+        app.state.db_available = True
+        yield InstanceClient(test_client)
+        for name, value in started.items():
+            setattr(app.state, name, value)
+    for name, value in originals.items():
+        setattr(app.state, name, value)
+
+
+class TestFromTheInstance:
+    def test_the_statements_route_feeds_the_toolkit(self, instance):
+        inputs = ft.fetch_inputs(instance, ["XYZ"], years=3)
+        latest = DATA["years"]["2025-12-31"]
+        income = inputs.income.loc["XYZ"]
+        assert list(income.columns) == ["2025-12-31", "2024-12-31", "2023-12-31"]
+        assert income.loc["Revenue", "2025-12-31"] == pytest.approx(latest["revenue"])
+        assert inputs.cash.loc[("XYZ", "Capital Expenditure"), "2025-12-31"] == pytest.approx(
+            -latest["capex"]
+        )
+        assert inputs.balance.loc[("XYZ", "Minority Interest"), "2025-12-31"] == pytest.approx(
+            latest["minority_interest"]
+        )
+        assert instance.calls == [
+            ("/statements/XYZ", {"years": 3}),
+            ("/eod/XYZ", {"period": "max"}),
+        ]
+
+    def test_the_listing_chosen_is_asked(self, instance):
+        ft.fetch_inputs(instance, ["XYZ"], listings={"XYZ": {"exchange": "XNYS"}})
+        assert instance.calls[0] == ("/statements/XYZ", {"years": 10, "exchange": "XNYS"})
+        assert instance.calls[1] == ("/eod/XYZ", {"period": "max", "exchange": "XNYS"})
+
+    def test_a_derived_line_and_a_changed_concept_reach_the_warnings(self, instance):
+        year = StatementYear(
+            date(2025, 12, 31),
+            "EUR",
+            SEC,
+            {
+                "revenue": Line(Decimal("10"), SEC, "Revenue"),
+                "income_before_tax": Line(Decimal("3"), SEC, "a + b", derived=True),
+                "inventory": Line(Decimal("2"), YAHOO),
+            },
+            concept_changes={"ppe_net": ConceptChange("A", "B")},
+        )
+        app.state.ratios_service = service(FakeStatements(years=[year]))
+        inputs = ft.fetch_inputs(instance, ["XYZ"])
+        assert "XYZ 2025-12-31: derived by Fonrex: income_before_tax" in inputs.warnings
+        assert "XYZ 2025-12-31: ppe_net read from B instead of A the year before" in inputs.warnings
+        assert any("prices in USD, statements in EUR" in text for text in inputs.warnings)
+
+    def test_an_error_of_the_instance_is_raised(self, instance):
+        app.state.ratios_service = None
+        with pytest.raises(Exception, match="503 Service Unavailable"):
+            ft.fetch_inputs(instance, ["XYZ"])

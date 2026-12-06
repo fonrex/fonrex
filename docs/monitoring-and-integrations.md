@@ -137,6 +137,15 @@ flowchart LR
 - The manifest (`appsscript.json`) has no fixed list of callable hosts, since the URL is the user's; `tests/test_docs_consistency.py` fails if a hosted API host comes back in the script or the documents.
 - User documentation: [fonrex-sheets-connector/README.md](../fonrex-sheets-connector/README.md).
 
+### FinanceToolkit (client side)
+
+`integrations/financetoolkit/fonrex_financetoolkit.py` builds the inputs of FinanceToolkit's `Toolkit` (`historical`, `balance`, `income`, `cash`) from the answers of an instance (issue #70, phase 5). It is not part of the API: `.dockerignore` leaves the folder out, and FinanceToolkit is not a dependency of Fonrex.
+
+- It needs pandas only; the caller passes the HTTP client (`httpx.Client` with a read-only key), so the module creates none (rule 1). It reads `GET /statements/{ticker}` (the lines of the ratios and scores, with their sources) and `GET /eod/{ticker}?period=max`, never the database: the notebook is not on the server.
+- The lines go under FinanceToolkit's normalized names (`LINE_NAMES`), the outflows negative as in its own downloads, the lines it reads and Fonrex computes (cost of goods sold, EBITDA, free cash flow, net debt…) only from lines all published; prices of a minor unit are divided into the major one; derived lines, changed concepts, mixed currencies and banks are returned as `warnings`.
+- `toolkit_kwargs()` passes `api_key=""`, `use_cached_data=False`, `benchmark_ticker=None` and the `start_date` of the earliest fiscal year; a model needing a risk-free rate still asks Yahoo Finance for the US Treasury yields.
+- User documentation: [integrations/financetoolkit/README.md](../integrations/financetoolkit/README.md).
+
 ### Outbound Relay (not part of this repository)
 
 Sites increasingly refuse direct requests from a personal connection. The planned answer, Fonrex Relay, is a separate project still in development: a relay of pages that an instance may route its provider requests through. It neither stores nor serves financial data, and Fonrex does not depend on it. The only part that lives here is the generic outbound proxy setting of the provider HTTP layer (`FONREX_PROXY_URL`, optionally limited to some providers with `FONREX_PROXY_PROVIDERS`), which works with any HTTP proxy.

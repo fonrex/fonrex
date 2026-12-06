@@ -3,7 +3,7 @@
 ## Current State
 
 - **Verification**: `make fast` (rapid static & guard loop) and `make ci` (full quality gate after any harness or code change)
-- **Active focus**: the lines the ratios derive (debt, leases, minority interests, liabilities, SG&A), follow-up of phase 4 of issue #70, branch `feat/statements-ratio-lines` (see Active / Multi-Session Work below)
+- **Active focus**: FinanceToolkit fed from the HTTP API, phase 5 of issue #70, branch `feat/financetoolkit-inputs` (see Active / Multi-Session Work below)
 
 ## Active / Multi-Session Work
 
@@ -54,6 +54,10 @@
   3. Done: `financials/statement_years.py` derives the total debt (D18: borrowings + leases), the total liabilities (D9) and the SG&A (D10, D14) of a filing when no source publishes them, and reads the minority interests (enterprise value); `scripts/statements_coverage.py` counts a line derived from the parts of a filing.
   Decisions (to write on the issue): D30, measured, the Piotroski share criterion stays on the share count (D25 a): no published line tells an equity offering from the shares of the employee plans (160 of the 196 filers above 10 billion dollars that tag `ProceedsFromIssuanceOfCommonStock` give a positive amount, 38 tag the options exercised apart; `StockIssuedDuringPeriodValueNewIssues` positive at Cisco, NVIDIA, Meta, Visa, Salesforce), so no Yahoo column and no migration 032 (C2 closed); D31 the US GAAP leases are the operating leases (the finance leases most often within the debt lines); D32 a debt part not tagged next to the non-current or long-term debt counts as zero, leases without borrowings give no total debt, nor one part of the leases without the other (Copilot review of #93); D33 a line Yahoo gives for the same year comes before a line derived from a filing, as for the income before tax.
   Next: `make ci`; on an instance, `docker compose exec fonrex-api python scripts/load_sec.py --force` (the SEC keeps only the concepts read in `xbrl_facts`; the ESEF keeps every total, nothing to read again), then `scripts/statements_coverage.py`, its report in the pull request.
+- **FinanceToolkit fed from the HTTP API, phase 5 of issue #70**: branch `feat/financetoolkit-inputs`, one commit per step, one pull request.
+  1. Done: `GET /statements/{ticker}` (`routers/statements.py`, `RatiosService.statement_lines`): the lines the ratios and scores read, each with its source, concept and derived flag, the concepts changed, a bank or an insurer said; not cached (nothing drops a cached answer when the statements are enriched again).
+  2. Done: `integrations/financetoolkit/` (left out of the image by `.dockerignore`): `fonrex_financetoolkit.py` builds `Toolkit(historical=..., balance=..., income=..., cash=...)` from `/statements` and `/eod` with a client the caller passes, FinanceToolkit's normalized names, outflows negative, `api_key=""`, `use_cached_data=False`, `benchmark_ticker=None`; its guide in `README.md`. FinanceToolkit is not installed anywhere in the project: the format was read from its source (2.3.x, `normalization_model.py`, `helpers.py`, `normalization/*.csv`) on 2026-12-06.
+  Next: run it once in a notebook against an instance with FinanceToolkit installed (AAPL, AIR.PA), then open the pull request; tick 5.1 on issue #70.
 - **News of ZoneBourse, Boursorama and Investing.com, issue #68**: branch `fix/news-provider-mappings`, rebased on `main` after #84 (`git rebase --onto origin/main`); open one pull request that closes #68. One commit per step:
   1. Done: `NewsService` stores the quote page a provider finds by its search (`remember_mapping`, `asset_mappings` row of the listing, never over a `manual` one); a provider whose page belongs to one place (`mapping_scope = "listing"`) never reads the mapping of another listing.
   2. Done: ZoneBourse — `/actualite/` (singular), `table#newsScreener`, page found by `ZoneBourseProvider.resolve_page_url`.

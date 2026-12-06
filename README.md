@@ -141,7 +141,7 @@ liquidity, efficiency, solvency, valuation at the share price of each year end) 
 `GET /scores/{ticker}` its Piotroski, Altman, Beneish and Ohlson scores with their components,
 from the SEC or ESEF filing first, then Yahoo's statements; each figure names its sources and
 says why it is `null` when it is. `GET /statements/{ticker}` gives the statement lines they read,
-each with its source, for a notebook.
+each with its source, for a notebook ([FinanceToolkit](integrations/financetoolkit/README.md)).
 
 ### News (7 providers)
 
@@ -157,6 +157,7 @@ Finance, deduplicated by URL and by title similarity.
 | **[OpenBB Workspace](integrations/openbb/README.md)** | Your instance as a data source: quotes, fundamentals, DCF, technical charts, news, macro rates, futures positioning, factors, risk, ratios and scores in ready-made dashboards — 32 available widgets |
 | **[Google Sheets](fonrex-sheets-connector/README.md)** | Fundamentals, DCF values and indicators in a spreadsheet, with a read-only key |
 | **Python & Jupyter** | Plain REST and JSON with `httpx` or `requests` and pandas — see the [notebook guide](https://fonrex.io/docs/guides/python-jupyter) |
+| **[FinanceToolkit](integrations/financetoolkit/README.md)** | Its ratios and models on the statements and prices of your instance, read with a read-only key |
 | **[Zipline](docs/zipline-bundle.md)** | A data bundle reading your stored prices, for backtests |
 
 ---

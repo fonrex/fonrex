@@ -29,7 +29,8 @@ scores read one ``StatementYear`` per fiscal year, built here without input or o
     short-term borrowings. A part not tagged next to the non-current or long-term debt
     counts as zero (a company without commercial paper does not tag it); no borrowings
     tagged, no total debt. The leases are their total, else the current and non-current
-    parts tagged, else none (IFRS 16: every lease; US GAAP: the operating leases, whose
+    parts, both tagged: one part alone gives no total debt, the total of the leases being
+    unknown; no lease tagged, the borrowings alone (IFRS 16: every lease; US GAAP: the operating leases, whose
     finance leases are most often within the debt lines);
   - the total liabilities of a filing (D9) are the equity and liabilities less the equity
     with the minority interests (else the owners' equity plus the minority interests
@@ -200,13 +201,17 @@ def _borrowings(year: FilingYear) -> tuple[Decimal, list[str]] | None:
 def filing_derived(year: FilingYear, source: str) -> dict[str, Line]:
     """The figures derived from the components of a filing year (D9, D10, D18)."""
     derived: dict[str, Line] = {}
+    figures = year.figures
 
     def keep(name: str, total: tuple[Decimal, list[str]] | None, *, signs: str = "+") -> None:
         if total is not None:
             derived[name] = Line(total[0], source, f" {signs} ".join(total[1]), derived=True)
 
     borrowings = _borrowings(year)
-    if borrowings is not None:
+    parts = [
+        name in figures for name in ("current_lease_liabilities", "noncurrent_lease_liabilities")
+    ]
+    if borrowings is not None and ("lease_liabilities" in figures or all(parts) or not any(parts)):
         leases = _sum(year, ("lease_liabilities",)) or _sum(
             year, ("current_lease_liabilities", "noncurrent_lease_liabilities")
         )
@@ -214,7 +219,6 @@ def filing_derived(year: FilingYear, source: str) -> dict[str, Line]:
             borrowings = (borrowings[0] + leases[0], borrowings[1] + leases[1])
         keep("total_debt", borrowings)
 
-    figures = year.figures
     total = figures.get("equity_and_liabilities")
     equity = _sum(year, ("equity_with_minorities",))
     if equity is None and "total_equity" in figures:

@@ -191,6 +191,41 @@ class TestDerivedFromComponents:
         line = merge_years(filing, SEC, [])[0].lines["total_debt"]
         assert (line.value, line.concept) == (850, "LongTermDebtNoncurrent + LongTermDebtCurrent")
 
+    def test_both_parts_of_the_leases_are_summed_without_their_total(self):
+        filing = [
+            filing_year(
+                END,
+                borrowings=(900, "DebtLongtermAndShorttermCombinedAmount"),
+                current_lease_liabilities=(20, "OperatingLeaseLiabilityCurrent"),
+                noncurrent_lease_liabilities=(80, "OperatingLeaseLiabilityNoncurrent"),
+            )
+        ]
+        line = merge_years(filing, SEC, [])[0].lines["total_debt"]
+        assert line.value == 1000
+        assert line.concept == (
+            "DebtLongtermAndShorttermCombinedAmount + OperatingLeaseLiabilityCurrent"
+            " + OperatingLeaseLiabilityNoncurrent"
+        )
+
+    def test_one_part_of_the_leases_alone_gives_no_total_debt(self):
+        """The total of the leases is then unknown: a partial sum would understate the debt."""
+        for part, concept in (
+            ("current_lease_liabilities", "OperatingLeaseLiabilityCurrent"),
+            ("noncurrent_lease_liabilities", "OperatingLeaseLiabilityNoncurrent"),
+        ):
+            filing = [
+                filing_year(
+                    END,
+                    borrowings=(900, "DebtLongtermAndShorttermCombinedAmount"),
+                    **{part: (80, concept)},
+                )
+            ]
+            assert "total_debt" not in merge_years(filing, SEC, [])[0].lines, part
+
+    def test_no_lease_tagged_gives_the_borrowings_alone(self):
+        filing = [filing_year(END, borrowings=(900, "DebtLongtermAndShorttermCombinedAmount"))]
+        assert merge_years(filing, SEC, [])[0].lines["total_debt"].value == 900
+
     def test_the_total_debt_yahoo_gives_for_the_year_comes_first(self):
         filing = [filing_year(END, borrowings=(900, "DebtLongtermAndShorttermCombinedAmount"))]
         rows = [stored("balance", END, total_debt=Decimal(1000))]

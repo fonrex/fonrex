@@ -213,7 +213,20 @@ class TestPriceLevelSeries:
     def test_the_whole_history_from_1929_then_the_last_three_years(self):
         rates = service(series=GNP_DEFLATOR_SERIES)
         assert rates.first_month(None) == date(1929, 1, 1)
-        assert rates.first_month(NOW) == date(2023, 11, 1)
+        # 36 months before 2026-11 is 2023-11: the year 2023 is read again whole.
+        assert rates.first_month(NOW) == date(2023, 1, 1)
+
+    async def test_a_first_month_asked_is_the_first_day_of_its_year(self):
+        asked = []
+
+        async def read(start):
+            asked.append(start)
+            return None
+
+        rates = ShortRates(lambda: None, read, now=lambda: NOW, series=GNP_DEFLATOR_SERIES)  # type: ignore[arg-type]
+        rates.last_reading = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        load = await rates.refresh(start=date(1950, 6, 1))
+        assert asked == [date(1950, 1, 1)] and load.start == date(1950, 1, 1)
 
     async def test_one_row_a_year_as_an_index(self):
         session = RecordingSession()
@@ -335,7 +348,14 @@ class TestScript:
         assert (arguments.start, arguments.force) == (date(2020, 3, 1), True)
 
     @pytest.mark.parametrize(
-        "argv", [["--start", "2020"], ["--start", "2020-13"], ["--start", "1989-12"]]
+        "argv",
+        [
+            ["--start", "2020"],
+            ["--start", "2020-13"],
+            ["--start", "1989-12"],
+            ["--start", "1950-01", "--source", "oecd"],
+            ["--start", "1928-12", "--source", "fred"],
+        ],
     )
     def test_a_month_refused(self, argv, capsys):
         from scripts import load_short_rates
@@ -343,6 +363,12 @@ class TestScript:
         with pytest.raises(SystemExit):
             load_short_rates.parse_arguments(argv)
         assert "--start" in capsys.readouterr().err
+
+    def test_a_first_month_before_1990_for_fred_only(self):
+        from scripts import load_short_rates
+
+        arguments = load_short_rates.parse_arguments(["--start", "1950-01", "--source", "fred"])
+        assert arguments.start == date(1950, 1, 1)
 
     def test_the_lines_printed(self):
         from scripts import load_short_rates

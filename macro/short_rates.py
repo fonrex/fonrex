@@ -198,12 +198,20 @@ class ShortRates:
                 )
             )
 
+    def period_of(self, day: date) -> date:
+        """The first day of the period of ``day``: of its year for an annual series, of
+        its month otherwise, as the periods are stored."""
+        if self.rate_series.frequency == "annual":
+            return date(day.year, 1, 1)
+        return date(day.year, day.month, 1)
+
     def first_month(self, last_reading: datetime | None) -> date:
-        """The first month a reading asks for: the whole history the first time."""
+        """The first period a reading asks for: the whole history the first time."""
         first = self.rate_series.first_period
         if last_reading is None:
             return first
-        return max(first, months_before(_utc(self.now()).date(), self.rate_series.revised_months))
+        revised = months_before(_utc(self.now()).date(), self.rate_series.revised_months)
+        return max(first, self.period_of(revised))
 
     async def refresh(self, *, force: bool = False, start: date | None = None) -> RatesLoad:
         """Read the rates of every area, unless they were read recently (always with
@@ -225,7 +233,7 @@ class ShortRates:
                         reason=f"{reason} (at {failed_at:%Y-%m-%d %H:%M} UTC; asked again "
                         f"{int(self.retry_after.total_seconds() // 60)} minutes after)",
                     )
-            first = start or self.first_month(last)
+            first = self.period_of(start) if start else self.first_month(last)
             result = RatesLoad(FAILED, last, first)
             publisher = self.rate_series.publisher
             try:

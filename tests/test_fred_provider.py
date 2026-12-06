@@ -90,6 +90,8 @@ class TestAnswersThatCannotBeRead:
             (HEADER + "\n2025-01-01,-3", "'-3' is not an index"),
             (HEADER + "\n2025-01-01,NaN", "'NaN' is not an index"),
             (HEADER + "\n2025-01-01,128.8\n2025-01-01,128.9", "2025-01-01 is given twice"),
+            (HEADER + "\n2025-07-01,128.8", "2025-07-01 is not the first day of a year"),
+            (HEADER + "\n2025-01-02,128.8", "2025-01-02 is not the first day of a year"),
         ],
     )
     def test_nothing_is_kept(self, text, message):

@@ -85,6 +85,10 @@ def parse_fred_csv(text: str, series: str) -> list[ShortRate]:
         if len(row) != 2:
             raise FredError(f"line {line}: {len(row)} cells for 2 columns")
         day = _day(row[0], line)
+        if (day.month, day.day) != (1, 1):
+            # An annual series of FRED dates a year by its first day: another day is not
+            # the series asked, and would be stored as a second period of its year.
+            raise FredError(f"line {line}: {day} is not the first day of a year")
         value = _index(row[1], line)
         if value is None:
             continue

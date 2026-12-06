@@ -71,8 +71,10 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--start",
         type=month,
-        help=f"first month read, YYYY-MM (default: {FIRST_PERIOD:%Y-%m} the first time, "
-        "then the last 24 months)",
+        help="first month read, YYYY-MM, not before the first period of the sources read "
+        f"(OECD and SONIA {FIRST_PERIOD:%Y-%m}, FRED {GNP_DEFLATOR_SERIES.first_period:%Y-%m}; default: the whole history "
+        "the first time, then the months each source revises; the year of the month for "
+        "an annual series)",
     )
     parser.add_argument("--force", action="store_true", help="read even when up to date")
     parser.add_argument(
@@ -81,8 +83,12 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="read one source only (default: every source)",
     )
     arguments = parser.parse_args(argv)
-    if arguments.start is not None and arguments.start < FIRST_PERIOD:
-        parser.error(f"--start is before {FIRST_PERIOD:%Y-%m}")
+    if arguments.start is not None:
+        names = [arguments.source] if arguments.source else list(SOURCES)
+        first = max(SOURCES[name][1].first_period for name in names)
+        if arguments.start < first:
+            sources = arguments.source or "every source"
+            parser.error(f"--start is before {first:%Y-%m}, the first period of {sources}")
     return arguments
 
 

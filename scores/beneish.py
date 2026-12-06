@@ -1,6 +1,6 @@
 """Beneish M-score: eight indices comparing a fiscal year with the year before.
 
-As in FinanceToolkit 2.3.4 (``beneish_model.py``):
+Beneish (1999), "The Detection of Earnings Manipulation", the eight-variable model:
 
 * DSRI = (receivables / revenue)(N) / (receivables / revenue)(N-1)
 * GMI = gross margin(N-1) / gross margin(N)
@@ -13,6 +13,12 @@ As in FinanceToolkit 2.3.4 (``beneish_model.py``):
 
 M = -4.84 + 0.92 DSRI + 0.528 GMI + 0.404 AQI + 0.892 SGI + 0.115 DEPI - 0.172 SGAI
 + 4.679 TATA - 0.327 LVGI; above -1.78, the company is a likely manipulator.
+
+Two departures from the paper, for want of its lines: DEPI reads the depreciation and
+amortization (Beneish: the depreciation alone, which Fonrex does not keep apart), and
+TATA the total accruals from the cash flow statement, net income less operating cash flow
+(Beneish: the change of working capital accounts less the depreciation), as Beneish, Lee
+and Nichols (2013) compute them.
 
 An index of two years whose line is read from another concept in N than in N-1 (the net
 PP&E of Airbus with its right-of-use assets from 2024) is ``None`` with

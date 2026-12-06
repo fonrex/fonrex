@@ -1,6 +1,6 @@
 """Ohlson O-score and the probability of bankruptcy it stands for.
 
-As in FinanceToolkit 2.3.4 (``ohlson_model.py``), but for the size term:
+Ohlson (1980), "Financial Ratios and the Probabilistic Prediction of Bankruptcy", model 1:
 
 * SIZE = ln(total assets in US dollars), see below
 * TLTA = total liabilities / total assets; WCTA = working capital / total assets;
@@ -26,7 +26,7 @@ probability is then on Ohlson's scale, and the zone tells it from his cut-off: a
 0.038 probability, a likely bankruptcy.
 
 Without the index (not loaded yet), the size is the ``ln`` of the total assets in
-dollars, undeflated, as FinanceToolkit takes it for a dollar filer: the scores of two
+dollars, undeflated: the scores of two
 currencies still compare, but they sit about 2.7 below Ohlson's scale (0.407 x ln 706
 for the price level of 2025), so the score is given without zone, and the notes say so.
 """

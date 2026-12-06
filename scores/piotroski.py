@@ -1,6 +1,7 @@
 """Piotroski F-score: nine criteria worth 1 or 0, on three fiscal years.
 
-Conventions of FinanceToolkit 2.3.4 (``piotroski_model.py``):
+Piotroski (2000), "Value Investing: The Use of Historical Financial Statement Information
+to Separate Winners from Losers":
 
 * ROA = net income / total assets at the *beginning* of the year (the end of N-1);
   the ROA of N-1 needs the total assets of N-2, so a score of N reads N, N-1 and N-2.
@@ -11,10 +12,11 @@ Conventions of FinanceToolkit 2.3.4 (``piotroski_model.py``):
 * ``current_ratio_improved``: current assets / current liabilities higher than in N-1.
 * ``gross_margin_improved``: gross profit / revenue higher than in N-1.
 * ``asset_turnover_improved``: revenue / total assets at the beginning higher than in N-1.
-* ``no_share_issuance``: **a deliberate difference.** FinanceToolkit scores 1 when the
-  common stock issued is zero; Fonrex has no line of shares issued, so it scores 1 when
-  the basic weighted average number of shares is not higher than in N-1 (a small
-  dilution from share plans scores 0).
+* ``no_share_issuance``: **a departure from the paper.** Piotroski scores 1 when the firm
+  did not issue common equity in the year; no published line tells an equity offering
+  from the shares of employee plans, so Fonrex scores 1 when the basic weighted average
+  number of shares is not higher than in N-1 (a small dilution from share plans scores
+  0).
 
 Score = the sum of the nine criteria (0 to 9).
 """

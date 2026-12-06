@@ -18,7 +18,7 @@ The engines (``ratios/engine.py``, ``scores/``) are pure: they read ``YearInputs
   debt - cash - short-term investments. A short-term investment line that is not published
   counts as zero, with a warning: a company without any does not tag the line.
 * **Balances.** A flow divided by a balance (returns, turnovers, days) takes the mean of
-  the opening and closing balances, as FinanceToolkit does: the first fiscal year has none
+  the opening and closing balances: the first fiscal year has none
   (``no_previous_year``). Liquidity, solvency and valuation take the closing balance.
 * **Days.** 365 a year.
 * **Quarters.** Not served yet. The convention, when they are: the sum of the last four

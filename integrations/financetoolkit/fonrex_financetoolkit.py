@@ -16,11 +16,17 @@ What it reads:
 * ``GET /eod/{ticker}?period=max``: the daily closes of the listing (``/eod`` ingests a
   listing it holds nothing of).
 
+A ticker the instance holds no statements of is left out of the inputs; one it holds no
+prices of gets empty prices (NaN), since FinanceToolkit computes the market ratios of no
+ticker if one is missing and downloads every ticker's prices if it is given none.
+``warnings`` says why. Any other error of the instance is raised.
+
 Conventions:
 
 * **Signs.** Capital expenditure, dividends paid and shares repurchased are written as
   negative amounts, as in the statements FinanceToolkit downloads itself (outflows
-  negative); interest expense and D&A stay positive.
+  negative; a net inflow, negative in Fonrex, is positive); interest expense and D&A
+  stay positive.
 * **Computed lines.** Cost of goods sold (revenue − gross profit), EBIT (operating
   income), EBITDA (operating income + D&A), free cash flow (operating cash flow −
   capex), net debt (total debt − cash − short-term investments), cash and short-term
@@ -53,6 +59,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -117,7 +124,8 @@ LINE_NAMES: dict[str, dict[str, tuple[str, ...]]] = {
 #: enterprise value and price to book, without which FinanceToolkit computes neither.
 ASSUMED_ZERO: tuple[str, ...] = ("Preferred Stock", "Minority Interest")
 
-#: Outflows, positive in Fonrex, negative in FinanceToolkit's statements.
+#: Outflows, positive in Fonrex, negative in FinanceToolkit's statements (a net inflow,
+#: negative in Fonrex, is positive there).
 OUTFLOWS = frozenset({"capex", "dividends_paid", "stock_repurchases"})
 
 PRICE_FIELDS = ("Open", "High", "Low", "Close", "Adj Close")
@@ -219,7 +227,8 @@ def statement_frames(
                 if value is None:
                     continue
                 for label in labels:
-                    column[label] = -abs(value) if line in OUTFLOWS else value
+                    # Turned around, not made negative: a net inflow keeps its sign.
+                    column[label] = -value if line in OUTFLOWS else value
         for statement, values in _computed(lines).items():
             columns[statement][period].update(values)
         for label in ASSUMED_ZERO:
@@ -286,32 +295,65 @@ def _start_date(answers: Iterable[Mapping[str, Any]]) -> str | None:
     return (min(ends) - timedelta(days=365)).isoformat()
 
 
+def _without_prices(
+    histories: Mapping[str, pd.DataFrame], answers: Iterable[Mapping[str, Any]]
+) -> pd.DatetimeIndex:
+    """The dates of the empty prices of a ticker without any: those of the other tickers,
+    or the fiscal year ends when no ticker has prices."""
+    if histories:
+        return pd.DatetimeIndex(sorted(set().union(*(frame.index for frame in histories.values()))))
+    ends = {str(year["period_end"]) for answer in answers for year in answer["years"]}
+    return pd.DatetimeIndex(sorted(pd.Timestamp(end) for end in ends), name="Date")
+
+
 def toolkit_inputs(
-    statements: Mapping[str, Mapping[str, Any]], prices: Mapping[str, Mapping[str, Any]]
+    statements: Mapping[str, Mapping[str, Any]],
+    prices: Mapping[str, Mapping[str, Any]],
+    warnings: Iterable[str] = (),
 ) -> ToolkitInputs:
     """The inputs of ``Toolkit`` from the ``GET /statements`` and ``GET /eod`` answers of
-    each ticker."""
+    each ticker; ``warnings`` are put first in those of the inputs.
+
+    A ticker without prices gets empty ones (NaN): FinanceToolkit would compute the market
+    ratios of no ticker if one were missing, and would download the prices of every ticker
+    if none were given."""
     tickers = list(statements)
-    warnings: list[str] = []
+    notes_of_inputs = list(warnings)
+    if not tickers:
+        raise ValueError(
+            "No ticker with statements: " + ("; ".join(notes_of_inputs) or "none asked")
+        )
     by_statement: dict[str, dict[str, pd.DataFrame]] = {name: {} for name in LINE_NAMES}
     histories: dict[str, pd.DataFrame] = {}
     for ticker in tickers:
         frames, notes = statement_frames(ticker, statements[ticker])
-        warnings.extend(notes)
+        notes_of_inputs.extend(notes)
         for name, frame in frames.items():
             by_statement[name][ticker] = frame
         years = statements[ticker]["years"]
         currency = years[0]["currency"] if years else None
         if ticker in prices:
             history, notes = price_frame(ticker, prices[ticker], currency)
-            warnings.extend(notes)
+            notes_of_inputs.extend(notes)
             if not history.empty:
                 histories[ticker] = history
         else:
-            warnings.append(f"{ticker}: no daily prices read")
+            notes_of_inputs.append(f"{ticker}: no daily prices read")
+    missing = [ticker for ticker in tickers if ticker not in histories]
+    if missing:
+        index = _without_prices(histories, statements.values())
+        for ticker in missing:
+            histories[ticker] = pd.DataFrame(
+                float("nan"), index=index, columns=[*PRICE_FIELDS, "Volume"]
+            )
+        notes_of_inputs.append(
+            f"{', '.join(missing)}: prices left empty, so that FinanceToolkit downloads none: "
+            "no market ratio for "
+            + ("it" if len(missing) == 1 else "them")
+        )
     historical = (
         pd.concat(histories, axis=1, sort=True).swaplevel(0, 1, axis=1).sort_index(axis=1)
-        if histories
+        if any(not frame.empty for frame in histories.values())
         else pd.DataFrame()
     )
     return ToolkitInputs(
@@ -321,14 +363,25 @@ def toolkit_inputs(
         income=pd.concat(by_statement["income"]),
         cash=pd.concat(by_statement["cash"]),
         start_date=_start_date(statements.values()),
-        warnings=warnings,
+        warnings=notes_of_inputs,
     )
 
 
-def _json(client: JsonClient, url: str, params: Mapping[str, Any]) -> Any:
+def _json(client: JsonClient, url: str, params: Mapping[str, Any]) -> tuple[Any, str]:
+    """The answer of the instance; or ``None`` and why, when it has nothing for the ticker
+    (404). Any other error is raised."""
     response = client.get(url, params=params)
-    response.raise_for_status()
-    return response.json()
+    if response.status_code != 404:
+        response.raise_for_status()
+        return response.json(), ""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    reason = "not found"
+    if isinstance(body, Mapping):
+        reason = str(body.get("detail") or body.get("reason") or body.get("message") or reason)
+    return None, reason
 
 
 def fetch_inputs(
@@ -342,12 +395,25 @@ def fetch_inputs(
 
     ``years`` (1 to 10) fiscal years of statements; ``listings`` chooses the listing of a
     ticker (``{"AIR": {"exchange": "XPAR"}}``: ``currency``, ``exchange``, ``isin``), as
-    the routes of Fonrex do.
+    the routes of Fonrex do. A ticker the instance holds no statements of is left out, one
+    it holds no prices of gets empty prices; ``warnings`` says why. Any other error of the
+    instance is raised.
     """
     statements: dict[str, Any] = {}
     prices: dict[str, Any] = {}
+    warnings: list[str] = []
     for ticker in tickers:
         chosen = dict((listings or {}).get(ticker, {}))
-        statements[ticker] = _json(client, f"/statements/{ticker}", {"years": years, **chosen})
-        prices[ticker] = _json(client, f"/eod/{ticker}", {"period": "max", **chosen})
-    return toolkit_inputs(statements, prices)
+        path = quote(ticker, safe="")
+        for url, params, answers, what in (
+            (f"/statements/{path}", {"years": years, **chosen}, statements, "statements"),
+            (f"/eod/{path}", {"period": "max", **chosen}, prices, "daily prices"),
+        ):
+            answer, reason = _json(client, url, params)
+            if answer is None:
+                warnings.append(f"{ticker}: no {what}: {reason}")
+                if answers is statements:
+                    break
+                continue
+            answers[ticker] = answer
+    return toolkit_inputs(statements, prices, warnings)

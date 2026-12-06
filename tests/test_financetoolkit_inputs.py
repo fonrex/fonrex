@@ -102,6 +102,14 @@ class TestStatements:
         assert cash.loc["Common Stock Purchased", "2025-09-27"] == -4.0
         assert frames["income"].loc["Depreciation and Amortization", "2025-09-27"] == 5.0
 
+    def test_a_net_inflow_keeps_its_sign(self):
+        answer = statements_answer()
+        answer["years"][0]["lines"]["capex"] = line(-8.0)
+        frames, _ = ft.statement_frames("ACME", answer)
+        assert frames["cash"].loc["Capital Expenditure", "2025-09-27"] == 8.0
+        # The same capex as the free cash flow reads: 30 - (-8).
+        assert frames["cash"].loc["Free Cash Flow", "2025-09-27"] == 38.0
+
     def test_computed_lines_only_from_lines_all_published(self):
         frames, _ = ft.statement_frames("ACME", statements_answer())
         income, balance, cash = frames["income"], frames["balance"], frames["cash"]
@@ -214,10 +222,35 @@ class TestToolkitInputs:
         assert kwargs["start_date"] == "2023-09-29"
         assert kwargs["historical"] is inputs.historical
 
-    def test_a_ticker_without_prices(self):
+    def test_a_ticker_without_prices_gets_empty_ones(self):
+        # FinanceToolkit computes the market ratios of no ticker when one is missing.
+        inputs = ft.toolkit_inputs(
+            {"ACME": statements_answer(), "OTHER": statements_answer()}, {"ACME": eod_answer()}
+        )
+        assert inputs.historical[("Close", "ACME")].iloc[-1] == 150.0
+        assert inputs.historical[("Close", "OTHER")].isna().all()
+        assert list(inputs.historical.index) == list(
+            inputs.historical[("Close", "ACME")].index
+        )
+        assert "OTHER: no daily prices read" in inputs.warnings
+        assert (
+            "OTHER: prices left empty, so that FinanceToolkit downloads none: "
+            "no market ratio for it"
+        ) in inputs.warnings
+
+    def test_no_prices_at_all_still_give_a_frame(self):
+        # An empty frame would make FinanceToolkit download the prices of every ticker.
         inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {})
-        assert inputs.historical.empty
-        assert "ACME: no daily prices read" in inputs.warnings
+        assert not inputs.historical.empty
+        assert list(inputs.historical.index) == [
+            pd.Timestamp("2024-09-28"),
+            pd.Timestamp("2025-09-27"),
+        ]
+        assert inputs.historical.isna().all().all()
+
+    def test_no_ticker(self):
+        with pytest.raises(ValueError, match="No ticker with statements: none asked"):
+            ft.toolkit_inputs({}, {})
 
 
 class InstanceClient:
@@ -226,11 +259,17 @@ class InstanceClient:
     def __init__(self, client):
         self.client = client
         self.calls = []
+        self.without_prices = set()
 
     def get(self, url, *, params=None):
         self.calls.append((url, dict(params or {})))
         if url.startswith("/eod/"):
-            return httpx.Response(200, json=eod_answer(), request=httpx.Request("GET", url))
+            request = httpx.Request("GET", url)
+            if url.removeprefix("/eod/") in self.without_prices:
+                # What /eod answers when it holds no bar and could fetch none.
+                body = {"error": "No data found", "reason": "no verified Yahoo symbol"}
+                return httpx.Response(404, json=body, request=request)
+            return httpx.Response(200, json=eod_answer(), request=request)
         return self.client.get(url, params=params)
 
 
@@ -290,6 +329,26 @@ class TestFromTheInstance:
         assert "XYZ 2025-12-31: derived by Fonrex: income_before_tax" in inputs.warnings
         assert "XYZ 2025-12-31: ppe_net read from B instead of A the year before" in inputs.warnings
         assert any("prices in USD, statements in EUR" in text for text in inputs.warnings)
+
+    def test_a_ticker_without_prices_is_kept(self, instance):
+        instance.without_prices.add("XYZ")
+        inputs = ft.fetch_inputs(instance, ["XYZ"])
+        assert inputs.tickers == ["XYZ"]
+        assert inputs.historical[("Close", "XYZ")].isna().all()
+        assert inputs.warnings[0] == "XYZ: no daily prices: no verified Yahoo symbol"
+
+    def test_a_ticker_without_statements_is_left_out(self, instance):
+        app.state.ratios_service = service(FakeStatements(years=[]))
+        with pytest.raises(ValueError, match="XYZ: no statements: "):
+            ft.fetch_inputs(instance, ["XYZ"])
+        # Its prices are not asked.
+        assert [url for url, _ in instance.calls] == ["/statements/XYZ"]
+
+    def test_the_ticker_is_quoted_in_the_path(self, instance):
+        app.state.ratios_service = service(FakeStatements(years=[]))
+        with pytest.raises(ValueError):
+            ft.fetch_inputs(instance, ["BRK/B"])
+        assert instance.calls[0][0] == "/statements/BRK%2FB"
 
     def test_an_error_of_the_instance_is_raised(self, instance):
         app.state.ratios_service = None

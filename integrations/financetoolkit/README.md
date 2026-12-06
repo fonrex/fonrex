@@ -69,7 +69,8 @@ Read `inputs.warnings` before using the figures. They tell you:
   `format_location` is needed. The full map is `LINE_NAMES` in the helper.
 - **Signs.** Capital expenditure, dividends paid and shares repurchased are negative, as
   in the statements FinanceToolkit downloads (outflows negative). Interest expense and
-  D&A stay positive. Fonrex itself serves them all as positive amounts.
+  D&A stay positive. Fonrex itself serves them all as positive amounts; a net
+  inflow (negative in Fonrex) is written positive.
 - **Computed lines.** FinanceToolkit also reads cost of goods sold, EBIT, EBITDA, free
   cash flow, net debt, cash and short-term investments, and goodwill and intangibles. The
   helper computes them the way Fonrex does, and only when every line they need is there.
@@ -93,6 +94,15 @@ Read `inputs.warnings` before using the figures. They tell you:
 - **Currencies.** Prices quoted in pence (`GBX`), `ZAC` or `ILA` are divided into the
   major unit. Prices and statements in two currencies are not converted: FinanceToolkit's
   valuation ratios would mix them, and a warning says so.
+- **A ticker the instance has nothing of.** `fetch_inputs` leaves out a ticker the
+  instance holds no statements of (`/statements` answers 404), and gives empty prices
+  (NaN) to one it holds no prices of (`/eod` answers 404, for example without a verified
+  Yahoo symbol); `warnings` gives the reason the instance gave. Empty prices rather than
+  none: FinanceToolkit computes the market ratios of no ticker when one ticker is missing
+  from the prices, and downloads the prices of every ticker from Yahoo when it is given
+  none. Any other error of the instance is raised.
+- **Fiscal years ending on other dates.** In a basket of issuers whose fiscal years end on
+  different dates, FinanceToolkit combines the columns that fall in one calendar year.
 - **The start date.** FinanceToolkit keeps the last five years by default.
   `toolkit_kwargs()` sets `start_date` to the start of the earliest fiscal year read.
 

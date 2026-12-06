@@ -34,8 +34,15 @@ USD = "USD"
 PRICE_LEVEL_LAG_YEARS = 1
 
 
+class PriceLevelsLoad(Protocol):
+    @property
+    def reason(self) -> str | None: ...
+
+
 class PriceLevelsPort(Protocol):
     """The stored US GNP price-level index (``ShortRates`` of ``GNP_DEFLATOR_SERIES``)."""
+
+    async def refresh(self) -> PriceLevelsLoad: ...
 
     async def series(
         self, area: str, start: date | None = None, end: date | None = None
@@ -85,6 +92,9 @@ class ScoresResult:
     filing_source: str | None
     years: list[ScoresYear]
     warnings: list[str] = field(default_factory=list)
+    #: An Ohlson score measured without the price-level index although its store is
+    #: there: the index may be loaded at any moment, the answer is not worth keeping.
+    price_level_missing: bool = False
 
 
 class RatiosService:
@@ -95,10 +105,16 @@ class RatiosService:
         statements: StatementYears,
         prices: FiscalYearPrices,
         price_levels: PriceLevelsPort | None = None,
+        *,
+        refresh_price_levels: bool = False,
     ) -> None:
         self.statements = statements
         self.prices = prices
         self.price_levels = price_levels
+        # Read FRED again when the stored index is older than FRED_REFRESH_HOURS, as the
+        # risk-free rates are (a failure keeps the stored index): a new year is published
+        # each autumn, and nothing else would read it.
+        self.refresh_price_levels = refresh_price_levels
 
     async def _read(
         self,
@@ -164,11 +180,26 @@ class RatiosService:
         day = last_on_or_before(rates, year.period_end, FX_DAYS)
         return rates[day] if day is not None else None
 
-    def _price_level(self, levels: list[tuple[date, Decimal]], year: StatementYear) -> PriceLevel:
+    async def _price_levels(self) -> tuple[list[tuple[date, Decimal]], str | None]:
+        """The stored index, read again from FRED first when it is old; and why the last
+        reading failed, if it did."""
+        if self.price_levels is None:
+            return [], None
+        failure = None
+        if self.refresh_price_levels:
+            failure = (await self.price_levels.refresh()).reason
+        return await self.price_levels.series("USA"), failure
+
+    def _price_level(
+        self, levels: list[tuple[date, Decimal]], failure: str | None, year: StatementYear
+    ) -> PriceLevel:
         """The index of the year before the fiscal year end, on the 1968 base."""
         if self.price_levels is None:
             return PriceLevel(None, None, "no store of the GNP price-level index")
-        return rebased_index(levels, year.period_end.year - PRICE_LEVEL_LAG_YEARS)
+        level = rebased_index(levels, year.period_end.year - PRICE_LEVEL_LAG_YEARS)
+        if level.index is None and failure:
+            return PriceLevel(None, None, f"{level.reason}; last reading of FRED: {failure}")
+        return level
 
     async def scores(
         self,
@@ -180,11 +211,13 @@ class RatiosService:
     ) -> ScoresResult:
         read = await self._read(ticker, years, currency, exchange, isin)
         financial = read.stored.financial_company
-        levels = await self.price_levels.series("USA") if self.price_levels else []
+        levels, failure = await self._price_levels()
+        missing = False
         measured = []
         for position, year in enumerate(read.years):
             previous = previous_of(read.stored.years, position)
-            level = self._price_level(levels, year)
+            level = self._price_level(levels, failure, year)
+            missing = missing or (self.price_levels is not None and level.index is None)
             before_previous = previous_of(read.stored.years, position + 1) if previous else None
             current = year.inputs(financial_company=financial)
             earlier = previous.inputs(financial_company=financial) if previous else None
@@ -206,11 +239,15 @@ class RatiosService:
                             await self._dollars_per_unit(year),
                             level.index,
                             level.year,
-                            level.reason,
+                            level.note,
                         ),
                     },
                 )
             )
         return ScoresResult(
-            read.listing, read.stored.filing_source, measured, list(read.stored.warnings)
+            read.listing,
+            read.stored.filing_source,
+            measured,
+            list(read.stored.warnings),
+            price_level_missing=missing,
         )

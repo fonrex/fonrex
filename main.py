@@ -639,10 +639,16 @@ async def startup_event(application: FastAPI):
     try:
         if async_resources:
             session_factory = async_resources.session_factory
+            fred_provider = getattr(state, "fred_provider", None)
             state.ratios_service = RatiosService(
                 StatementYears(session_factory, state.sec_statements, state.esef_statements),
                 FiscalYearPrices(session_factory, EcbExchangeRates(session_factory)),
-                ShortRates(session_factory, None, series=GNP_DEFLATOR_SERIES),
+                ShortRates(
+                    session_factory,
+                    fred_provider.gnp_deflator if fred_provider is not None else None,
+                    series=GNP_DEFLATOR_SERIES,
+                ),
+                refresh_price_levels=fred_provider is not None,
             )
             logger.info("🧮 Ratios and scores started")
         else:

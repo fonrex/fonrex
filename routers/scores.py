@@ -62,7 +62,11 @@ def response_of(result: ScoresResult, years: int) -> ScoresResponse:
 
 
 def worth_caching(result: ScoresResult) -> bool:
-    """An answer whose Ohlson score or original Z lacks an exchange rate is not kept."""
+    """An answer whose Ohlson score or original Z lacks an exchange rate, or whose Ohlson
+    score lacks the price-level index, is not kept: the rates or the index may be loaded
+    at any moment, and the cached answer would hide them for a day."""
+    if result.price_level_missing:
+        return False
     for item in result.years:
         for score in item.scores.values():
             if any(m.reason is Reason.NO_FX_RATE for m in score.components.values()):

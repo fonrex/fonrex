@@ -17,8 +17,8 @@ M = -4.84 + 0.92 DSRI + 0.528 GMI + 0.404 AQI + 0.892 SGI + 0.115 DEPI - 0.172 S
 Two departures from the paper, for want of its lines: DEPI reads the depreciation and
 amortization (Beneish: the depreciation alone, which Fonrex does not keep apart), and
 TATA the total accruals from the cash flow statement, net income less operating cash flow
-(Beneish: the change of working capital accounts less the depreciation), as Beneish, Lee
-and Nichols (2013) compute them.
+(Beneish: the change of working capital accounts less the depreciation), close to
+Beneish, Lee and Nichols (2013), who take the income from continuing operations.
 
 An index of two years whose line is read from another concept in N than in N-1 (the net
 PP&E of Airbus with its right-of-use assets from 2024) is ``None`` with

@@ -13,8 +13,8 @@ revenue, each over total assets, at the closing balance sheet:
   Distress below 1.81, safe from 2.99.
 
 The coefficients take ratios as decimals (0.12), as Altman's later papers write them: the
-1968 paper prints 0.012 ... 0.999 for ratios in percent. Neither model applies to a bank, an insurer
-or a balance sheet without current and non-current totals.
+1968 paper prints 0.012 ... 0.999 for ratios in percent. Neither model applies to a bank,
+an insurer or a balance sheet without current and non-current totals.
 """
 
 from __future__ import annotations

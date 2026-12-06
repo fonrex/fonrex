@@ -5,6 +5,8 @@ to Separate Winners from Losers":
 
 * ROA = net income / total assets at the *beginning* of the year (the end of N-1);
   the ROA of N-1 needs the total assets of N-2, so a score of N reads N, N-1 and N-2.
+  **A departure from the paper:** Piotroski takes the net income before extraordinary
+  items, in ROA and in the accruals; Fonrex takes the net income.
 * ``roa_positive``: ROA > 0. ``operating_cash_flow_positive``: operating cash flow > 0.
 * ``roa_improved``: ROA(N) > ROA(N-1).
 * ``accruals``: operating cash flow / total assets at the beginning > ROA.

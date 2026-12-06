@@ -26,9 +26,9 @@ probability is then on Ohlson's scale, and the zone tells it from his cut-off: a
 0.038 probability, a likely bankruptcy.
 
 Without the index (not loaded yet), the size is the ``ln`` of the total assets in
-dollars, undeflated: the scores of two
-currencies still compare, but they sit about 2.7 below Ohlson's scale (0.407 x ln 706
-for the price level of 2025), so the score is given without zone, and the notes say so.
+dollars, undeflated: the scores of two currencies still compare, but they sit about 2.7
+below Ohlson's scale (0.407 x ln 706 for the price level of 2025), so the score is given
+without zone, and the notes say so.
 """
 
 from __future__ import annotations

@@ -2,7 +2,8 @@
 
 Five families, each a mapping of a key to a ``Measure``. The formulas (their conventions
 are those of ``ratios/inputs.py``; ``tests/test_ratios_reference.py`` checks them against
-an independent implementation):
+the figures of FinanceToolkit on fixed statements, the deliberate differences tested
+apart):
 
 Profitability (``ratio``)
     gross_margin = gross profit / revenue

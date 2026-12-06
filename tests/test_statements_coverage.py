@@ -89,6 +89,22 @@ class TestFiguresOf:
         assert figures["total_current_assets"] is None
         assert set(figures) == set(report.LINES)
 
+    def test_a_filing_holds_a_line_it_derives_from_its_parts(self):
+        figures = figures_of(
+            filed_year(equity_and_liabilities=1000, equity_with_minorities=400, borrowings=90)
+        )
+        assert (figures["total_liabilities"], figures["total_debt"]) == (600, 90)
+        assert figures["sga_expense"] is None
+        assert "equity_and_liabilities" not in figures
+
+    def test_a_published_line_is_not_derived(self):
+        figures = figures_of(
+            filed_year(
+                total_liabilities=650, equity_and_liabilities=1000, equity_with_minorities=400
+            )
+        )
+        assert figures["total_liabilities"] == 650
+
 
 class TestCoverage:
     def latests(self):

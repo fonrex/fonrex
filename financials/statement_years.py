@@ -15,10 +15,29 @@ scores read one ``StatementYear`` per fiscal year, built here without input or o
   The tax keeps its sign.
 * **Never Yahoo's computed columns.** ``ebitda``, ``ebit``, ``net_debt`` and
   ``free_cashflow`` are not lines: the engines compute them the same way for every source.
-* **Derived figures**, flagged ``derived``: the income before tax, when no source
-  publishes it (Airbus, TotalEnergies, Pernod Ricard tag none), is the net income plus
-  the tax, from lines of one source. It leaves out the minority interests and the discontinued operations: an
-  approximation, said on every ratio that reads it.
+* **Derived figures**, flagged ``derived``, only when no source publishes the line (a
+  line Yahoo gives for the same year is taken first), each from facts of one filing or
+  one source, named in ``Line.concept``:
+
+  - the income before tax (Airbus, TotalEnergies, Pernod Ricard tag none) is the net
+    income plus the tax. It leaves out the minority interests and the discontinued
+    operations: an approximation, said on every ratio that reads it;
+  - the total debt of a filing (D18) is its borrowings plus its lease liabilities. The
+    borrowings are their total when tagged; else the non-current and the current
+    borrowings; else the long-term debt with its current maturities plus the short-term
+    borrowings; else the non-current borrowings plus the current maturities and the
+    short-term borrowings. A part not tagged next to the non-current or long-term debt
+    counts as zero (a company without commercial paper does not tag it); no borrowings
+    tagged, no total debt. The leases are their total, else the current and non-current
+    parts tagged, else none (IFRS 16: every lease; US GAAP: the operating leases, whose
+    finance leases are most often within the debt lines);
+  - the total liabilities of a filing (D9) are the equity and liabilities less the equity
+    with the minority interests (else the owners' equity plus the minority interests
+    tagged) and less the US GAAP temporary equity, which is in neither (Pernod Ricard and
+    TotalEnergies tag no total liabilities; US GAAP: within 0.5 % of the tagged total for
+    94 % of the filers that tag both);
+  - the SG&A of a filing (D10, D14) is the selling plus the administrative expenses, both
+    tagged: never the administrative expenses alone (about half of the SG&A).
 * **Concepts changed.** A line read from another concept than in the fiscal year before
   (the net PP&E of Airbus with its right-of-use assets) is named, with both concepts.
 * **The fiscal year before** is the one ending 350 to 380 days earlier: the stored years
@@ -64,6 +83,7 @@ LINES: tuple[str, ...] = (
     "total_liabilities",
     "total_equity",
     "total_debt",
+    "minority_interest",
     "cash_and_equivalents",
     "short_term_investments",
     "accounts_receivable",
@@ -154,6 +174,62 @@ def _filing_lines(year: FilingYear, source: str) -> dict[str, Line]:
     return lines
 
 
+def _sum(year: FilingYear, names: Sequence[str]) -> tuple[Decimal, list[str]] | None:
+    """The sum of the figures of ``names`` tagged, and their concepts; None if none is."""
+    figures = [year.figures[name] for name in names if name in year.figures]
+    if not figures:
+        return None
+    return sum((figure.value for figure in figures), Decimal(0)), [f.concept for f in figures]
+
+
+def _borrowings(year: FilingYear) -> tuple[Decimal, list[str]] | None:
+    figures = year.figures
+    if "borrowings" in figures:
+        return _sum(year, ("borrowings",))
+    if "noncurrent_borrowings" in figures and "current_borrowings" in figures:
+        return _sum(year, ("noncurrent_borrowings", "current_borrowings"))
+    if "long_term_debt_with_current" in figures:
+        return _sum(year, ("long_term_debt_with_current", "short_term_borrowings"))
+    if "noncurrent_borrowings" in figures:
+        return _sum(
+            year, ("noncurrent_borrowings", "current_long_term_debt", "short_term_borrowings")
+        )
+    return None
+
+
+def filing_derived(year: FilingYear, source: str) -> dict[str, Line]:
+    """The figures derived from the components of a filing year (D9, D10, D18)."""
+    derived: dict[str, Line] = {}
+
+    def keep(name: str, total: tuple[Decimal, list[str]] | None, *, signs: str = "+") -> None:
+        if total is not None:
+            derived[name] = Line(total[0], source, f" {signs} ".join(total[1]), derived=True)
+
+    borrowings = _borrowings(year)
+    if borrowings is not None:
+        leases = _sum(year, ("lease_liabilities",)) or _sum(
+            year, ("current_lease_liabilities", "noncurrent_lease_liabilities")
+        )
+        if leases is not None:
+            borrowings = (borrowings[0] + leases[0], borrowings[1] + leases[1])
+        keep("total_debt", borrowings)
+
+    figures = year.figures
+    total = figures.get("equity_and_liabilities")
+    equity = _sum(year, ("equity_with_minorities",))
+    if equity is None and "total_equity" in figures:
+        equity = _sum(year, ("total_equity", "minority_interest"))
+    if total is not None and equity is not None:
+        temporary = _sum(year, ("temporary_equity",))
+        value = total.value - equity[0] - (temporary[0] if temporary else Decimal(0))
+        concepts = [total.concept, *equity[1], *(temporary[1] if temporary else [])]
+        derived["total_liabilities"] = Line(value, source, " - ".join(concepts), derived=True)
+
+    if "selling_expense" in figures and "administrative_expense" in figures:
+        keep("sga_expense", _sum(year, ("selling_expense", "administrative_expense")))
+    return derived
+
+
 def _yahoo_lines(year: YahooYear) -> dict[str, Line]:
     lines = {}
     for name in LINES:
@@ -222,6 +298,7 @@ def merge_years(
     for year in filing:
         assert filing_source is not None
         lines = _filing_lines(year, filing_source)
+        derived = filing_derived(year, filing_source)
         warnings = list(year.warnings)
         match = next(
             (
@@ -246,6 +323,8 @@ def merge_years(
                     f"{row.currency or 'an unknown currency'}, not {year.currency}: "
                     "no line taken from them"
                 )
+        for name, line in derived.items():
+            lines.setdefault(name, line)
         _derive(lines)
         merged.append(
             (

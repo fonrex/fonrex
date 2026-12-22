@@ -280,6 +280,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `cache/adapters.py` | Best-effort asynchronous JSON cache handed to the fundamentals use case: Redis failures are absorbed, programming errors are not. |
 | `database/lifecycle.py` | Builds and closes the asynchronous engine and session factory; infers `ASYNC_DATABASE_URL` from `DATABASE_URL`. |
 | `valuation/dcf_service.py` | Financial valuation service implementing DCF models (FCF, EPS, DDM), on-the-fly WACC calculation (CAPM cost of equity and cost of debt), and sensitivity matrix generation. |
+| `valuation/eps_growth.py` | The growth the analysts expect over the twelve months after an EPS, from their growths by fiscal year (`0y`, `+1y`) and the part of the current year already in that EPS. Pure functions on `Decimal`. |
 | `schemas/dcf.py` | Pydantic v2 schemas for custom DCF and WACC calculation requests, as well as detailed responses and sensitivity matrices. |
 | `schemas/cot.py` | Pydantic v2 schemas of the `/cot` routes: markets, positions, signals, extremes and the reading of the CFTC. |
 | `technical/indicator_service.py` | Business orchestrator independent of FastAPI for simple and multiple calculations; delegates calculation, persistence, and cache to targeted components. |

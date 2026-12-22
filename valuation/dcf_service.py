@@ -39,6 +39,7 @@ from schemas.dcf import (
 from schemas.macro import RiskFreeRate
 from settings import env_decimal
 from valuation.currency import valuation_currency
+from valuation.eps_growth import next_year_growth, reported_part, trailing_eps_end
 
 logger = logging.getLogger(__name__)
 
@@ -282,9 +283,7 @@ class DCFService:
                 raise ValueError(f"Annual financial statements missing for {ticker}.")
 
             # EarningsTrend
-            stmt_trend = select(EarningsTrend).where(EarningsTrend.asset_id == asset.id)
-            trends = session.execute(stmt_trend).scalars().all()
-            trends_dict = {t.period: t for t in trends}
+            trends_dict = self._earnings_trends(session, asset.id)
 
             # AnalystRatings
             stmt_ratings = select(AnalystRatings).where(AnalystRatings.asset_id == asset.id)
@@ -725,6 +724,73 @@ class DCFService:
             warnings=warnings,
         )
 
+    def _eps_base_and_growth(
+        self,
+        highlights: FundamentalsHighlights,
+        statements: List[FiscalYear],
+        trend_dict: Dict[str, EarningsTrend],
+        growth_override: Optional[Decimal] = None,
+    ) -> tuple[Decimal, Decimal, List[str]]:
+        """The EPS the projection starts from, its first growth rate, and the warnings.
+
+        Shared by the EPS model and its sensitivity table, so that both give the same value.
+        The growth is the one of the request, else the analysts' over the twelve months
+        after the base EPS (:mod:`valuation.eps_growth`), else the historical one, else 5 %.
+        """
+        warnings: List[str] = []
+        trend_0q, trend_0y, trend_1y = (trend_dict.get(key) for key in ("0q", "0y", "+1y"))
+
+        base_eps = self._dec(highlights.eps_trailing)
+        eps_end = trailing_eps_end(trend_0q.period_end if trend_0q else None)
+        if base_eps <= 0 and statements:
+            base_eps = self._dec(statements[0].eps_diluted or statements[0].eps_basic)
+            eps_end = statements[0].period_end
+        if base_eps <= 0:
+            base_eps = Decimal("0.01")
+            warnings.append("Base EPS is negative or zero. Set to 0.01 for projection.")
+
+        if growth_override is not None:
+            return base_eps, growth_override, warnings
+
+        expected = next_year_growth(
+            trend_0y.eps_growth if trend_0y else None,
+            trend_1y.eps_growth if trend_1y else None,
+            reported_part(eps_end, trend_0y.period_end if trend_0y else None),
+        )
+        if expected is not None:
+            if expected.warning:
+                warnings.append(expected.warning)
+            if expected.value > 1:
+                warnings.append(
+                    f"Analyst growth of {expected.value * 100:.0f} % applied to the EPS: a rebound "
+                    "from a very low EPS inflates the value; eps_growth_override sets another one."
+                )
+            return base_eps, expected.value, warnings
+
+        # Historical EPS CAGR from available statements
+        growth_rate = Decimal("0.05")  # default 5%
+        eps_history = [
+            self._dec(s.eps_diluted) for s in reversed(statements) if s.eps_diluted is not None
+        ]
+        if len(eps_history) >= 2 and eps_history[0] > 0 and eps_history[-1] > 0:
+            n = len(eps_history) - 1
+            try:
+                cagr_eps = (eps_history[-1] / eps_history[0]) ** Decimal(str(1 / n)) - Decimal(
+                    "1.0"
+                )
+                growth_rate = max(Decimal("0.0"), min(Decimal("0.20"), cagr_eps))
+            except (ArithmeticError, ValueError):
+                pass
+        else:
+            warnings.append("No analyst estimate nor valid EPS CAGR. Growth fixed at 5%.")
+        return base_eps, growth_rate, warnings
+
+    @staticmethod
+    def _earnings_trends(session, asset_id: int) -> Dict[str, EarningsTrend]:
+        """The analyst estimates of an instrument by period (``0q``, ``+1q``, ``0y``, ``+1y``)."""
+        rows = session.execute(select(EarningsTrend).where(EarningsTrend.asset_id == asset_id))
+        return {trend.period: trend for trend in rows.scalars().all()}
+
     def _dcf_eps(
         self,
         statements: List[FiscalYear],
@@ -740,45 +806,11 @@ class DCFService:
         """Valuation using Earnings Per Share (EPS) discounted cash flow model."""
         warnings = []
 
-        # 1. Base EPS
-        base_eps = self._dec(highlights.eps_trailing)
-        if base_eps <= 0 and statements:
-            base_eps = self._dec(statements[0].eps_diluted or statements[0].eps_basic)
-
-        if base_eps <= 0:
-            base_eps = Decimal("0.01")
-            warnings.append("Base EPS is negative or zero. Set to 0.01 for projection.")
-
-        # 2. Growth rate
-        growth_rate = Decimal("0.05")  # default 5%
-        if growth_override is not None:
-            growth_rate = growth_override
-        else:
-            # Try reading growth from analyst trends ("0y" or "+1y")
-            trend_0y = trend_dict.get("0y")
-            trend_1y = trend_dict.get("+1y")
-            if trend_0y and trend_0y.eps_growth is not None:
-                growth_rate = self._dec(trend_0y.eps_growth)
-            elif trend_1y and trend_1y.eps_growth is not None:
-                growth_rate = self._dec(trend_1y.eps_growth)
-            else:
-                # Historical EPS CAGR from available statements
-                eps_history = [
-                    self._dec(s.eps_diluted)
-                    for s in reversed(statements)
-                    if s.eps_diluted is not None
-                ]
-                if len(eps_history) >= 2 and eps_history[0] > 0 and eps_history[-1] > 0:
-                    n = len(eps_history) - 1
-                    try:
-                        cagr_eps = (eps_history[-1] / eps_history[0]) ** Decimal(
-                            str(1 / n)
-                        ) - Decimal("1.0")
-                        growth_rate = max(Decimal("0.0"), min(Decimal("0.20"), cagr_eps))
-                    except (ArithmeticError, ValueError):
-                        pass
-                else:
-                    warnings.append("No analyst estimate nor valid EPS CAGR. Growth fixed at 5%.")
+        # 1. Base EPS and growth rate
+        base_eps, growth_rate, base_warnings = self._eps_base_and_growth(
+            highlights, statements, trend_dict, growth_override
+        )
+        warnings += base_warnings
 
         # Guard: terminal growth vs Cost of Equity (EPS is an equity measure, discounted by Ke)
         if terminal_growth >= cost_of_equity - Decimal("0.005"):
@@ -1058,28 +1090,10 @@ class DCFService:
                 growth_rate = max(Decimal("0.0"), min(Decimal("0.20"), growth_rate))
 
             elif model_name == "eps":
-                # EPS base value
-                base_val = self._dec(highlights.eps_trailing)
-                if base_val <= 0 and statements:
-                    base_val = self._dec(statements[0].eps_diluted or statements[0].eps_basic)
-                if base_val <= 0:
-                    base_val = Decimal("0.01")
-
-                # Historical EPS CAGR
-                eps_history = [
-                    self._dec(s.eps_diluted)
-                    for s in reversed(statements)
-                    if s.eps_diluted is not None
-                ]
-                if len(eps_history) >= 2 and eps_history[0] > 0 and eps_history[-1] > 0:
-                    n = len(eps_history) - 1
-                    try:
-                        growth_rate = (eps_history[-1] / eps_history[0]) ** Decimal(
-                            str(1 / n)
-                        ) - Decimal("1.0")
-                    except (ArithmeticError, ValueError):
-                        pass
-                growth_rate = max(Decimal("0.0"), min(Decimal("0.20"), growth_rate))
+                # The same base and the same growth as _dcf_eps.
+                base_val, growth_rate, _ = self._eps_base_and_growth(
+                    highlights, statements, self._earnings_trends(session, asset.id)
+                )
 
             elif model_name == "ddm":
                 # DDM base value

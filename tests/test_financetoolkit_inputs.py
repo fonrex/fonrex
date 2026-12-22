@@ -77,8 +77,9 @@ def history_answer(currency="USD"):
                 "close": price,
                 "adj_close": price,
                 "volume": 10,
+                "dividend": dividend,
             }
-            for day, price in (("2025-09-26", 150.0), ("2025-09-25", 148.0))
+            for day, price, dividend in (("2025-09-26", 150.0, 0.0), ("2025-09-25", 148.0, 2.0))
         ],
     }
 
@@ -170,13 +171,17 @@ class TestPrices:
     def test_daily_prices_oldest_first(self):
         frame, warnings = ft.price_frame("ACME", history_answer(), "USD")
         assert list(frame.index) == [pd.Timestamp("2025-09-25"), pd.Timestamp("2025-09-26")]
-        assert list(frame.columns) == ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
+        assert list(frame.columns) == [
+            *("Open", "High", "Low", "Close", "Adj Close", "Volume", "Dividends")
+        ]
+        assert list(frame["Dividends"]) == [2.0, 0.0]
         assert warnings == []
 
     @pytest.mark.parametrize("currency", ["GBp", "GBX"])
     def test_pence_are_divided_into_pounds(self, currency):
         frame, warnings = ft.price_frame("ACME", history_answer(currency), "GBP")
         assert frame["Adj Close"].iloc[-1] == 1.5
+        assert list(frame["Dividends"]) == [0.02, 0.0]
         assert frame["Volume"].iloc[-1] == 10
         assert warnings == ["ACME: prices in GBX divided by 100 into GBP"]
 
@@ -201,6 +206,13 @@ class TestPrices:
         assert latest[["Open", "High", "Low"]].isna().all()
         # An adjusted close not stored is the close, as /eod gives it.
         assert latest["Adj Close"] == latest["Close"] == 150.0
+
+    def test_an_unknown_dividend_is_nan_never_zero(self):
+        answer = history_answer()
+        answer["data"][0]["dividend"] = None
+        frame, _ = ft.price_frame("ACME", answer, "USD")
+        assert frame["Dividends"].iloc[0] == 2.0
+        assert pd.isna(frame["Dividends"].iloc[-1])
 
     def test_no_prices(self):
         frame, warnings = ft.price_frame("ACME", {"data": []})
@@ -230,6 +242,43 @@ class TestToolkitInputs:
         assert inputs.historical.columns.nlevels == 2
         assert inputs.historical[("Adj Close", "OTHER")].iloc[-1] == 150.0
         assert inputs.start_date == "2023-09-29"
+
+    def test_known_dividends_reach_the_toolkit_without_a_warning(self):
+        inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {"ACME": history_answer()})
+        assert list(inputs.historical[("Dividends", "ACME")]) == [2.0, 0.0]
+        assert not any("dividends per share" in text for text in inputs.warnings)
+
+    def test_dividends_known_for_no_ticker_are_left_out(self):
+        # FinanceToolkit adds NaN dividends up to 0: it would give a yield of 0.
+        unknown, former = history_answer(), history_answer()
+        for bar in unknown["data"]:
+            bar["dividend"] = None
+        for bar in former["data"]:  # an instance older than the field
+            del bar["dividend"]
+        inputs = ft.toolkit_inputs(
+            {"ACME": statements_answer(), "OTHER": statements_answer()},
+            {"ACME": unknown, "OTHER": former},
+        )
+        assert "Dividends" not in inputs.historical.columns.get_level_values(0)
+        assert (
+            "ACME, OTHER: dividends per share unknown, no dividend yield: ingest the prices "
+            "again with POST /historical/ingest and a full-access key"
+        ) in inputs.warnings
+
+    def test_the_days_of_unknown_dividends_are_said(self):
+        partly = history_answer()
+        partly["data"][0]["dividend"] = None
+        inputs = ft.toolkit_inputs(
+            {"ACME": statements_answer(), "OTHER": statements_answer()},
+            {"ACME": history_answer(), "OTHER": partly},
+        )
+        assert pd.isna(inputs.historical[("Dividends", "OTHER")].iloc[-1])
+        said = [text for text in inputs.warnings if "dividends per share" in text]
+        assert said == [
+            "OTHER: dividends per share unknown on 1 day(s) from 2025-09-26 to 2025-09-26: "
+            "FinanceToolkit counts them as 0, so its dividend yield is too low or 0 there: "
+            "ingest the prices again with POST /historical/ingest and a full-access key"
+        ]
 
     def test_the_arguments_set_up_no_download(self):
         inputs = ft.toolkit_inputs({"ACME": statements_answer()}, {"ACME": history_answer()})

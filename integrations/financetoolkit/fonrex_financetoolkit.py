@@ -49,6 +49,10 @@ Conventions:
   ``ILA``) are divided into the major unit. When the listing and the statements are in
   two currencies (a US listing of a foreign issuer), nothing is converted: the valuation
   ratios of FinanceToolkit would mix both, and ``warnings`` says so.
+* **Dividends.** The dividend per share of each ex-date, in the unit of the prices. A day
+  whose dividend Fonrex does not know stays NaN; FinanceToolkit counts it as 0 in its
+  yearly sums, so ``warnings`` names those days, and the column is left out when no ticker
+  has any known dividend.
 * **No network in FinanceToolkit's set-up.** ``toolkit_kwargs()`` passes ``api_key=""``,
   ``use_cached_data=False`` and ``benchmark_ticker=None``. A model that needs a
   risk-free rate (Sharpe, CAPM, WACC) still asks the US Treasury rates through Yahoo
@@ -141,7 +145,11 @@ HISTORY_COLUMNS = {
     "Close": "close",
     "Adj Close": "adj_close",
     "Volume": "volume",
+    "Dividends": "dividend",
 }
+
+#: The columns in the unit of the prices, divided with them when it is a minor one.
+MONEY_FIELDS = (*PRICE_FIELDS, "Dividends")
 
 
 class JsonClient(Protocol):
@@ -274,7 +282,8 @@ def price_frame(
     """The daily prices of one ticker from its ``GET /ticker/{symbol}/history`` answer, in
     the major unit of the listing's currency; and what the reader must know.
 
-    A price not stored stays NaN, never 0; an adjusted close not stored is the close."""
+    A price not stored stays NaN, never 0, and so does an unknown dividend; an adjusted
+    close not stored is the close."""
     warnings: list[str] = []
     bars = pd.DataFrame(answer["data"])
     if bars.empty:
@@ -300,7 +309,7 @@ def price_frame(
     code = "GBX" if currency == "GBp" else currency.upper()
     if code in MINOR_UNITS:
         major, factor = MINOR_UNITS[code]
-        frame[list(PRICE_FIELDS)] = frame[list(PRICE_FIELDS)] / factor
+        frame[list(MONEY_FIELDS)] = frame[list(MONEY_FIELDS)] / factor
         warnings.append(f"{ticker}: prices in {code} divided by {factor} into {major}")
         code = major
     if statements_currency and code and code != statements_currency.upper():
@@ -332,6 +341,30 @@ def _without_prices(
         return pd.DatetimeIndex(sorted(set().union(*(frame.index for frame in histories.values()))))
     ends = {str(year["period_end"]) for answer in answers for year in answer["years"]}
     return pd.DatetimeIndex(sorted(pd.Timestamp(end) for end in ends), name="Date")
+
+
+def _dividend_warnings(histories: Mapping[str, pd.DataFrame]) -> list[str]:
+    """Drops the dividends when no ticker has any known one, else names the days unknown.
+
+    FinanceToolkit adds the dividends of a year with NaN counted as 0: unknown dividends
+    would give a yield of 0. Without the column it gives no yield at all. The column is
+    one for every ticker, so it stays as soon as one of them has its dividends."""
+    unknown = {
+        ticker: frame.index[frame["Dividends"].isna()]
+        for ticker, frame in histories.items()
+        if frame["Dividends"].isna().any()
+    }
+    ingest = "ingest the prices again with POST /historical/ingest and a full-access key"
+    if histories and all(frame["Dividends"].isna().all() for frame in histories.values()):
+        for frame in histories.values():
+            del frame["Dividends"]
+        return [f"{', '.join(histories)}: dividends per share unknown, no dividend yield: {ingest}"]
+    return [
+        f"{ticker}: dividends per share unknown on {len(days)} day(s) from {days[0]:%Y-%m-%d} "
+        f"to {days[-1]:%Y-%m-%d}: FinanceToolkit counts them as 0, so its dividend yield is "
+        f"too low or 0 there: {ingest}"
+        for ticker, days in unknown.items()
+    ]
 
 
 def toolkit_inputs(
@@ -367,6 +400,7 @@ def toolkit_inputs(
                 histories[ticker] = history
         else:
             notes_of_inputs.append(f"{ticker}: no daily prices read")
+    notes_of_inputs.extend(_dividend_warnings(histories))
     missing = [ticker for ticker in tickers if ticker not in histories]
     if missing:
         index = _without_prices(histories, statements.values())

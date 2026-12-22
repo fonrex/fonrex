@@ -266,6 +266,15 @@ class PriceEOD(Base):
     volume = Column(BigInteger)
     adjusted = Column(Boolean, default=True, nullable=False)
     source = Column(String(20))
+    # Cash dividend per share whose ex-dividend date is this session: gross, in the
+    # currency and unit of ``close`` (pence for a listing in pence), adjusted for
+    # splits like it. 0 = the source says there was none; NULL = the source says
+    # nothing (TradingView, a bar stored before migration 032, a resolution other
+    # than 1D). An unknown dividend is never written as 0.
+    dividend = Column(Float)
+    # Split of this session, new shares for one old (4.0 for a four-for-one split);
+    # 0 = none, NULL = unknown, as for ``dividend``.
+    split_ratio = Column(Float)
 
     asset = relationship("Asset", back_populates="prices_eod")
 
@@ -296,7 +305,7 @@ class PriceSeriesAdjustment(Base):
         autoincrement=False,
     )
     resolution = Column(String(3), primary_key=True)
-    scheme = Column(String(40), nullable=False)
+    scheme = Column(String(80), nullable=False)
     fetched_at = Column(DateTime(timezone=True), nullable=False)
 
 

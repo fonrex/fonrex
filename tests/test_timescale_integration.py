@@ -900,6 +900,126 @@ class TestMigrationIsReversible:
         assert _series(engine, 20) == single_listing_before
 
 
+class TestDividendColumnsOnPostgres:
+    """Revision 032: ``dividend`` and ``split_ratio`` on a compressed hypertable."""
+
+    DAY = date(2020, 3, 2)  # a bar of listing 20, in a chunk older than the policy
+
+    @staticmethod
+    def _compress_old_chunks(engine) -> None:
+        with engine.begin() as connection:
+            compressed = connection.execute(
+                text("""
+                    SELECT count(compress_chunk(c, if_not_compressed => true))
+                    FROM show_chunks('prices_eod', older_than => DATE '2021-01-01') c
+                """)
+            ).scalar()
+        assert compressed >= 1
+
+    @staticmethod
+    def _columns(engine) -> list[tuple]:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT column_name::text, data_type::text, is_nullable::text, column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'prices_eod'
+                      AND column_name IN ('dividend', 'split_ratio')
+                    ORDER BY column_name
+                """)
+            ).all()
+        return [tuple(row) for row in rows]
+
+    @staticmethod
+    def _scheme_length(engine) -> int:
+        with engine.connect() as connection:
+            return connection.execute(
+                text("""
+                    SELECT character_maximum_length FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = 'price_series_adjustments' AND column_name = 'scheme'
+                """)
+            ).scalar()
+
+    @staticmethod
+    def _price_jobs(engine) -> list[tuple]:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT proc_name::text, schedule_interval::text,
+                           (config - 'hypertable_id' - 'mat_hypertable_id')::text
+                    FROM timescaledb_information.jobs WHERE proc_name = ANY(:jobs)
+                    ORDER BY 1, 3
+                """),
+                {"jobs": BACKGROUND_JOBS},
+            ).all()
+        return [tuple(row) for row in rows]
+
+    def test_compressed_bars_survive_the_round_trip_and_stay_unknown(self, database_url, engine):
+        known = "close:splits"
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM price_series_adjustments"))
+            connection.execute(
+                text("""
+                    INSERT INTO price_series_adjustments
+                        (asset_listing_id, resolution, scheme, fetched_at)
+                    VALUES (20, '1D', :long, now()), (11, '1D', :known, now())
+                """),
+                {"long": "x" * 80, "known": known},
+            )
+        self._compress_old_chunks(engine)
+        before = _series(engine, 20)
+        jobs_before = self._price_jobs(engine)
+        assert self.DAY in before
+        assert len(jobs_before) == 3
+
+        _alembic(database_url, "downgrade", "031")
+        assert self._columns(engine) == []
+        assert self._scheme_length(engine) == 40
+        assert self._price_jobs(engine) == jobs_before
+        _pause_background_jobs(database_url)
+        with engine.begin() as connection:
+            schemes = connection.execute(
+                text("SELECT asset_listing_id, scheme FROM price_series_adjustments")
+            ).all()
+            connection.execute(text("DELETE FROM price_series_adjustments"))
+        assert [tuple(row) for row in schemes] == [(11, known)]
+        assert _series(engine, 20) == before
+
+        self._compress_old_chunks(engine)
+        _alembic(database_url, "upgrade", "head")
+        assert self._columns(engine) == [
+            ("dividend", "double precision", "YES", None),
+            ("split_ratio", "double precision", "YES", None),
+        ]
+        assert self._scheme_length(engine) == 80
+        assert _series(engine, 20) == before
+        with engine.connect() as connection:
+            filled = connection.execute(
+                text("""
+                    SELECT count(*) FROM prices_eod
+                    WHERE dividend IS NOT NULL OR split_ratio IS NOT NULL
+                """)
+            ).scalar()
+        assert filled == 0  # unknown, never zero
+
+    def test_a_dividend_is_written_on_a_bar_of_a_compressed_chunk(self, ingestion, engine):
+        self._compress_old_chunks(engine)
+        close = _series(engine, 20)[self.DAY]
+        bar = normalize_bars([_bar(self.DAY, close)], 2, 20, "1D")[0]
+        ingestion._upsert_prices_eod_sync([{**bar, "dividend": 0.77, "split_ratio": 0.0}])
+
+        with engine.connect() as connection:
+            stored = connection.execute(
+                text("""
+                    SELECT close, dividend, split_ratio FROM prices_eod
+                    WHERE asset_listing_id = 20 AND resolution = '1D' AND time = :time
+                """),
+                {"time": session_timestamp(self.DAY)},
+            ).one()
+        assert tuple(stored) == (close, 0.77, 0.0)
+
+
 class TestListingDuplicatesOnPostgres:
     """``scripts/clean_listing_duplicates.py --move-prices`` on compressed chunks."""
 

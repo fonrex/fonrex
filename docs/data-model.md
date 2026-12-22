@@ -162,6 +162,8 @@ erDiagram
         bigint volume
         bool adjusted
         string source
+        float dividend
+        float split_ratio
     }
 
     PRICES_INTRADAY {
@@ -356,6 +358,10 @@ Constraints, indexes, and compatibility:
 - `assets.gic_sector`, `gic_group`, `gic_industry` and `gic_sub_industry` (migration 005) stay empty until a real GICS source exists: nothing writes them. The `GicSector`, `GicGroup`, `GicIndustry` and `GicSubIndustry` fields of the `General` section of `/fundamental` are always null: the asset profile it reads (`AssetRepository._asset_to_dict`) does not carry these columns. Yahoo publishes no GICS; its sector and industry are stored in `assets.sector` and `assets.industry` by the profile step of the enrichment. Earlier versions copied Yahoo's sector and industry into `gic_sector` and `gic_industry`; those values are not cleared.
 - `prices_eod` holds one row per **listing, resolution and trading session**: its primary key is `(asset_listing_id, resolution, time)`. Prices belong to a listing (a ticker on an exchange, in a currency), not to the instrument: the EUR and USD listings of one ETF are two series, and a weekly bar never replaces a daily one. `time` is the date of the session on its exchange, stored as midnight UTC of that date (8 January in Paris and in New York are both `2024-01-08 00:00+00`). `asset_id` is kept on the row for instrument-wide statistics, with the index `ix_prices_eod_asset_resolution_time` on `(asset_id, resolution, time)`.
 - `prices_eod` is a **TimescaleDB hypertable** on `time`, compressed by `(asset_listing_id, resolution)` with a policy that compresses the chunks older than 14 days (migration 014).
+- `prices_eod.dividend` and `prices_eod.split_ratio` (migration 032) hold the corporate actions of a session, on its ex-date, as Yahoo gives them with the prices. A bar stored before the migration gets them when its series is next ingested (fetched again in full, `historical/adjustment.py`).
+  - `dividend` is the cash dividend per share, `split_ratio` the new shares for one old (`4.0` for a four-for-one split). For both, `0` means that the source says there was none, and `NULL` that it says nothing: a TradingView bar, a bar stored before the migration, a resolution other than `1D`. **An unknown dividend is never written as `0`.**
+  - The dividend is in the currency and unit of `close` (pence for a listing quoted in pence) and adjusted for splits like it. It is the gross amount, before withholding tax.
+  - Known limits: ordinary and special dividends of one session are one sum; returns of capital and spin-offs are not told apart; the payment, record and declaration dates are not stored. `prices_weekly` and `prices_monthly` carry neither column.
 - `prices_weekly` and `prices_monthly` are TimescaleDB continuous aggregates of the daily bars, per listing, refreshed once a day. `QueryService.get_history()` reads them only when no `1W` or `1M` row is stored for the listing.
 - `prices_intraday` is a **TimescaleDB hypertable** partitioned daily (`chunk_time_interval => INTERVAL '1 day'`) and has a composite index `ix_prices_intraday_asset_ts` on `(asset_id, timestamp)`. An automatic retention policy purges candles older than 30 days.
 - `ingest_log` has indexes on `asset_id` and `created_at` to efficiently track ingestion activity.

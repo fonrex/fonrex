@@ -42,6 +42,42 @@ def _adjusted_close(row: pd.Series) -> float:
     return _price(adjusted)
 
 
+def _corporate_action(row: pd.Series, column: str) -> float | None:
+    """The dividend or split ratio Yahoo gives for a session: 0 when it says there was
+    none, ``None`` when its answer has no such column (unknown is never 0)."""
+    if column not in row:
+        return None
+    value = row[column]
+    return 0.0 if pd.isna(value) else _price(value)
+
+
+def _foreign_dividends(ticker: Any, symbol: str) -> set[date]:
+    """The ex-dates of the dividends Yahoo gives in another currency than the prices.
+
+    yfinance drops the currency of the dividends from the history it returns, without
+    converting them (it does with ``repair=True`` only). It keeps it, for the listings
+    where Yahoo names one, in the dividends of the same answer: reading them there sends
+    no other request, which ``Ticker.get_dividends()`` would.
+    """
+    dividends = getattr(getattr(ticker, "_price_history", None), "_dividends", None)
+    if not isinstance(dividends, pd.DataFrame) or "currency" not in dividends.columns:
+        return set()
+    quoted = ticker.history_metadata.get("currency")
+    if not quoted:
+        return set()
+    foreign = dividends[~dividends["currency"].fillna("").isin(["", quoted])]
+    for day, row in foreign.iterrows():
+        logger.warning(
+            "%s, %s: dividend of %s %s left unknown, the prices are in %s",
+            symbol,
+            f"{day:%Y-%m-%d}",
+            row["Dividends"],
+            row["currency"],
+            quoted,
+        )
+    return {day.date() for day in foreign.index}
+
+
 class HistoricalMarketDataFetcher:
     """Fetch historical bars from yfinance or TradingView."""
 
@@ -119,8 +155,10 @@ class HistoricalMarketDataFetcher:
         # Without auto_adjust, Open/High/Low/Close are the traded prices (adjusted
         # for splits only, as Yahoo publishes them) and "Adj Close" also accounts
         # for dividends. With it (the yfinance default), every price would be
-        # adjusted for dividends and the traded price would be lost.
-        dataframe = yf.Ticker(ticker).history(
+        # adjusted for dividends and the traded price would be lost. The same answer
+        # holds the dividends and the splits (``actions``, on by default).
+        source = yf.Ticker(ticker)
+        dataframe = source.history(
             start=start.isoformat(),
             end=(end + timedelta(days=1)).isoformat(),
             interval=interval,
@@ -135,6 +173,7 @@ class HistoricalMarketDataFetcher:
         # Converting the instant to UTC would move every exchange east of
         # Greenwich to the previous day (8 January in Paris -> 7 January 23:00Z).
         dataframe.index = pd.to_datetime(dataframe.index)
+        foreign = _foreign_dividends(source, ticker)
 
         bars = [
             {
@@ -149,6 +188,10 @@ class HistoricalMarketDataFetcher:
                 ),
                 "adjusted": True,
                 "source": "yfinance",
+                "dividend": (
+                    None if index.date() in foreign else _corporate_action(row, "Dividends")
+                ),
+                "split_ratio": _corporate_action(row, "Stock Splits"),
             }
             for index, row in dataframe.iterrows()
         ]
@@ -264,6 +307,9 @@ class HistoricalMarketDataFetcher:
                             "volume": int(values[5]) if len(values) > 5 else 0,
                             "adjusted": True,
                             "source": "tradingview",
+                            # TradingView gives neither: unknown, not zero.
+                            "dividend": None,
+                            "split_ratio": None,
                         }
                     )
 

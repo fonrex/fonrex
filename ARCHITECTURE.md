@@ -385,7 +385,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/apps.json` | OpenBB Workspace pre-assembled dashboards. No key required |
 | GET | `/assets/by-isin/{isin}` | Asset and all its listings by ISIN |
 | GET | `/listings` | Search for listings (ticker/isin/exchange/currency) |
-| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker |
+| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, with the dividend per share of each session (`Dividends`), JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker |
 | POST | `/cache/clear` | Deletes the cached `/eod` answers (`eod:*` keys) — not the other caches |
 | POST | `/cache/clear/{ticker}` | Deletes the cached `/eod` answers of one ticker |
 | GET | `/cache/stats` | Redis information and the `/eod` entries per ticker |
@@ -399,7 +399,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/stocks/{ticker}/financials` | Legacy aggregator (`financials/service.py`): Yahoo by ticker, then BourseDirect by ISIN, merged; cached 24 h |
 | POST | `/historical/ingest` | Triggering a unit ingestion (`currency` / `exchange` choose the listing; `force_refresh` replaces the series and looks the source symbol up again) |
 | POST | `/historical/ingest/bulk` | Bulk ingestion with concurrency control (the primary listing of each ticker) |
-| GET | `/ticker/{symbol}/history` | OHLCV history of a listing, read from the database only (no ingestion); `currency` / `exchange` choose the listing |
+| GET | `/ticker/{symbol}/history` | OHLCV history of a listing with the dividend per share of each session (`dividend`), read from the database only (no ingestion); `currency` / `exchange` choose the listing |
 | GET | `/insider-transactions/{ticker}` | SEC EDGAR insider transactions (Form 4) |
 | GET | `/etf/{isin}/details` | ETF details from JustETF |
 | GET | `/index/{index_name}/constituents` | Index constituents (S&P500, CAC40, NASDAQ100, DAX) |
@@ -596,6 +596,7 @@ Every file of `alembic/versions/` is listed here (`tests/test_docs_consistency.p
 | 029 | `029_single_primary_listing.py` | Data correction then guard: an instrument keeps a single primary listing, an active one before an inactive one, then the oldest (lowest `id`), and its other listings marked primary by the CSV importer are unmarked; the partial unique index `uq_asset_listings_one_primary` on `asset_listings (asset_id) WHERE is_primary` then refuses a second one. The downgrade drops the index and leaves the data alone. |
 | 030 | `030_statements_missing_lines.py` | `financial_statements` gains five nullable columns the ratios and scores need: `total_current_assets`, `total_current_liabilities`, `ppe_net` (net of depreciation, right-of-use assets included when the filing tags only that total), `accounts_payable` and `income_before_tax`. No row is rewritten; a bank or an insurer keeps no current assets nor liabilities (`NULL`). The downgrade drops the five columns. |
 | 031 | `031_single_asset_mapping.py` | Data correction then guard: an instrument keeps a single mapping of no listing (`asset_listing_id IS NULL`) per provider, one written by hand before the others, then an active one, then the oldest (lowest `id`), and the duplicates that concurrent news requests could store are deleted; the partial unique index `uq_asset_mappings_asset_provider` on `asset_mappings (asset_id, provider_name) WHERE asset_listing_id IS NULL` then refuses a second one. The downgrade drops the index and leaves the data alone. |
+| 032 | `032_prices_eod_dividend.py` | `prices_eod` gains two nullable columns with no default: `dividend` (cash dividend per share, on its ex-date) and `split_ratio`. No bar is rewritten: `NULL` means unknown, `0` none. `price_series_adjustments.scheme` goes from 40 to 80 characters. The downgrade drops the two columns, creates the compression and refresh policies of the prices again with their settings of migration 014, and deletes the recorded schemes longer than 40 characters (their series are fetched again in full). |
 
 ## Vigilance Points
 

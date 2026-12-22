@@ -34,6 +34,9 @@ curl -X POST -H "Authorization: Bearer <full-access key>" \
   "http://localhost:8000/historical/ingest?ticker=AAPL&resolution=1D"
 ```
 
+Prices stored by a version of Fonrex older than the dividends per share have none. The
+next ingestion of the listing fetches its whole history again, with them.
+
 ## Use
 
 ```python
@@ -63,7 +66,8 @@ Read `inputs.warnings` before using the figures. They tell you:
 - which lines were read from another concept than the year before;
 - whether the statements change currency over the years;
 - whether the company is a bank or an insurer;
-- whether the listing and the statements are in two currencies.
+- whether the listing and the statements are in two currencies;
+- on which days the dividend per share is unknown.
 
 ## What the helper reads
 
@@ -104,6 +108,12 @@ Read `inputs.warnings` before using the figures. They tell you:
 - **Currencies.** Prices quoted in pence (`GBX`), `ZAC` or `ILA` are divided into the
   major unit. Prices and statements in two currencies are not converted: FinanceToolkit's
   valuation ratios would mix them, and a warning says so.
+- **Dividends.** The `Dividends` column of the prices is the dividend per share of each
+  ex-date, before tax, in the unit of the prices (pence divided into pounds). A day whose
+  dividend Fonrex does not know (a bar from TradingView, prices stored before Fonrex kept
+  the dividends) is NaN, but FinanceToolkit adds it up as 0: the yield of that year is then
+  too low, or 0, and `warnings` names the days. When no ticker has any known dividend, the
+  helper leaves the column out, and FinanceToolkit gives no dividend yield.
 - **A ticker the instance has nothing of.** `fetch_inputs` leaves out a ticker the
   instance holds no statements of (`/statements` answers 404), and gives empty prices
   (NaN) to one it holds no prices of (none ingested yet); `warnings` says which. Empty prices rather than
@@ -139,12 +149,14 @@ logs that the line is missing and gives no figure, rather than a wrong one:
 | FinanceToolkit figure | Line it needs | From Fonrex |
 | --- | --- | --- |
 | Piotroski F-score | `Common Stock Issued` | `GET /scores/{ticker}` (share criterion on the share count) |
-| Dividend yield | `Dividends` per share in the prices | `GET /ratios/{ticker}` (`dividend_yield`, from the cash flow statement) |
+| Buyback yield, shareholder yield | `Common Stock Issued` | — |
 | Return on tangible assets, asset coverage | `Goodwill` (when the company publishes none) | — |
 | Cash tax rate, interest paid ratios, funds from operations to debt, operating profitability | `Income Taxes Paid`, `Interest Paid`, `Stock Based Compensation`, `Deferred Tax Liabilities`, `Prepaids` | — |
 
-`collect_valuation_ratios()` fails as a whole, because its dividend yield has no
-dividends: call its ratios one by one (`toolkit.ratios.get_price_to_book_ratio()`,
+`collect_valuation_ratios()` still fails as a whole (`'Series' object has no attribute
+'columns'`, FinanceToolkit 2.3.4): its shareholder yield needs a buyback yield, which needs
+`Common Stock Issued`. Fonrex reads no such line and the helper does not make one up. Call
+the ratios one by one (`toolkit.ratios.get_dividend_yield()`, `get_price_to_book_ratio()`,
 `get_enterprise_value()`, `get_ev_to_ebitda_ratio()`, `get_price_to_earnings_ratio()`).
 
 ## Differences from the figures of Fonrex
@@ -153,7 +165,9 @@ dividends: call its ratios one by one (`toolkit.ratios.get_price_to_book_ratio()
 differences come from FinanceToolkit's own conventions, not from the data:
 
 - the share price of the calendar year end;
-- the dividend yield;
+- the dividend yield: the dividends per share of the calendar year over the price of its
+  end, where `GET /ratios/{ticker}` divides the dividends paid in the fiscal year (cash flow
+  statement) by the market capitalization;
 - net debt, from which Fonrex also subtracts the short-term investments;
 - Piotroski's share criterion;
 - Ohlson's size term, which Fonrex measures in US dollars deflated by the US GNP
@@ -166,3 +180,6 @@ Read on 2026-12-06 from an instance, with FinanceToolkit 2.3.4: Apple's net marg
 ROA, current ratio and debt to equity of fiscal years 2024 to 2026 were those of
 `GET /ratios/AAPL`; its P/E differed by the price date (34.22 at the fiscal year end of
 2025, 36.42 at the calendar year end). A year not over takes the last price stored.
+
+Read on 2026-12-22 from an instance, with FinanceToolkit 2.3.4: Apple's dividends per share
+added up to 0.99 dollar in 2024 and 1.03 in 2025, a dividend yield of 0.40 % and 0.38 %.

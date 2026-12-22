@@ -219,6 +219,7 @@ def get_api_documentation():
             "close (Closing price)",
             "adj_close (Adjusted price)",
             "volume (Trading volume)",
+            "dividend (Cash dividend per share on its ex-date; 0: none, null: unknown)",
             "resolution (Candle resolution: 1D, 1W, 1M)",
             "source (Data source: yfinance, tradingview)",
         ],

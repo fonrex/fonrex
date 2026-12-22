@@ -28,9 +28,11 @@ from concurrency import run_sync
 from database.price_series import session_date
 from models import PriceEOD, PriceSeriesAdjustment
 
-ADJUSTMENT_SCHEME = "close:splits;adj_close:splits+dividends"
+ADJUSTMENT_SCHEME = "close:splits;adj_close:splits+dividends;dividend:splits"
 """How the bars written today are adjusted: ``close`` is the traded close
-(adjusted for splits only), ``adj_close`` also accounts for dividends."""
+(adjusted for splits only), ``adj_close`` also accounts for dividends, and
+``dividend`` is per share on the basis of ``close``. A series recorded with another
+scheme (its bars hold no dividend) is fetched again in full."""
 
 # Stored bars fetched again next to the new ones, to compare them with the source.
 OVERLAP_SESSIONS = 5
@@ -81,19 +83,24 @@ def adjustment_changed(stored: Iterable[dict[str, Any]], fetched: Iterable[dict[
 
 @dataclass(frozen=True)
 class StoredSeries:
-    """First and last stored sessions, bar count and recorded scheme of a series."""
+    """First and last stored sessions, bar count and recorded scheme of a series, and
+    whether any of its bars has a price adjusted for dividends."""
 
     first: Optional[date]
     last: Optional[date]
     count: int
     scheme: Optional[str]
+    adjusted: bool = False
 
 
 def stored_series(session: Session, listing_id: int, resolution: str) -> StoredSeries:
-    first, last, count = session.execute(
-        select(func.min(PriceEOD.timestamp), func.max(PriceEOD.timestamp), func.count()).where(
-            PriceEOD.asset_listing_id == listing_id, PriceEOD.resolution == resolution
-        )
+    first, last, count, adjusted = session.execute(
+        select(
+            func.min(PriceEOD.timestamp),
+            func.max(PriceEOD.timestamp),
+            func.count(),
+            func.count(PriceEOD.adj_close),
+        ).where(PriceEOD.asset_listing_id == listing_id, PriceEOD.resolution == resolution)
     ).one()
     scheme = session.execute(
         select(PriceSeriesAdjustment.scheme).where(
@@ -106,7 +113,22 @@ def stored_series(session: Session, listing_id: int, resolution: str) -> StoredS
         last=session_date(last) if last else None,
         count=count or 0,
         scheme=scheme,
+        adjusted=bool(adjusted),
     )
+
+
+async def awaits_dividends(
+    get_session: Callable[[], Session], listing_id: int, resolution: str, source: str
+) -> bool:
+    """Whether a daily series must be fetched again for its dividends, new session or not.
+
+    Its bars follow another scheme than :data:`ADJUSTMENT_SCHEME`: they hold no dividend.
+    TradingView gives none, so it is not asked for them.
+    """
+    if resolution != "1D" or source == "tradingview":
+        return False
+    stored = await run_sync(_in_session, get_session, stored_series, listing_id, resolution)
+    return stored.count > 0 and stored.scheme != ADJUSTMENT_SCHEME
 
 
 def edge_bars(
@@ -160,12 +182,16 @@ async def fetch_on_one_basis(
     """Fetch the bars of ``start``..``end`` so that the series stays on one basis.
 
     - Nothing stored: the window is fetched; it is the whole series.
-    - Forced refresh, or a series stored before the scheme was recorded: the
+    - Forced refresh, or a series stored with another scheme or none: the
       stored range and the window are fetched again in one piece.
     - Otherwise the window is fetched with the stored bars next to it
       (:data:`OVERLAP_SESSIONS`). If the source gives other prices for them, the
       stored range and the window are fetched again in one piece; if not, only
       the bars outside the stored range are kept.
+    - A series of an earlier scheme is right but for its dividends. When the source that
+      answers gives no adjusted close (TradingView, Yahoo being unavailable), it does not
+      replace the stored bars: they are completed as above, and the next ingestion asks
+      for the whole series again.
 
     A series fetched in one piece is to replace the stored range (``whole_series``).
     """
@@ -177,7 +203,11 @@ async def fetch_on_one_basis(
         if force_refresh:
             reason = "forced refresh"
         elif stored.scheme != ADJUSTMENT_SCHEME:
-            reason = "stored before the adjustment scheme was recorded"
+            reason = (
+                "stored before the adjustment scheme was recorded"
+                if stored.scheme is None
+                else "stored with an earlier adjustment scheme"
+            )
         else:
             edge = await run_sync(
                 _in_session,
@@ -199,6 +229,19 @@ async def fetch_on_one_basis(
     if not result or not result.get("bars"):
         return SeriesFetch(error=result.get("error") if result else "No data fetched")
     bars = normalize(result["bars"])
+
+    earlier_scheme = stored.adjusted and stored.scheme not in (None, ADJUSTMENT_SCHEME)
+    if earlier_scheme and not force_refresh and all(bar["adj_close"] is None for bar in bars):
+        reason = None
+        edge = await run_sync(
+            _in_session, get_session, edge_bars, listing_id, resolution, forward, OVERLAP_SESSIONS
+        )
+        if adjustment_changed(edge, bars):
+            return SeriesFetch(
+                error="The stored history does not match "
+                f"{result.get('source_used') or 'the source'}, which gives no "
+                "dividend-adjusted price to replace it: nothing was written"
+            )
 
     if edge and adjustment_changed(edge, bars):
         # A split or a dividend since the last ingestion: the source has adjusted

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
+import yfinance as yf
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -90,6 +91,47 @@ class TestYahooBars:
     def test_dividends_yahoo_does_not_give_are_unknown_never_zero(self):
         assert self._actions() == [(None, None)] * 3
 
+    def test_a_dividend_in_another_currency_than_the_prices_is_unknown(self, caplog):
+        """The real yfinance on a Yahoo answer: it drops the currency of the dividends."""
+        days = [1704700800 + 86400 * day for day in range(3)]  # 2024-01-08 08:00 UTC
+        prices = {name: [100.0] * 3 for name in ("open", "high", "low", "close")}
+        chart = {
+            "meta": {
+                "currency": "EUR",
+                "exchangeTimezoneName": "Europe/Paris",
+                "instrumentType": "EQUITY",
+                "priceHint": 2,
+                "validRanges": ["1d", "max"],
+                "regularMarketTime": days[-1],
+            },
+            "timestamp": days,
+            "events": {
+                "dividends": {
+                    str(days[0]): {"amount": 0.5, "date": days[0], "currency": "USD"},
+                    str(days[2]): {"amount": 0.4, "date": days[2], "currency": "EUR"},
+                }
+            },
+            "indicators": {
+                "quote": [{**prices, "volume": [1] * 3}],
+                "adjclose": [{"adjclose": [100.0] * 3}],
+            },
+        }
+        answer = MagicMock(status_code=200, text="")
+        answer.json.return_value = {"chart": {"result": [chart], "error": None}}
+        source = yf.Ticker("AIR.PA")
+        source._tz = "Europe/Paris"
+        source._data = MagicMock()
+        source._data.get.return_value = source._data.cache_get.return_value = answer
+        with patch("historical.providers.yf.Ticker", return_value=source):
+            result = HistoricalMarketDataFetcher()._fetch_yfinance_sync(
+                "AIR.PA", "1D", date(2024, 1, 1), date(2024, 1, 31)
+            )
+
+        assert [bar["dividend"] for bar in result["bars"]] == [None, 0.0, 0.4]
+        assert "AIR.PA, 2024-01-08: dividend of 0.5 USD left unknown" in caplog.text
+        requests = source._data.get.call_count + source._data.cache_get.call_count
+        assert requests == 1  # no request for the currency
+
     def test_tradingview_bar_has_no_adjusted_close(self):
         opening = 1704724200  # 2024-01-08 14:30 UTC
         message = (
@@ -145,6 +187,40 @@ class TestCorporateActionsAreNormalized:
     @pytest.mark.parametrize("resolution", ["1W", "1M"])
     def test_a_weekly_or_monthly_bar_carries_none(self, resolution):
         assert self._normalize(resolution, dividend=0.24, split_ratio=4.0) == (None, None)
+
+
+class TestSessionsWithoutAPrice:
+    def _normalize(self, *sessions, resolution="1D"):
+        bars = [
+            {
+                **_raw(SESSIONS[index], close),
+                "dividend": dividend,
+                "split_ratio": ratio,
+            }
+            for index, (close, dividend, ratio) in enumerate(sessions)
+        ]
+        kept = normalize_bars(bars, ASSET, LISTING, resolution)
+        return [(session_date(bar["time"]), bar["dividend"], bar["split_ratio"]) for bar in kept]
+
+    def test_their_dividend_and_split_go_to_the_next_bar(self):
+        nan = float("nan")
+        assert self._normalize(
+            (100.0, 0.0, 0.0), (nan, 0.35, 0.0), (nan, 0.0, 2.0), (50.0, 0.1, 0.0), (50.0, 0.0, 0.0)
+        ) == [
+            (SESSIONS[0], 0.0, 0.0),
+            (SESSIONS[3], pytest.approx(0.45), 2.0),
+            (SESSIONS[4], 0.0, 0.0),
+        ]
+
+    def test_without_a_later_bar_it_is_said(self, caplog):
+        assert self._normalize((100.0, 0.0, 0.0), (float("nan"), 0.35, 0.0)) == [
+            (SESSIONS[0], 0.0, 0.0)
+        ]
+        assert f"dividend 0.35 and split 0.0 of {SESSIONS[1]} not stored yet" in caplog.text
+
+    def test_a_weekly_bar_receives_nothing(self):
+        sessions = (float("nan"), 0.35, 0.0), (100.0, 0.0, 0.0)
+        assert self._normalize(*sessions, resolution="1W") == [(SESSIONS[1], None, None)]
 
 
 class TestAdjustmentChanged:
@@ -440,6 +516,97 @@ class TestIngestionKeepsOneBasis:
         assert actions.pop(SESSIONS[10]) == (pytest.approx(2.2), 0.0)
         assert set(actions.values()) == {(0.0, 0.0)}
         assert _scheme(factory) == ADJUSTMENT_SCHEME
+
+    @pytest.fixture
+    def former_series(self, ingestion, factory, market):
+        """Thirty sessions stored before migration 032, dividends unknown."""
+        market.dividend(SESSIONS[10], 0.98)
+        ingestion._upsert_prices_eod_sync(
+            normalize_bars(
+                [
+                    _raw(day, market.close[day], market.close[day] * market.factor[day])
+                    for day in SESSIONS[:30]
+                ],
+                ASSET,
+                LISTING,
+                "1D",
+            )
+        )
+        session = factory()
+        session.add(
+            PriceSeriesAdjustment(
+                asset_listing_id=LISTING,
+                resolution="1D",
+                scheme=self.FORMER,
+                fetched_at=session_timestamp(SESSIONS[29]),
+            )
+        )
+        session.commit()
+        session.close()
+        return _stored(factory)
+
+    FORMER = "close:splits;adj_close:splits+dividends"
+
+    @staticmethod
+    def _tradingview(market, shift=0.0):
+        """Yahoo refuses: the bars come from TradingView, without adjusted close."""
+
+        async def fetch(*args, **kwargs):
+            answer = await market.fetch(*args, **kwargs)
+            unknown = {"adj_close": None, "dividend": None, "split_ratio": None}
+            bars = [{**bar, **unknown, "source": "tradingview"} for bar in answer["bars"]]
+            for bar in bars:
+                for name in ("open", "high", "low", "close"):
+                    bar[name] += shift
+            return {**answer, "bars": bars, "source_used": "tradingview"}
+
+        return fetch
+
+    def test_tradingview_never_replaces_the_stored_yahoo_bars_of_a_former_scheme(
+        self, ingestion, factory, market, former_series
+    ):
+        ingestion._fetch_with_fallback = self._tradingview(market)
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert (result.status, result.records_added) == ("success", 10)
+        stored = _stored(factory)
+        assert {day: stored[day] for day in SESSIONS[:30]} == former_series
+        assert stored[SESSIONS[39]] == (market.close[SESSIONS[39]], None)
+        assert _scheme(factory) == self.FORMER
+
+        # Yahoo answers again: the whole series gets its dividends.
+        ingestion._fetch_with_fallback = market.fetch
+        _ingest(ingestion, SESSIONS[49])
+        assert _actions(factory)[SESSIONS[10]] == (pytest.approx(2.2), 0.0)
+        assert all(adjusted is not None for _, adjusted in _stored(factory).values())
+        assert _scheme(factory) == ADJUSTMENT_SCHEME
+
+    def test_tradingview_with_other_closes_writes_nothing_on_a_former_scheme(
+        self, ingestion, factory, market, former_series
+    ):
+        ingestion._fetch_with_fallback = self._tradingview(market, shift=1.0)
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert result.status == "failed"
+        assert "does not match tradingview" in result.error
+        assert _stored(factory) == former_series
+
+    def test_an_up_to_date_series_of_a_former_scheme_still_gets_its_dividends(
+        self, ingestion, factory, market, former_series
+    ):
+        with patch("historical.ingestion_service.date") as clock:
+            clock.today.return_value = SESSIONS[29]
+            only_tradingview = _ingest(ingestion, SESSIONS[29], source="tradingview")
+            first = _ingest(ingestion, SESSIONS[29])
+            second = _ingest(ingestion, SESSIONS[29])
+
+        assert only_tradingview.status == "up_to_date"  # it has no dividend to give
+        assert "stored with an earlier adjustment scheme" in first.note
+        assert _actions(factory)[SESSIONS[10]] == (pytest.approx(2.2), 0.0)
+        assert second.status == "up_to_date"
+        assert len(market.calls) == 1
 
     def test_nothing_is_written_when_the_series_cannot_be_fetched_again(
         self, ingestion, factory, market

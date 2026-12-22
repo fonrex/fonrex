@@ -179,7 +179,7 @@ Yahoo adjusts a whole history again after each split (`open`, `high`, `low`, `cl
 - To complete a series, the window is fetched together with the last five stored bars (the first five when older sessions are asked). If the source gives the same prices for them (relative difference up to 1e-4), only the sessions outside the stored range are written. If not — a split or a dividend since the last ingestion — the stored range and the window are fetched again in one piece and replace the stored bars; if that fetch fails, nothing is written and the ingestion fails with the reason.
 - A stored bar without `adj_close` (TradingView) while the source now gives one also triggers a full fetch, so that the dividend-adjusted prices of the series are all on one basis.
 - A series without a recorded scheme (stored before migration 016, when `close` held the dividend-adjusted price) is fetched again in full at its next ingestion; `scripts/ingest_all.py --force` does it for the whole catalogue.
-- A series recorded with an earlier scheme is fetched again in full too, at its next ingestion. The bars stored before migration 032 get their dividends and splits this way: one full Yahoo history per listing, once.
+- A series recorded with an earlier scheme is fetched again in full too, at its next ingestion. The bars stored before migration 032 get their dividends and splits this way: one full Yahoo history per listing, once. A daily series is fetched for that even when it is up to date. If Yahoo is unavailable and TradingView answers instead, its bars (no `adj_close`, no dividend) never replace the stored ones: they only complete them when their closes match, nothing is written when they do not, and the next ingestion asks for the whole history again.
 - The result says why a whole series was fetched again in `note` (`Whole history fetched again: ...`).
 
 #### 3. Source Symbol (`historical/yahoo_symbols.py`)
@@ -209,6 +209,8 @@ Received candles undergo quality filters:
 - A second bar with the same date is dropped.
 - A negative dividend, or one above the close of its session (Yahoo mixes up pounds and pence on some London listings), is stored as unknown (`NULL`) and logged with the listing and the date; so is a negative split ratio. The reverse mix-up, a dividend 100 times too small, is not detected.
 - The dividend and the split ratio are kept on `1D` bars only.
+- A dividend or a split on a session without a price (an illiquid listing) goes to the next bar, the first one traded without the dividend, and is logged. With no later bar yet, it waits for the next ingestion.
+- A dividend Yahoo gives in another currency than the prices is stored as unknown and logged (`historical/providers.py`): yfinance does not convert it.
 
 #### 6. Optimized Batch Upsert (`_upsert_prices_eod`, `historical/price_writer.py`)
 To quickly insert thousands of rows without saturating memory, normalized candles are split into blocks (`batch_size` default to 1000) and inserted via a Native PostgreSQL instruction `INSERT ... ON CONFLICT (asset_listing_id, resolution, time) DO UPDATE`. With `force_refresh`, or when the whole series was fetched again (step 2b), the stored bars of the same listing and resolution inside the fetched range are deleted first, in the same transaction: the range ends up holding exactly the fetched bars (no leftover from an earlier adjustment basis or a wrongly dated row). 

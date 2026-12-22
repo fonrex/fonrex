@@ -12,7 +12,7 @@ from concurrency import run_sync
 from database.price_series import resolve_price_series
 from database.query import QueryService
 from database.service import DatabaseService
-from historical.adjustment import fetch_on_one_basis, record_scheme
+from historical.adjustment import awaits_dividends, fetch_on_one_basis, record_scheme
 from historical.normalization import normalize_bars
 from historical.price_writer import write_price_bars
 from historical.providers import HistoricalMarketDataFetcher
@@ -136,7 +136,9 @@ class HistoricalIngestionService:
                 **dates,
             )
 
-        if is_up_to_date:
+        if is_up_to_date and not await awaits_dividends(
+            self.db_service.get_session, listing_id, resolution, source
+        ):
             return await stop("up_to_date")
 
         # 3. Source symbol. The prices of a listing are fetched with the

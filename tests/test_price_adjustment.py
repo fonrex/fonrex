@@ -73,6 +73,23 @@ class TestYahooBars:
         _, bars = self._fetch(history)
         assert bars[0]["adj_close"] == 1.5
 
+    def _actions(self, **columns):
+        days = pd.DatetimeIndex(["2024-01-08", "2024-01-09", "2024-01-10"])
+        prices = {name: [100.0] * 3 for name in ("Open", "High", "Low", "Close", "Adj Close")}
+        history = pd.DataFrame({**prices, "Volume": [1] * 3, **columns}, index=days)
+        call, bars = self._fetch(history)
+        assert call.call_count == 1  # the dividends come with the prices
+        return [(bar["dividend"], bar["split_ratio"]) for bar in bars]
+
+    def test_dividends_and_splits_are_kept_on_their_session(self):
+        nan = float("nan")
+        assert self._actions(
+            **{"Dividends": [0.0, 0.24, nan], "Stock Splits": [4.0, 0.0, nan]}
+        ) == [(0.0, 4.0), (0.24, 0.0), (0.0, 0.0)]
+
+    def test_dividends_yahoo_does_not_give_are_unknown_never_zero(self):
+        assert self._actions() == [(None, None)] * 3
+
     def test_tradingview_bar_has_no_adjusted_close(self):
         opening = 1704724200  # 2024-01-08 14:30 UTC
         message = (
@@ -85,6 +102,8 @@ class TestYahooBars:
         )
         assert bars[0]["close"] == 1.5
         assert bars[0]["adj_close"] is None
+        assert bars[0]["dividend"] is None
+        assert bars[0]["split_ratio"] is None
 
     def test_normalization_keeps_the_adjusted_close_or_none(self):
         bars = [
@@ -97,6 +116,37 @@ class TestYahooBars:
 
 
 # ── the comparison ────────────────────────────────────────────────────────────
+class TestCorporateActionsAreNormalized:
+    def _normalize(self, resolution="1D", **actions):
+        bar = {
+            "timestamp": session_timestamp(date(2024, 1, 8)),
+            **{name: 100.0 for name in ("open", "high", "low", "close")},
+            "volume": 1,
+            **actions,
+        }
+        kept = normalize_bars([bar], ASSET, LISTING, resolution)[0]
+        return kept["dividend"], kept["split_ratio"]
+
+    def test_values_zero_and_unknown_stay_apart(self):
+        assert self._normalize(dividend=0.24, split_ratio=0.1) == (0.24, 0.1)
+        assert self._normalize(dividend=0.0, split_ratio=0.0) == (0.0, 0.0)
+        assert self._normalize(dividend=None, split_ratio=float("nan")) == (None, None)
+        assert self._normalize() == (None, None)
+
+    @pytest.mark.parametrize("dividend", [-0.5, 100.01])
+    def test_an_impossible_dividend_is_unknown_and_logged(self, dividend, caplog):
+        assert self._normalize(dividend=dividend, split_ratio=0.0) == (None, 0.0)
+        assert f"Listing {LISTING}, 2024-01-08: dividend of {dividend} refused" in caplog.text
+
+    def test_a_negative_split_is_unknown_and_logged(self, caplog):
+        assert self._normalize(dividend=0.0, split_ratio=-2.0) == (0.0, None)
+        assert f"Listing {LISTING}, 2024-01-08: split ratio of -2.0 refused" in caplog.text
+
+    @pytest.mark.parametrize("resolution", ["1W", "1M"])
+    def test_a_weekly_or_monthly_bar_carries_none(self, resolution):
+        assert self._normalize(resolution, dividend=0.24, split_ratio=4.0) == (None, None)
+
+
 class TestAdjustmentChanged:
     STORED = [{"time": session_timestamp(SESSIONS[0]), "close": 100.0, "adj_close": 95.0}]
 
@@ -145,10 +195,13 @@ class Market:
     def __init__(self):
         self.close = {day: 100.0 + index for index, day in enumerate(SESSIONS)}
         self.factor = dict.fromkeys(SESSIONS, 1.0)  # dividend adjustment of adj_close
+        self.dividends = dict.fromkeys(SESSIONS, 0.0)  # per share, on the ex-date
+        self.splits = dict.fromkeys(SESSIONS, 0.0)
         self.calls: list[tuple[date, date]] = []
         self.down = False
 
     def dividend(self, ex_date: date, ratio: float):
+        self.dividends[ex_date] = round(self.close[ex_date] * (1 - ratio), 6)
         for day in SESSIONS:
             if day < ex_date:
                 self.factor[day] *= ratio
@@ -157,13 +210,21 @@ class Market:
         for day in SESSIONS:
             if day < day_of_split:
                 self.close[day] /= ratio
+                self.dividends[day] /= ratio
+        self.splits[day_of_split] = float(ratio)
 
     async def fetch(self, ticker, resolution, source, start, end, **kwargs):
         self.calls.append((start, end))
         if self.down:
             return {"bars": [], "source_used": "yfinance", "error": "Yahoo is down"}
         bars = [
-            _raw(day, round(self.close[day], 6), round(self.close[day] * self.factor[day], 6))
+            {
+                **_raw(
+                    day, round(self.close[day], 6), round(self.close[day] * self.factor[day], 6)
+                ),
+                "dividend": self.dividends[day],
+                "split_ratio": self.splits[day],
+            }
             for day in SESSIONS
             if start <= day <= end
         ]
@@ -231,6 +292,15 @@ def _stored(factory) -> dict[date, tuple[float, float]]:
     ).all()
     session.close()
     return {session_date(time): (close, adj) for time, close, adj in rows}
+
+
+def _actions(factory) -> dict[date, tuple[float | None, float | None]]:
+    session = factory()
+    rows = session.execute(
+        select(PriceEOD.timestamp, PriceEOD.dividend, PriceEOD.split_ratio)
+    ).all()
+    session.close()
+    return {session_date(time): (dividend, ratio) for time, dividend, ratio in rows}
 
 
 def _scheme(factory):
@@ -321,6 +391,54 @@ class TestIngestionKeepsOneBasis:
         assert "stored before the adjustment scheme was recorded" in result.note
         assert market.calls == [(SESSIONS[0], SESSIONS[39])]
         assert _stored(factory)[SESSIONS[0]][0] == market.close[SESSIONS[0]]
+        assert _scheme(factory) == ADJUSTMENT_SCHEME
+
+    def test_a_split_rewrites_the_past_dividends_with_the_past_closes(
+        self, ingestion, factory, market
+    ):
+        market.dividend(SESSIONS[10], 0.98)
+        _ingest(ingestion, SESSIONS[29])
+        assert _actions(factory)[SESSIONS[10]] == (pytest.approx(2.2), 0.0)
+        assert _actions(factory)[SESSIONS[11]] == (0.0, 0.0)
+
+        market.split(SESSIONS[35], 4)
+        _ingest(ingestion, SESSIONS[39])
+
+        actions = _actions(factory)
+        assert actions[SESSIONS[10]] == (pytest.approx(0.55), 0.0)
+        assert _stored(factory)[SESSIONS[10]][0] == pytest.approx(110 / 4)
+        assert actions[SESSIONS[35]] == (0.0, 4.0)
+
+    def test_a_series_of_the_former_scheme_gets_its_dividends_at_its_next_ingestion(
+        self, ingestion, factory, market
+    ):
+        # Stored before migration 032: right prices, dividends unknown.
+        market.dividend(SESSIONS[10], 0.98)
+        session = factory()
+        ingestion._upsert_prices_eod_sync(
+            normalize_bars(
+                [_raw(day, market.close[day]) for day in SESSIONS[:30]], ASSET, LISTING, "1D"
+            )
+        )
+        session.add(
+            PriceSeriesAdjustment(
+                asset_listing_id=LISTING,
+                resolution="1D",
+                scheme="close:splits;adj_close:splits+dividends",
+                fetched_at=session_timestamp(SESSIONS[29]),
+            )
+        )
+        session.commit()
+        session.close()
+        assert set(_actions(factory).values()) == {(None, None)}
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert "stored with an earlier adjustment scheme" in result.note
+        assert market.calls == [(SESSIONS[0], SESSIONS[39])]  # one request, the whole history
+        actions = _actions(factory)
+        assert actions.pop(SESSIONS[10]) == (pytest.approx(2.2), 0.0)
+        assert set(actions.values()) == {(0.0, 0.0)}
         assert _scheme(factory) == ADJUSTMENT_SCHEME
 
     def test_nothing_is_written_when_the_series_cannot_be_fetched_again(

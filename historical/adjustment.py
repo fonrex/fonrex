@@ -28,9 +28,11 @@ from concurrency import run_sync
 from database.price_series import session_date
 from models import PriceEOD, PriceSeriesAdjustment
 
-ADJUSTMENT_SCHEME = "close:splits;adj_close:splits+dividends"
+ADJUSTMENT_SCHEME = "close:splits;adj_close:splits+dividends;dividend:splits"
 """How the bars written today are adjusted: ``close`` is the traded close
-(adjusted for splits only), ``adj_close`` also accounts for dividends."""
+(adjusted for splits only), ``adj_close`` also accounts for dividends, and
+``dividend`` is per share on the basis of ``close``. A series recorded with another
+scheme (its bars hold no dividend) is fetched again in full."""
 
 # Stored bars fetched again next to the new ones, to compare them with the source.
 OVERLAP_SESSIONS = 5
@@ -160,7 +162,7 @@ async def fetch_on_one_basis(
     """Fetch the bars of ``start``..``end`` so that the series stays on one basis.
 
     - Nothing stored: the window is fetched; it is the whole series.
-    - Forced refresh, or a series stored before the scheme was recorded: the
+    - Forced refresh, or a series stored with another scheme or none: the
       stored range and the window are fetched again in one piece.
     - Otherwise the window is fetched with the stored bars next to it
       (:data:`OVERLAP_SESSIONS`). If the source gives other prices for them, the
@@ -177,7 +179,11 @@ async def fetch_on_one_basis(
         if force_refresh:
             reason = "forced refresh"
         elif stored.scheme != ADJUSTMENT_SCHEME:
-            reason = "stored before the adjustment scheme was recorded"
+            reason = (
+                "stored before the adjustment scheme was recorded"
+                if stored.scheme is None
+                else "stored with an earlier adjustment scheme"
+            )
         else:
             edge = await run_sync(
                 _in_session,

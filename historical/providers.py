@@ -42,6 +42,15 @@ def _adjusted_close(row: pd.Series) -> float:
     return _price(adjusted)
 
 
+def _corporate_action(row: pd.Series, column: str) -> float | None:
+    """The dividend or split ratio Yahoo gives for a session: 0 when it says there was
+    none, ``None`` when its answer has no such column (unknown is never 0)."""
+    if column not in row:
+        return None
+    value = row[column]
+    return 0.0 if pd.isna(value) else _price(value)
+
+
 class HistoricalMarketDataFetcher:
     """Fetch historical bars from yfinance or TradingView."""
 
@@ -119,7 +128,8 @@ class HistoricalMarketDataFetcher:
         # Without auto_adjust, Open/High/Low/Close are the traded prices (adjusted
         # for splits only, as Yahoo publishes them) and "Adj Close" also accounts
         # for dividends. With it (the yfinance default), every price would be
-        # adjusted for dividends and the traded price would be lost.
+        # adjusted for dividends and the traded price would be lost. The same answer
+        # holds the dividends and the splits (``actions``, on by default).
         dataframe = yf.Ticker(ticker).history(
             start=start.isoformat(),
             end=(end + timedelta(days=1)).isoformat(),
@@ -149,6 +159,8 @@ class HistoricalMarketDataFetcher:
                 ),
                 "adjusted": True,
                 "source": "yfinance",
+                "dividend": _corporate_action(row, "Dividends"),
+                "split_ratio": _corporate_action(row, "Stock Splits"),
             }
             for index, row in dataframe.iterrows()
         ]
@@ -264,6 +276,9 @@ class HistoricalMarketDataFetcher:
                             "volume": int(values[5]) if len(values) > 5 else 0,
                             "adjusted": True,
                             "source": "tradingview",
+                            # TradingView gives neither: unknown, not zero.
+                            "dividend": None,
+                            "split_ratio": None,
                         }
                     )
 

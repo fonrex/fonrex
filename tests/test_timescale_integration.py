@@ -1019,6 +1019,24 @@ class TestDividendColumnsOnPostgres:
             ).one()
         assert tuple(stored) == (close, 0.77, 0.0)
 
+    def test_a_full_fetch_after_a_split_rewrites_the_dividend_with_the_close(
+        self, ingestion, engine
+    ):
+        self._compress_old_chunks(engine)
+        close = _series(engine, 20)[self.DAY]
+        raw = {**_bar(self.DAY, close / 4), "dividend": 0.77 / 4, "split_ratio": 0.0}
+        ingestion._upsert_prices_eod_sync(normalize_bars([raw], 2, 20, "1D"), replace=True)
+
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT close, dividend FROM prices_eod
+                    WHERE asset_listing_id = 20 AND resolution = '1D' AND time = :time
+                """),
+                {"time": session_timestamp(self.DAY)},
+            ).all()
+        assert [tuple(row) for row in rows] == [(close / 4, 0.77 / 4)]
+
 
 class TestListingDuplicatesOnPostgres:
     """``scripts/clean_listing_duplicates.py --move-prices`` on compressed chunks."""

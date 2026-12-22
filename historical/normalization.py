@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_bars(
@@ -50,6 +53,8 @@ def normalize_bars(
                 "resolution": resolution,
                 "adjusted": bar.get("adjusted", True),
                 "source": bar.get("source", "unknown"),
+                "dividend": _dividend(bar, close, listing_id, resolution),
+                "split_ratio": _split_ratio(bar, listing_id, resolution),
             }
         )
     return normalized
@@ -60,3 +65,47 @@ def _adjusted_close(bar: dict[str, Any]) -> float | None:
     if value is None or pd.isna(value):
         return None
     return value
+
+
+def _known(value: Any, resolution: str) -> float | None:
+    """A corporate action of a daily bar, or ``None`` when it is unknown.
+
+    A weekly or monthly bar carries none: the dividends are kept on their session.
+    """
+    if resolution != "1D" or value is None or pd.isna(value):
+        return None
+    return float(value)
+
+
+def _dividend(
+    bar: dict[str, Any], close: float, listing_id: int | None, resolution: str
+) -> float | None:
+    """The dividend per share of the session; an impossible one is unknown, never kept.
+
+    Yahoo sometimes gives a dividend in pounds on a listing in pence, or the reverse,
+    about 100 times off. Above the close of its session, it cannot be right.
+    """
+    dividend = _known(bar.get("dividend"), resolution)
+    if dividend is None or 0 <= dividend <= close:
+        return dividend
+    logger.warning(
+        "Listing %s, %s: dividend of %s refused (close %s)",
+        listing_id,
+        f"{bar['timestamp']:%Y-%m-%d}",
+        dividend,
+        close,
+    )
+    return None
+
+
+def _split_ratio(bar: dict[str, Any], listing_id: int | None, resolution: str) -> float | None:
+    ratio = _known(bar.get("split_ratio"), resolution)
+    if ratio is None or ratio >= 0:
+        return ratio
+    logger.warning(
+        "Listing %s, %s: split ratio of %s refused",
+        listing_id,
+        f"{bar['timestamp']:%Y-%m-%d}",
+        ratio,
+    )
+    return None

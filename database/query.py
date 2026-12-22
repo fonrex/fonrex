@@ -136,7 +136,8 @@ class QueryService:
             # midnight UTC of its session date: the bounds are sent as such, so
             # the comparison does not depend on the time zone of the session.
             query = """
-                SELECT time, open, high, low, close, adj_close, volume, resolution, source
+                SELECT time, open, high, low, close, adj_close, volume, dividend,
+                       resolution, source
                 FROM prices_eod
                 WHERE asset_listing_id = :listing_id AND resolution = :resolution
             """

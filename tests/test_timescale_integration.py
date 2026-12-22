@@ -1019,6 +1019,18 @@ class TestDividendColumnsOnPostgres:
             ).one()
         assert tuple(stored) == (close, 0.77, 0.0)
 
+    async def test_the_history_gives_the_dividend_and_keeps_an_unknown_one_null(
+        self, database_url, engine
+    ):
+        service = QueryService(database_url)
+        try:
+            known = await service.get_history("AAPL", self.DAY, self.DAY)
+            unknown = await service.get_history("VWCE", self.DAY, self.DAY)
+        finally:
+            await service.close()
+        assert [bar["dividend"] for bar in known] == [0.77]
+        assert [bar["dividend"] for bar in unknown] == [None]
+
     def test_a_full_fetch_after_a_split_rewrites_the_dividend_with_the_close(
         self, ingestion, engine
     ):

@@ -10,8 +10,8 @@
 - **Dividends per share, issue #96**: branch `feat/dividends-per-share`, one commit per step, one pull request after step 4. Decisions D1 to D5 are written on the issue (2026-12-22): the splits are stored too, the backfill goes through a new `ADJUSTMENT_SCHEME`, dividends on `1D` only, Zipline and `/ratios` unchanged.
   1. Done: migration 032 and the model (`prices_eod.dividend`, `prices_eod.split_ratio`, both `NULL` when unknown). `price_series_adjustments.scheme` widened to 80 characters: the scheme the issue gives for step 2 has 55.
   2. Done: the ingestion (`historical/providers.py`, `historical/normalization.py`); the new `ADJUSTMENT_SCHEME` makes each stored series be fetched again in full at its next ingestion.
-  3. Next: `GET /eod/{ticker}` and `GET /ticker/{symbol}/history`.
-  4. To do: the FinanceToolkit helper, which reads `/ticker/{symbol}/history` and not `/eod`.
+  3. Done: `dividend` in `GET /ticker/{symbol}/history`, `Dividends` in `GET /eod/{ticker}` (JSON and CSV); left out of the OpenBB candles.
+  4. Next: the FinanceToolkit helper, which reads `/ticker/{symbol}/history` and not `/eod`.
 - **Provider API resilience**: Recent releases added Dylan JSON API fallbacks for WallStreetJournal (`#51`), MarketWatch (`#50`), and Barron's (`#52`), and QuoteSummary support for MSN (`#55`). Remaining anti-bot blocked providers rely on `FONREX_PROXY_URL` (Fonrex Relay in development).
 - **Risk metrics (`GET /risk/{ticker}`), phase 1**: computed in Fonrex (numpy), with no new dependency. Branch `feat/risk-metrics-engine`, one commit per step, one pull request after step 4. FinanceToolkit is not a dependency: its figures served once as reference values (`tests/test_risk_metrics.py`).
   1. Done: pure engine `risk/metrics.py` (volatility, drawdown, historical and Gaussian VaR/CVaR, Calmar, Sharpe, Sortino).

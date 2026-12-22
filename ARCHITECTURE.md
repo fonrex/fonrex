@@ -385,7 +385,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/apps.json` | OpenBB Workspace pre-assembled dashboards. No key required |
 | GET | `/assets/by-isin/{isin}` | Asset and all its listings by ISIN |
 | GET | `/listings` | Search for listings (ticker/isin/exchange/currency) |
-| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker |
+| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, with the dividend per share of each session (`Dividends`), JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker |
 | POST | `/cache/clear` | Deletes the cached `/eod` answers (`eod:*` keys) — not the other caches |
 | POST | `/cache/clear/{ticker}` | Deletes the cached `/eod` answers of one ticker |
 | GET | `/cache/stats` | Redis information and the `/eod` entries per ticker |
@@ -399,7 +399,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/stocks/{ticker}/financials` | Legacy aggregator (`financials/service.py`): Yahoo by ticker, then BourseDirect by ISIN, merged; cached 24 h |
 | POST | `/historical/ingest` | Triggering a unit ingestion (`currency` / `exchange` choose the listing; `force_refresh` replaces the series and looks the source symbol up again) |
 | POST | `/historical/ingest/bulk` | Bulk ingestion with concurrency control (the primary listing of each ticker) |
-| GET | `/ticker/{symbol}/history` | OHLCV history of a listing, read from the database only (no ingestion); `currency` / `exchange` choose the listing |
+| GET | `/ticker/{symbol}/history` | OHLCV history of a listing with the dividend per share of each session (`dividend`), read from the database only (no ingestion); `currency` / `exchange` choose the listing |
 | GET | `/insider-transactions/{ticker}` | SEC EDGAR insider transactions (Form 4) |
 | GET | `/etf/{isin}/details` | ETF details from JustETF |
 | GET | `/index/{index_name}/constituents` | Index constituents (S&P500, CAC40, NASDAQ100, DAX) |

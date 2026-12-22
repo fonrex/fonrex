@@ -38,6 +38,8 @@ class PricePoint(BaseModel):
     close: Optional[float]
     adj_close: Optional[float] = None
     volume: Optional[int]
+    # Cash dividend per share going ex this session: 0 = none, null = unknown.
+    dividend: Optional[float] = None
 
 
 class ListingIdentity(BaseModel):

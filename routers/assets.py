@@ -162,6 +162,7 @@ def _format_records(rows, descending: bool):
         )
         close = float(row.get("close") or 0)
         adjusted = row.get("adj_close")
+        dividend = row.get("dividend")
         records.append(
             {
                 "Date": displayed_date,
@@ -171,6 +172,8 @@ def _format_records(rows, descending: bool):
                 "Close": close,
                 "Adj Close": float(adjusted) if adjusted is not None else close,
                 "Volume": int(row.get("volume") or 0),
+                # An unknown dividend stays empty: 0 says there was none.
+                "Dividends": float(dividend) if dividend is not None else None,
             }
         )
     return records

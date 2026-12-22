@@ -14,6 +14,7 @@ class PriceEOD(BaseModel):
     close: Optional[float] = None
     adj_close: Optional[float] = None
     volume: Optional[int] = None
+    dividend: Optional[float] = None
 
     class Config:
         from_attributes = True

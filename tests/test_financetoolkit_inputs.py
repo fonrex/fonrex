@@ -299,6 +299,10 @@ class TestToolkitInputs:
         assert inputs.historical[("Close", "ACME")].iloc[-1] == 150.0
         assert inputs.historical[("Close", "OTHER")].isna().all()
         assert list(inputs.historical.index) == list(inputs.historical[("Close", "ACME")].index)
+        # A column missing for one ticker takes the dividend yield away from all.
+        assert inputs.historical[("Dividends", "OTHER")].isna().all()
+        assert list(inputs.historical[("Dividends", "ACME")]) == [2.0, 0.0]
+        assert not any("dividends per share" in text for text in inputs.warnings)
         assert "OTHER: no daily prices read" in inputs.warnings
         assert (
             "OTHER: prices left empty, so that FinanceToolkit downloads none: "

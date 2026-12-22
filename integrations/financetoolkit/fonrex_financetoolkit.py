@@ -404,10 +404,13 @@ def toolkit_inputs(
     missing = [ticker for ticker in tickers if ticker not in histories]
     if missing:
         index = _without_prices(histories, statements.values())
+        # The same columns for every ticker: FinanceToolkit gives no dividend yield to any
+        # when one of them has no dividends column.
+        columns = [*PRICE_FIELDS, "Volume"]
+        if any("Dividends" in frame for frame in histories.values()):
+            columns.append("Dividends")
         for ticker in missing:
-            histories[ticker] = pd.DataFrame(
-                float("nan"), index=index, columns=[*PRICE_FIELDS, "Volume"]
-            )
+            histories[ticker] = pd.DataFrame(float("nan"), index=index, columns=columns)
         notes_of_inputs.append(
             f"{', '.join(missing)}: prices left empty, so that FinanceToolkit downloads none: "
             "no market ratio for " + ("it" if len(missing) == 1 else "them")

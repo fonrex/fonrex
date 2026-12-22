@@ -344,6 +344,73 @@ class TestValuationOnStoredStatements:
         assert used == Decimal(growth)
         assert any("eps_growth_override" in warning for warning in warnings) is said
 
+    def _estimates(self, stored, *, eps_avg, growth):
+        session = stored.Session()
+        highlights = session.query(FundamentalsHighlights).filter_by(asset_id=1).one()
+        highlights.eps_trailing, highlights.pe_ratio = Decimal("9.0"), Decimal("12.0")
+        for period, end, avg, change in (
+            ("0q", date(2025, 12, 31), None, None),
+            ("0y", date(2025, 12, 31), eps_avg, growth),
+            ("+1y", date(2026, 12, 31), None, Decimal("0.05")),
+        ):
+            session.add(
+                EarningsTrend(
+                    asset_id=1, period=period, period_end=end, eps_avg=avg, eps_growth=change
+                )
+            )
+        session.commit()
+        return session
+
+    def test_an_expected_loss_never_turns_back_into_a_profit(self, stored):
+        """At -250 % the projected EPS changed sign twice and ended positive."""
+        self._estimates(stored, eps_avg=Decimal("-0.60"), growth=Decimal("-2.5"))
+        service = DCFService(stored.database)
+
+        model = service._compute_dcf_sync("ACME", DCFRequest(models=["eps"])).models["eps"]
+        table = service.compute_sensitivity("ACME", "eps", [Decimal("0.08")], [Decimal("0.02")])
+
+        assert all(value >= 0 for value in model.projected_values)
+        assert model.projected_values[-1] < Decimal("0.5")
+        assert any("expect no profit" in warning for warning in model.warnings)
+        assert table.warnings == model.warnings
+
+    def test_a_half_yearly_reporter_is_dated_by_its_last_balance_sheet(self, stored):
+        session = self._estimates(stored, eps_avg=Decimal("6.0"), growth=Decimal("-0.40"))
+        for end in (date(2024, 12, 31), date(2025, 6, 30)):
+            session.add(
+                FinancialStatement(
+                    asset_id=1, statement_type="balance", period_type="quarterly", period_end=end
+                )
+            )
+        session.commit()
+        service = DCFService(stored.database)
+
+        model = service._compute_dcf_sync(
+            "ACME", DCFRequest(models=["eps"], projection_years=5, terminal_growth_rate="0.02")
+        ).models["eps"]
+
+        part = Decimal(181) / Decimal(365)  # to June, not to September as 0q would say
+        before = 1 - part + part * Decimal("0.60")
+        after = (1 - part) * Decimal("0.60") + part * Decimal("0.63")
+        first = 9 * (1 + (after / before - 1) * Decimal("0.8") + Decimal("0.02") / 5)
+        assert model.projected_values[0] == first.quantize(Decimal("0.01"))
+
+    @pytest.mark.parametrize(
+        "figures, year_end, loss",
+        [
+            ({"eps_diluted": Decimal("-1")}, date(2025, 12, 31), True),
+            ({"net_income": Decimal("-5")}, date(2025, 12, 31), True),  # no EPS (TF1)
+            ({"eps_diluted": Decimal("1"), "net_income": Decimal("-5")}, date(2025, 12, 31), False),
+            ({}, date(2025, 12, 31), False),
+            ({"eps_diluted": Decimal("-1")}, date(2026, 12, 31), False),  # another year
+            ({"eps_diluted": Decimal("-1")}, None, False),
+        ],
+    )
+    def test_the_loss_of_the_year_before_is_read_in_the_statements(self, figures, year_end, loss):
+        years = fiscal_years([_row("income", 2024, **figures)])
+
+        assert DCFService._loss_before(years, year_end) is loss
+
 
 class TestSolvencyOnStoredStatements:
     def test_ratios_put_the_balance_sheet_and_the_income_statement_together(self, stored):

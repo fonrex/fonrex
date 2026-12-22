@@ -22,7 +22,12 @@ G0, G1 = Decimal("-0.3982"), Decimal("-0.0135")
     ],
 )
 def test_the_trailing_eps_ends_a_quarter_before_the_one_in_progress(quarter_end, expected):
-    assert trailing_eps_end(quarter_end) == expected
+    assert trailing_eps_end(None, quarter_end) == expected
+
+
+def test_the_last_balance_sheet_dates_the_eps_of_a_half_yearly_reporter():
+    """Hermès, 2026-12-22: 0q ends in December, the trailing EPS in June."""
+    assert trailing_eps_end(date(2026, 6, 30), date(2026, 12, 31)) == date(2026, 6, 30)
 
 
 @pytest.mark.parametrize(
@@ -89,8 +94,37 @@ class TestNextYearGrowth:
         """The next year is measured from the loss: +40 % of it is no growth of a profit."""
         growth = next_year_growth(Decimal("-1.5"), Decimal("0.40"), part)
 
-        assert growth is not None and growth.value == Decimal("-1.5")
+        assert growth is not None and growth.value == Decimal(-1)
         assert "expect no profit this fiscal year" in (growth.warning or "")
+
+    @pytest.mark.parametrize("current_year", [Decimal("0.60"), None])
+    def test_a_loss_is_read_on_the_expected_eps(self, current_year):
+        """From -1.00 to -0.40 Yahoo gives +60 %: a smaller loss, not a higher profit."""
+        growth = next_year_growth(
+            current_year, Decimal("2"), Decimal("0.5"), current_eps=Decimal("-0.40")
+        )
+
+        assert growth is not None and growth.value == Decimal(-1)
+        assert "expect no profit this fiscal year" in (growth.warning or "")
+
+    @pytest.mark.parametrize("next_year, expected", [(Decimal("0.25"), "0.25"), (None, "0")])
+    def test_after_a_loss_only_the_next_year_counts(self, next_year, expected):
+        # FRVIA: -0.39, then 0.875 expected, which Yahoo gives as +322.7 %.
+        growth = next_year_growth(
+            Decimal("3.227"),
+            next_year,
+            Decimal("0.5"),
+            current_eps=Decimal("0.875"),
+            last_year_was_a_loss=True,
+        )
+
+        assert growth is not None and growth.value == Decimal(expected)
+        assert "last fiscal year was a loss" in (growth.warning or "")
+
+    def test_a_published_loss_the_analysts_adjust_into_a_profit_keeps_their_path(self):
+        usual = next_year_growth(G0, G1, Decimal("0.5"))
+
+        assert next_year_growth(G0, G1, Decimal("0.5"), last_year_was_a_loss=True) == usual
 
     def test_only_the_next_year(self):
         growth = next_year_growth(None, G1, Decimal("0.5"))

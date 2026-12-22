@@ -45,9 +45,21 @@ def _months_before(day: date, months: int) -> date:
     return date(year, month + 1, last if is_month_end else min(day.day, last))
 
 
-def trailing_eps_end(current_quarter_end: date | None) -> date | None:
-    """Last day of the trailing twelve months: the quarter before the one in progress."""
+def trailing_eps_end(last_balance: date | None, current_quarter_end: date | None) -> date | None:
+    """Last day of the twelve months of the trailing EPS.
+
+    The date of the last quarterly balance sheet, which a company publishing its results
+    every half-year has for its half-years only: its quarter in progress may be the fourth
+    one while its EPS stops in June. Without any, the quarter before the one in progress.
+    """
+    if last_balance is not None:
+        return last_balance
     return None if current_quarter_end is None else _months_before(current_quarter_end, 3)
+
+
+def year_before(year_end: date) -> date:
+    """End of the fiscal year before the one ending on ``year_end``."""
+    return _months_before(year_end, 12)
 
 
 def reported_part(eps_end: date | None, current_year_end: date | None) -> Decimal | None:
@@ -57,29 +69,38 @@ def reported_part(eps_end: date | None, current_year_end: date | None) -> Decima
     """
     if eps_end is None or current_year_end is None:
         return None
-    year_start = _months_before(current_year_end, 12)
+    year_start = year_before(current_year_end)
     part = Decimal((eps_end - year_start).days) / Decimal((current_year_end - year_start).days)
     return max(_ZERO, min(_ONE, part))
 
 
 def next_year_growth(
-    current_year: Decimal | None, next_year: Decimal | None, part: Decimal | None
+    current_year: Decimal | None,
+    next_year: Decimal | None,
+    part: Decimal | None,
+    *,
+    current_eps: Decimal | None = None,
+    last_year_was_a_loss: bool = False,
 ) -> NextYearGrowth | None:
     """The growth to apply to an EPS holding ``part`` of the current fiscal year.
 
     ``current_year`` and ``next_year`` are the analysts' growths ``0y`` and ``+1y``;
-    ``None`` when they give neither.
+    ``None`` when they give neither. Yahoo measures a growth from the absolute value of the
+    EPS of the year before: from -1.00 to -0.40 is +60 %. A growth alone does not tell a
+    loss, so ``current_eps``, the EPS the analysts expect for ``0y``, tells the one of the
+    current year, and ``last_year_was_a_loss`` the one of the year before.
     """
+    if (current_eps is not None and current_eps <= _ZERO) or (
+        current_year is not None and current_year <= -_ONE
+    ):
+        # Below -100 % the projected EPS would change sign from one year to the next.
+        return NextYearGrowth(
+            -_ONE,
+            "The analysts expect no profit this fiscal year: a growth of -100 % is applied, "
+            "and the value of the EPS model is not reliable.",
+        )
     if current_year is None:
         return None if next_year is None else NextYearGrowth(next_year)
-    current = _ONE + current_year
-    if current <= _ZERO:
-        # Tested before the dates: the growth of the next year is measured from that loss.
-        return NextYearGrowth(
-            current_year,
-            "The analysts expect no profit this fiscal year: their growth cannot be read on "
-            "the trailing EPS, and the value of the EPS model is not reliable.",
-        )
     if part is None:
         if next_year is not None:
             # The year after cannot be in the trailing EPS: nothing is counted twice.
@@ -92,7 +113,16 @@ def next_year_growth(
             "Dates of the analyst estimates unknown: the growth of the current fiscal year "
             "may already be in the trailing EPS.",
         )
+    if last_year_was_a_loss and current_year > _ONE:
+        # From a loss to a profit, Yahoo's growth is always above 100 %; at or below it, the
+        # analysts' own EPS of last year was a profit, whatever the published one.
+        return NextYearGrowth(
+            next_year if next_year is not None else _ZERO,
+            "The last fiscal year was a loss: the growth of the current one, measured from "
+            "it, is not used.",
+        )
 
+    current = _ONE + current_year
     warning = None
     if next_year is None and part > _ZERO:
         warning = "No analyst growth for the next fiscal year: its EPS is taken as unchanged."

@@ -2,14 +2,21 @@
 
 import logging
 
-from sqlalchemy import desc, func
+from sqlalchemy import case, desc, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 
 from database.component import DatabaseComponent
 from database.isin import clean_yahoo_isin
 from database.price_series import session_date
-from database.ticker_suffix import listing_on, ticker_lookups
+from database.ticker_suffix import (
+    homonym_order,
+    listing_homonym_tiebreak,
+    listing_named,
+    place_country_rank,
+    ticker_lookups,
+    warn_homonym_tie,
+)
 from models import Asset, AssetListing, IngestLog, PriceEOD, UsageLog
 
 logger = logging.getLogger(__name__)
@@ -70,14 +77,18 @@ class AssetRepository(DatabaseComponent):
         return 2
 
     @classmethod
-    def _listing_identity_rank(cls, listing):
+    def _listing_identity_rank(cls, listing, requested_ticker=None):
         asset = getattr(listing, "asset", None)
         quote_type = getattr(asset, "quote_type", None)
         currency = cls._normalize_optional_upper(getattr(listing, "currency", "") or "")
         source = (getattr(listing, "source", "") or "").lower()
         ticker = getattr(listing, "ticker", "") or ""
         exchange = getattr(listing, "exchange", "") or ""
+        own_ticker_mismatch = bool(
+            requested_ticker and cls._normalize_ticker(ticker) != requested_ticker
+        )
         return (
+            own_ticker_mismatch,
             cls._quote_type_rank(quote_type),
             currency != "USD",
             source != "import_assets",
@@ -444,6 +455,7 @@ class AssetRepository(DatabaseComponent):
 
             if active_only:
                 query = query.filter(AssetListing.is_active.is_(True))
+            place = None
             if normalized_ticker:
                 query_exact = query.filter(
                     (AssetListing.ticker == normalized_ticker)
@@ -456,12 +468,15 @@ class AssetRepository(DatabaseComponent):
                 if normalized_currency is not None:
                     query_exact = query_exact.filter(AssetListing.currency == normalized_currency)
 
+                own_ticker_first = case((AssetListing.ticker == normalized_ticker, 0), else_=1)
                 exact_results = (
                     query_exact.order_by(
+                        own_ticker_first,
                         AssetListing.is_primary.desc(),
                         AssetListing.ticker.asc(),
                         AssetListing.currency.asc(),
                         AssetListing.exchange.asc(),
+                        AssetListing.id.asc(),
                     )
                     .limit(limit)
                     .all()
@@ -469,14 +484,12 @@ class AssetRepository(DatabaseComponent):
                 if exact_results:
                     return exact_results
 
-                # AIR.PA: the bare AIR, only on the place the suffix names.
+                # AIR.PA: the bare AIR on the listing itself, on the place the suffix names.
                 bare = ticker_lookups(normalized_ticker)[1:]
-                if not bare:
+                if not bare or bare[0].place is None:
                     return []
-                query = query.filter(
-                    (AssetListing.ticker == bare[0].symbol) | (Asset.ticker == bare[0].symbol),
-                    listing_on(bare[0].place),
-                )
+                place = bare[0].place
+                query = query.filter(listing_named(bare[0].symbol, place))
             if normalized_isin:
                 query = query.filter(Asset.isin == normalized_isin)
             if normalized_exchange is not None:
@@ -484,12 +497,16 @@ class AssetRepository(DatabaseComponent):
             if normalized_currency is not None:
                 query = query.filter(AssetListing.currency == normalized_currency)
 
+            if normalized_ticker and place is not None:
+                return query.order_by(*homonym_order(normalized_ticker, place)).limit(limit).all()
+
             return (
                 query.order_by(
                     AssetListing.is_primary.desc(),
                     AssetListing.ticker.asc(),
                     AssetListing.currency.asc(),
                     AssetListing.exchange.asc(),
+                    AssetListing.id.asc(),
                 )
                 .limit(limit)
                 .all()
@@ -508,17 +525,39 @@ class AssetRepository(DatabaseComponent):
         """
         The most precise listing for an identity.
         """
-        bare_ticker_lookup = bool(ticker and not isin and not exchange and not currency)
+        normalized_ticker = self._normalize_ticker(ticker)
+        lookups = ticker_lookups(normalized_ticker) if normalized_ticker else []
+        place = lookups[1].place if len(lookups) > 1 else None
+        bare_ticker_lookup = bool(
+            normalized_ticker and place is None and not isin and not exchange and not currency
+        )
         listings = self.find_listings(
             ticker=ticker,
             isin=isin,
             exchange=exchange,
             currency=currency,
             active_only=True,
-            limit=25 if bare_ticker_lookup else (2 if ticker and not (exchange or currency) else 1),
+            limit=25 if bare_ticker_lookup else (2 if place is not None else 1),
         )
         if bare_ticker_lookup and listings:
-            return sorted(listings, key=self._listing_identity_rank)[0]
+            return sorted(
+                listings,
+                key=lambda item: self._listing_identity_rank(item, normalized_ticker),
+            )[0]
+        if (
+            normalized_ticker
+            and place is not None
+            and len(listings) > 1
+            and listings[0].asset_id != listings[1].asset_id
+            and self._normalize_ticker(listings[0].ticker) != normalized_ticker
+            and listing_homonym_tiebreak(normalized_ticker, place, listings[0])
+            == listing_homonym_tiebreak(normalized_ticker, place, listings[1])
+        ):
+            warn_homonym_tie(
+                normalized_ticker,
+                getattr(listings[0].asset, "isin", None),
+                getattr(listings[1].asset, "isin", None),
+            )
         return listings[0] if listings else None
 
     def get_asset_by_identity(
@@ -600,9 +639,13 @@ class AssetRepository(DatabaseComponent):
                         (Asset.ticker == lookup.symbol) | (Asset.official_symbol == lookup.symbol)
                     )
                     if lookup.place is not None:
-                        # AIR.PA: the bare AIR, only when it is listed on that place.
-                        by_symbol = by_symbol.filter(Asset.listings.any(listing_on(lookup.place)))
-                    asset = by_symbol.order_by(Asset.isin.desc(), Asset.exchange.asc()).first()
+                        # AIR.PA: the bare AIR, only when an AIR listing is on that place.
+                        by_symbol = by_symbol.filter(
+                            Asset.listings.any(listing_named(lookup.symbol, lookup.place))
+                        ).order_by(place_country_rank(lookup.place), Asset.id.asc())
+                    else:
+                        by_symbol = by_symbol.order_by(Asset.isin.desc(), Asset.exchange.asc())
+                    asset = by_symbol.first()
                     if asset:
                         return asset
                 return None

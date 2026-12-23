@@ -14,12 +14,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from typing import Any
 
 from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from database.ticker_suffix import listing_on, ticker_lookups
+from database.ticker_suffix import (
+    Place,
+    homonym_order,
+    homonym_ranks,
+    listing_named,
+    ticker_lookups,
+    warn_homonym_tie,
+)
 from models import Asset, AssetListing, PriceEOD
 
 
@@ -159,18 +167,48 @@ def latest_daily_close_of_asset(asset_id: int) -> Select:
     )
 
 
-def _statements(ticker: str, choice: ListingChoice) -> list[Select]:
-    statements = []
+def _listing_on_place(
+    requested_ticker: str, symbol: str, place: Place, choice: ListingChoice
+) -> Select:
+    statement = choice.narrow(
+        select(
+            AssetListing.asset_id,
+            AssetListing.id,
+            Asset.isin,
+            *homonym_ranks(requested_ticker, place),
+        )
+        .join(Asset, Asset.id == AssetListing.asset_id)
+        .where(listing_named(symbol, place))
+    )
+    return statement.order_by(*homonym_order(requested_ticker, place)).limit(2)
+
+
+def _statements(ticker: str, choice: ListingChoice) -> list[tuple[Select, bool]]:
+    statements: list[tuple[Select, bool]] = []
     for lookup in ticker_lookups(ticker):
-        for statement in (
-            _listing_by_ticker(lookup.symbol, choice),
-            _listing_of_asset_ticker(lookup.symbol, choice),
-        ):
-            if lookup.place is not None:
-                # AIR.PA is Airbus in Paris: the bare AIR of another exchange is not it.
-                statement = statement.where(listing_on(lookup.place))
-            statements.append(statement)
+        if lookup.place is not None:
+            # AIR.PA is Airbus in Paris: the listing itself must carry AIR on that place.
+            statements.append((_listing_on_place(ticker, lookup.symbol, lookup.place, choice), True))
+        else:
+            statements.append((_listing_by_ticker(lookup.symbol, choice), False))
+            statements.append((_listing_of_asset_ticker(lookup.symbol, choice), False))
     return statements
+
+
+def _series_from_result(ticker: str, result: Any, *, on_place: bool) -> PriceSeries | None:
+    if not on_place:
+        row = result.first()
+        return PriceSeries(asset_id=row[0], listing_id=row[1]) if row else None
+    rows = list(result.all())
+    if not rows:
+        return None
+    if (
+        len(rows) > 1
+        and rows[0][0] != rows[1][0]
+        and tuple(rows[0][3:]) == tuple(rows[1][3:])
+    ):
+        warn_homonym_tie(ticker, rows[0][2], rows[1][2])
+    return PriceSeries(asset_id=rows[0][0], listing_id=rows[0][1])
 
 
 def resolve_price_series(
@@ -189,10 +227,10 @@ def resolve_price_series(
     would have neither a currency nor an exchange.
     """
     choice = ListingChoice(currency=currency, exchange=exchange, isin=isin, active_only=active_only)
-    for statement in _statements(ticker, choice):
-        row = session.execute(statement).first()
-        if row:
-            return PriceSeries(asset_id=row[0], listing_id=row[1])
+    for statement, on_place in _statements(ticker, choice):
+        series = _series_from_result(ticker, session.execute(statement), on_place=on_place)
+        if series is not None:
+            return series
     return None
 
 
@@ -207,10 +245,10 @@ async def resolve_price_series_async(
 ) -> PriceSeries | None:
     """Asynchronous twin of :func:`resolve_price_series` (same statements)."""
     choice = ListingChoice(currency=currency, exchange=exchange, isin=isin, active_only=active_only)
-    for statement in _statements(ticker, choice):
-        row = (await session.execute(statement)).first()
-        if row:
-            return PriceSeries(asset_id=row[0], listing_id=row[1])
+    for statement, on_place in _statements(ticker, choice):
+        series = _series_from_result(ticker, await session.execute(statement), on_place=on_place)
+        if series is not None:
+            return series
     return None
 
 

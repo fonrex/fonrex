@@ -59,6 +59,11 @@ DEEP_SECTION_KEYS = {
 }
 
 
+def _upper(value: str | None) -> str | None:
+    """A parameter without its spaces, in upper case; ``None`` when it is blank."""
+    return (value or "").strip().upper() or None
+
+
 def _text(record: Mapping[str, object] | None, key: str) -> str | None:
     """A text field of a record read from the database, or None when it is blank."""
     value = (record or {}).get(key)
@@ -155,6 +160,15 @@ class GetFundamentals:
         if provider:
             provider_params = [p.strip() for p in provider.split(",") if p.strip()]
 
+        # One spelling of each parameter for the lookups, the providers, the rendering
+        # and the cache key: a key normalized alone served the answer of one spelling
+        # to another. A blank parameter is a parameter that was not given.
+        ticker = _upper(ticker)
+        isin = _upper(isin)
+        exchange = _upper(exchange)
+        currency = _upper(currency)
+        fmt = fmt.strip().lower() or "eodhd"
+
         if not ticker:
             if not isin:
                 raise InvalidInput(
@@ -186,6 +200,12 @@ class GetFundamentals:
                     ticker = found_ticker
                     logger.info(f"Ticker found in DB for ISIN {isin}: {ticker}")
 
+        # Automatic conversion of Google Finance tickers to Yahoo Finance format
+        original_ticker = ticker
+        if ":" in ticker and self.ticker_normalizer:
+            ticker = self.ticker_normalizer(ticker)
+            logger.info(f"Ticker converted: {original_ticker} -> {ticker}")
+
         # If ticker provided but no ISIN, try to find the ISIN in the database
         if ticker and not isin:
             if db_service:
@@ -197,22 +217,19 @@ class GetFundamentals:
                 )
                 found_isin = _text(asset_details, "isin")
                 if found_isin:
-                    isin = found_isin
+                    isin = found_isin.strip().upper() or None
                     logger.info(f"ISIN found in DB for {ticker}: {isin}")
-
-        # Automatic conversion of Google Finance tickers to Yahoo Finance format
-        original_ticker = ticker
-        if ":" in ticker and self.ticker_normalizer:
-            ticker = self.ticker_normalizer(ticker)
-            logger.info(f"Ticker converted: {original_ticker} -> {ticker}")
 
         # Retrieve data
         results: FundamentalPayload = {}
 
-        # Build cache key. The providers asked are part of it: without them, the
-        # answer of one provider was served to a request for all of them.
+        # Build cache key. Both the resolved ISIN and the providers asked are part
+        # of it: without the ISIN, homonymous catalogue tickers collided and an
+        # explicit ISIN could be served an entry cached for another instrument.
         providers_key = ",".join(sorted(name.lower() for name in provider_params)) or "all"
-        cache_key = f"fundamental:{ticker}:{exchange}:{currency}:{fmt}:{providers_key}"
+        cache_key = (
+            f"fundamental:{isin or '-'}:{ticker}:{exchange}:{currency}:{fmt}:{providers_key}"
+        )
         if not nocache and redis_client:
             cached = await redis_client.get(cache_key)
             if cached:

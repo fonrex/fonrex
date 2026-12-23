@@ -9,11 +9,18 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, List, Literal, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from concurrency import run_sync
 from database.price_series import latest_daily_close_of_asset
-from database.ticker_suffix import listing_on, ticker_lookups
+from database.ticker_suffix import (
+    homonym_order,
+    homonym_ranks,
+    listing_named,
+    place_country_rank,
+    ticker_lookups,
+    warn_homonym_tie,
+)
 from factors.cost_of_equity import FactorCostOfEquity, factor_cost_of_equity
 from financials.fiscal_years import FiscalYear, fiscal_years
 from macro.long_rates import LongRateRepository
@@ -206,46 +213,58 @@ class DCFService:
     def _find_asset_by_ticker(self, session, ticker: str) -> Optional[Asset]:
         """Resolves an Asset from its ticker, then from its bare symbol on the place of its suffix.
 
-        ``AIR.PA`` falls back on ``AIR`` only when that listing is in Paris
+        ``AIR.PA`` falls back on ``AIR`` only when that listing carries ``AIR`` in Paris
         (:mod:`database.ticker_suffix`): the ``AIR`` of New York is AAR Corp.
         """
         for lookup in ticker_lookups(ticker):
             sym = lookup.symbol
-            on_place = [listing_on(lookup.place)] if lookup.place is not None else []
-            # Prioritize asset with populated FundamentalsHighlights
-            stmt_hl = (
-                select(Asset)
-                .join(AssetListing, AssetListing.asset_id == Asset.id)
-                .join(FundamentalsHighlights, FundamentalsHighlights.asset_id == Asset.id)
-                .where(AssetListing.ticker == sym, *on_place)
-                .where(AssetListing.is_active.is_(True))
-                .limit(1)
-            )
-            asset = session.execute(stmt_hl).scalars().first()
-            if asset:
-                return asset
+            if lookup.place is not None:
+                stmt_place = (
+                    select(Asset, *homonym_ranks(ticker, lookup.place))
+                    .join(AssetListing, AssetListing.asset_id == Asset.id)
+                    .where(listing_named(sym, lookup.place))
+                    .where(AssetListing.is_active.is_(True))
+                    .order_by(*homonym_order(ticker, lookup.place))
+                    .limit(2)
+                )
+                rows = [
+                    row for row in session.execute(stmt_place).all() if isinstance(row[0], Asset)
+                ]
+                if rows:
+                    if (
+                        len(rows) > 1
+                        and rows[0][0].id != rows[1][0].id
+                        and tuple(rows[0][1:]) == tuple(rows[1][1:])
+                    ):
+                        warn_homonym_tie(ticker, rows[0][0].isin, rows[1][0].isin)
+                    return rows[0][0]
+            else:
+                has_highlights = case((FundamentalsHighlights.id.is_not(None), 0), else_=1)
+                stmt_asset = (
+                    select(Asset)
+                    .join(AssetListing, AssetListing.asset_id == Asset.id)
+                    .outerjoin(FundamentalsHighlights, FundamentalsHighlights.asset_id == Asset.id)
+                    .where(AssetListing.ticker == sym)
+                    .where(AssetListing.is_active.is_(True))
+                    .order_by(
+                        has_highlights,
+                        AssetListing.is_primary.desc(),
+                        AssetListing.id.asc(),
+                    )
+                    .limit(1)
+                )
+                asset = session.execute(stmt_asset).scalars().first()
+                if asset:
+                    return asset
 
-            # Fallback to any matching listing
-            stmt_asset = (
-                select(Asset)
-                .join(AssetListing, AssetListing.asset_id == Asset.id)
-                .where(AssetListing.ticker == sym, *on_place)
-                .where(AssetListing.is_active.is_(True))
-                .order_by(AssetListing.is_primary.desc())
-                .limit(1)
-            )
-            asset = session.execute(stmt_asset).scalars().first()
-            if asset:
-                return asset
-
-            stmt_asset2 = (
-                select(Asset)
-                .where(Asset.ticker == sym)
-                .where(Asset.is_active.is_(True))
-                .where(*(Asset.listings.any(condition) for condition in on_place))
-                .limit(1)
-            )
-            asset = session.execute(stmt_asset2).scalars().first()
+            stmt_asset2 = select(Asset).where(Asset.ticker == sym).where(Asset.is_active.is_(True))
+            if lookup.place is not None:
+                stmt_asset2 = stmt_asset2.where(
+                    Asset.listings.any(listing_named(sym, lookup.place))
+                ).order_by(place_country_rank(lookup.place), Asset.id.asc())
+            else:
+                stmt_asset2 = stmt_asset2.order_by(Asset.id.asc())
+            asset = session.execute(stmt_asset2.limit(1)).scalars().first()
             if asset:
                 return asset
 

@@ -71,6 +71,7 @@ LINES = (
     "total_liabilities",
     "total_debt",
     "minority_interest",
+    "dividend_per_share",
 )
 #: Lines a filing may give as a sum of its parts (``financials/statement_years.py``): a
 #: fiscal year holds them when published or derived. Yahoo's are read as stored.

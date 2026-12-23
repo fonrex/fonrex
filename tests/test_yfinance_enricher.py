@@ -1593,8 +1593,34 @@ class TestFetchEarningsTrend(_DatabaseTestCase):
         self.assertEqual(float(rows["0y"].eps_avg), 4.5)
         self.assertEqual(rows["0y"].eps_nb_analysts, 20)
         self.assertEqual(float(rows["+1q"].revenue_avg), 7.3e8)
+        self.assertEqual((rows["0y"].eps_currency, rows["0y"].revenue_currency), ("USD", "USD"))
         # The dates come from the module of the estimates: the default methodology.
         ticker._analysis._fetch_earnings_trend.assert_called_with(None)
+
+    def test_each_estimate_keeps_its_own_currency_or_none(self):
+        """TSMC's ADR: its EPS in US dollars, its revenue in Taiwan dollars."""
+        _, revenue = _estimates()
+        self.enricher._fetch_earnings_trend(
+            1, _trend_ticker(revenue=revenue.assign(currency="TWD")), _AAPL_INFO
+        )
+        row = self._rows()["+1y"]
+        self.assertEqual((row.eps_currency, row.revenue_currency), ("USD", "TWD"))
+
+        self.enricher._fetch_earnings_trend(
+            1, _trend_ticker(revenue=revenue.drop(columns="currency")), _AAPL_INFO
+        )
+        self.assertIsNone(self._rows()["+1y"].revenue_currency)
+
+        self.enricher._fetch_earnings_trend(
+            1,
+            _trend_ticker(
+                eps=_estimates()[0].assign(currency=" USD "),
+                revenue=revenue.assign(currency="not a currency"),
+            ),
+            _AAPL_INFO,
+        )
+        row = self._rows()["+1y"]
+        self.assertEqual((row.eps_currency, row.revenue_currency), ("USD", None))
 
     def test_rows_are_dated_from_info_without_end_date(self):
         self.enricher._fetch_earnings_trend(1, _trend_ticker(), _PODD_INFO)

@@ -137,8 +137,9 @@ the risk of a listing on its stored daily prices: volatility, maximum drawdown, 
 Calmar, and Sharpe and Sortino on a short-term rate of its currency (US Treasury for the dollar,
 the SONIA of the Bank of England for the pound, OECD for 24 other currencies).
 `GET /ratios/{ticker}` gives the financial ratios of a listing by fiscal year (profitability,
-liquidity, efficiency, solvency, valuation at the share price of each year end) and
-`GET /scores/{ticker}` its Piotroski, Altman, Beneish and Ohlson scores with their components,
+liquidity, efficiency, solvency, valuation at the share price of each year end), and apart the
+valuation of the current and next fiscal years on the analysts' estimates;
+`GET /scores/{ticker}` gives its Piotroski, Altman, Beneish and Ohlson scores with their components,
 from the SEC or ESEF filing first, then Yahoo's statements; each figure names its sources and
 says why it is `null` when it is. `GET /statements/{ticker}` gives the statement lines they read,
 each with its source, for a notebook ([FinanceToolkit](integrations/financetoolkit/README.md)).

@@ -80,6 +80,7 @@ LINES: tuple[str, ...] = (
     "eps_diluted",
     "shares_basic",
     "shares_diluted",
+    "dividend_per_share",
     "total_assets",
     "total_liabilities",
     "total_equity",

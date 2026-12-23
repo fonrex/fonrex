@@ -85,6 +85,7 @@ from routers.technical import router as technical_router
 from routers.valuation import router as valuation_router
 from usage_recorder import UsageRecorder, is_logged_path, stored_ip, stored_user_agent
 from valuation.dcf_service import DCFService
+from valuation.estimates_reader import StoredEstimates
 from valuation.fiscal_year_prices import FiscalYearPrices
 from valuation.ratios_service import RatiosService
 
@@ -651,6 +652,7 @@ async def startup_event(application: FastAPI):
                     series=GNP_DEFLATOR_SERIES,
                 ),
                 refresh_price_levels=fred_provider is not None,
+                estimates=StoredEstimates(session_factory),
             )
             logger.info("🧮 Ratios and scores started")
         else:

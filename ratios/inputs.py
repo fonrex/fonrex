@@ -51,6 +51,7 @@ RATIO = "ratio"  # 0.12 for 12 %
 TIMES = "times"
 DAYS = "days"
 AMOUNT = "amount"  # in the currency of the statements
+PER_SHARE = "per_share"  # for one share, in the currency of the statements (an estimate: its own)
 SCORE = "score"
 PROBABILITY = "probability"
 FLAG = "flag"  # 1 or 0
@@ -69,9 +70,11 @@ _REASON_ORDER = (
     Reason.NO_SHARES,
     Reason.NO_FX_RATE,
     Reason.SHARE_SPLIT_SUSPECTED,
+    Reason.CURRENCY_UNKNOWN,
     Reason.CURRENCY_MISMATCH,
     Reason.NON_POSITIVE_INCOME_BEFORE_TAX,
     Reason.NON_POSITIVE_AMOUNT,
+    Reason.NON_POSITIVE_GROWTH,
     Reason.ZERO_DENOMINATOR,
     Reason.MISSING_COMPONENTS,
 )

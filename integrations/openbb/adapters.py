@@ -1351,19 +1351,33 @@ def _note(measure: Dict[str, Any]) -> Optional[str]:
 
 def format_ratios_table(ratios_obj: Any) -> List[Dict[str, Any]]:
     """Ratios of a listing (``GET /ratios/{ticker}``) as AgGrid rows: one row per ratio,
-    one column per fiscal year (most recent first), and the note of the latest year."""
+    one column per fiscal year (most recent first, the estimated ones before, marked
+    "(est.)"), and the note of the latest published year, then of the estimated ones."""
     data = _to_dict(ratios_obj)
     years = [_to_dict(year) for year in data.get("years") or []]
     rows: List[Dict[str, Any]] = []
     if not years:
         return rows
+    estimates = [_to_dict(year) for year in data.get("estimates") or []]
     for family in RATIO_FAMILIES:
         for key, latest in (years[0].get(family) or {}).items():
             row: Dict[str, Any] = {"Family": family.capitalize(), "Ratio": key}
+            for year in estimates:
+                measure = (year.get(family) or {}).get(key) or {}
+                row[f"{_to_plain_value(year.get('period_end'))} (est.)"] = _shown(measure)
             for year in years:
                 measure = (year.get(family) or {}).get(key) or {}
                 row[str(_to_plain_value(year.get("period_end")))] = _shown(measure)
-            row["Note"] = _note(latest)
+            estimated = [(year.get(family) or {}).get(key) for year in estimates]
+            notes = dict.fromkeys(_note(measure) for measure in estimated if measure)
+            row["Note"] = (
+                "; ".join(
+                    note
+                    for note in (_note(latest), *(f"est.: {text}" for text in notes if text))
+                    if note
+                )
+                or None
+            )
             rows.append(row)
     return rows
 

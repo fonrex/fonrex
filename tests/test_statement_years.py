@@ -9,6 +9,7 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
 from test_esef_statements import AIRBUS, BNP, PERNOD, TOTAL, years_of_real_filings
 from test_xbrl_mapping import years as sec_years
 
@@ -290,6 +291,18 @@ class TestDerivedFromComponents:
     def test_never_the_administrative_expenses_alone(self):
         # SAP tags its administrative expenses, not its selling expenses (D14).
         assert "sga_expense" not in latest(sec_years("companyfacts_sap.json"), SEC).lines
+
+    @pytest.mark.parametrize(("lei", "dividend"), [(AIRBUS, "3.2"), (PERNOD, "4.7")])
+    def test_the_dividend_proposed_for_the_year_is_a_line(self, lei, dividend):
+        line = latest(years_of_real_filings(lei), ESEF).lines["dividend_per_share"]
+        assert (line.value, line.derived) == (Decimal(dividend), False)
+        assert line.concept.startswith("DividendsProposedOrDeclaredBefore")
+
+    def test_a_dividend_in_another_currency_than_the_statements_is_no_line(self):
+        # TotalEnergies: 3.4 euros a share, its statements and EPS in US dollars.
+        year = latest(years_of_real_filings(TOTAL), ESEF)
+        assert year.currency == "USD"
+        assert "dividend_per_share" not in year.lines
 
     def test_the_minority_interests_are_a_line(self):
         line = latest(years_of_real_filings(TOTAL), ESEF).lines["minority_interest"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -12,6 +13,7 @@ from cache.adapters import ResilientAsyncJsonCache
 from ratios.inputs import MarketInputs, Measure
 from ratios.reasons import Reason
 from schemas.ratios import (
+    EstimatedYear,
     MarketInfo,
     MeasureInfo,
     RatiosResponse,
@@ -66,6 +68,10 @@ def worth_caching(markets: list[MarketInputs]) -> bool:
     return all(market.blocking_reason is not Reason.NO_FX_RATE for market in markets)
 
 
+def _float(value: Optional[Decimal]) -> Optional[float]:
+    return float(value) if value is not None else None
+
+
 def measure_info(measure: Measure) -> MeasureInfo:
     return MeasureInfo(
         value=float(measure.value) if measure.value is not None else None,
@@ -113,6 +119,25 @@ def response_of(result: RatiosResult, years: int) -> RatiosResponse:
             )
             for item in result.years
         ],
+        estimates=[
+            EstimatedYear(
+                period_end=item.dated.period_end,
+                period=item.dated.estimate.period,
+                fetched_at=item.dated.estimate.fetched_at,
+                balance_sheet_date=item.balance_sheet_date,
+                currency=item.currency,
+                eps_currency=item.dated.estimate.eps_currency,
+                eps_growth=_float(item.dated.estimate.eps_growth),
+                eps_analysts=item.dated.estimate.eps_analysts,
+                revenue=_float(item.dated.estimate.revenue),
+                revenue_currency=item.dated.estimate.revenue_currency,
+                revenue_analysts=item.dated.estimate.revenue_analysts,
+                market=market_info(item.market),
+                valuation=family_info(item.ratios),
+                warnings=item.warnings,
+            )
+            for item in result.estimates
+        ],
         warnings=result.warnings,
     )
 
@@ -132,7 +157,8 @@ async def get_ratios_of_listing(
 
     Profitability, liquidity, efficiency, solvency and valuation (at the share price of
     the fiscal year end), from the SEC or ESEF filing first, then Yahoo's statements for
-    the same year. Each ratio gives its unit, the sources of its lines, the lines derived
+    the same year. ``estimates`` gives the fiscal years not published yet: P/E, PEG, P/S and
+    EV/sales on the analysts' estimates and the last stored close. Each ratio gives its unit, the sources of its lines, the lines derived
     or not published, and the reason it is null when it is.
     """
     key = cache_key("ratios", ticker, years, currency, exchange, isin)
@@ -150,6 +176,11 @@ async def get_ratios_of_listing(
     except RatiosError as error:
         raise HTTPException(status_code=error.status, detail=str(error)) from error
     response = response_of(result, years)
-    if cache is not None and worth_caching([item.market for item in result.years]):
+    markets = [item.market for item in result.years]
+    for estimated in result.estimates:
+        markets.append(estimated.market)
+        if estimated.eps_market.fx_rate is None and estimated.dated.estimate.eps_currency:
+            markets.append(estimated.eps_market)
+    if cache is not None and worth_caching(markets):
         await cache.setex(key, RATIOS_CACHE_TTL, response.model_dump_json())
     return response

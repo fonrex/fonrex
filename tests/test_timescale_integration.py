@@ -1576,6 +1576,87 @@ class TestFactorExposureReadsTheListing:
         assert missing == (None, None, {})
 
 
+class TestEstimatedYearsOnPostgres:
+    """Revision 033, and what the estimated fiscal years of ``/ratios`` read."""
+
+    @staticmethod
+    def _columns(engine) -> list[tuple]:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT column_name::text, is_nullable::text, column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'earnings_trend'
+                      AND column_name IN ('eps_currency', 'revenue_currency')
+                    ORDER BY column_name
+                """)
+            ).all()
+        return [tuple(row) for row in rows]
+
+    async def test_the_estimates_the_last_close_and_the_last_split(self, database_url, engine):
+        from valuation.estimates_reader import StoredEstimates
+        from valuation.fiscal_year_prices import FiscalYearPrices
+
+        with engine.begin() as connection:
+            connection.execute(
+                text("""
+                    INSERT INTO assets (id, ticker, name, currency, is_active, isin)
+                    VALUES (9378, 'ESTX', 'Estimates test', 'GBP', true, 'GB0000009378');
+                    INSERT INTO asset_listings
+                        (id, asset_id, ticker, exchange, currency, source, is_primary, is_active,
+                         created_at, updated_at)
+                    VALUES (93780, 9378, 'ESTX', 'XLON', 'GBX', 'csv', true, true, now(), now());
+                    INSERT INTO prices_eod
+                        (time, asset_id, asset_listing_id, close, resolution, split_ratio)
+                    VALUES
+                        ('2026-05-04 00:00+00', 9378, 93780, 900.0, '1D', 4),
+                        ('2026-09-29 00:00+00', 9378, 93780, 1000.0, '1D', 0),
+                        ('2026-09-30 00:00+00', 9378, 93780, 1100.0, '1D', NULL),
+                        ('2026-10-01 00:00+00', 9378, 93780, NULL, '1D', NULL),
+                        ('2026-10-02 00:00+00', 9378, 93780, 9900.0, '1W', NULL);
+                    INSERT INTO earnings_trend (asset_id, period, period_end, eps_avg)
+                    VALUES (9378, '0y', DATE '2026-12-31', 2.5), (9378, '0q', DATE '2026-12-31', 1);
+                """)
+            )
+        _alembic(database_url, "downgrade", "032")
+        assert self._columns(engine) == []
+        _alembic(database_url, "upgrade", "head")
+        assert self._columns(engine) == [
+            ("eps_currency", "YES", None),
+            ("revenue_currency", "YES", None),
+        ]
+
+        async_engine = create_async_engine(
+            database_url.replace("postgresql://", "postgresql+asyncpg://", 1), poolclass=NullPool
+        )
+        factory = async_sessionmaker(async_engine)
+        prices = FiscalYearPrices(factory, None)
+        try:
+            [before] = await StoredEstimates(factory).read(9378)
+            with engine.begin() as connection:
+                connection.execute(
+                    text("UPDATE earnings_trend SET eps_currency = 'USD' WHERE asset_id = 9378")
+                )
+            [estimate] = await StoredEstimates(factory).read(9378)
+            listing = await prices.listing("ESTX", None, None, None)
+            close = await prices.last_close(listing)
+            split = await prices.last_split(93780, date(2025, 12, 31))
+            none_since = await prices.last_split(93780, date(2026, 5, 4))
+        finally:
+            await async_engine.dispose()
+
+        assert before.eps_currency is None  # unknown, never the currency of the listing
+        assert (estimate.period, estimate.period_end, estimate.eps, estimate.eps_currency) == (
+            "0y",
+            date(2026, 12, 31),
+            Decimal("2.5"),
+            "USD",
+        )
+        # The last daily bar with a close, in pounds.
+        assert (close.price, close.day, close.currency) == (Decimal(11), date(2026, 9, 30), "GBP")
+        assert (split, none_since) == (date(2026, 5, 4), None)
+
+
 class TestSecCikOnPostgres:
     """``financials.sec_cik``: the CIK kept in the ``SEC`` mapping of the instrument."""
 

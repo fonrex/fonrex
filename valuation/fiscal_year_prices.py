@@ -3,7 +3,8 @@
 The traded closes of the listing are read by ``asset_listing_id`` (rule 12), the
 exchange rates from the stored ECB reference rates (``macro/fx_rates.py``: nothing is
 asked to the ECB during a request). The figures of each year are built by
-``ratios/market.py``.
+``ratios/market.py``. The last stored close, for the estimated fiscal years, is read here
+too, with the splits since a day.
 """
 
 from __future__ import annotations
@@ -14,14 +15,20 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Protocol
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from database.price_series import listing_identity, resolve_price_series_async, session_date
 from financials.statement_years import StatementYear
 from models import PriceEOD
 from ratios.inputs import ONE, MarketInputs
-from ratios.market import FX_DAYS, PRICE_DAYS, market_inputs, split_suspected_years
+from ratios.market import (
+    FX_DAYS,
+    PRICE_DAYS,
+    last_on_or_before,
+    market_inputs,
+    split_suspected_years,
+)
 from valuation.currency import MINOR_UNITS, currency_code
 
 
@@ -51,6 +58,15 @@ class Listing:
             "currency": self.currency,
             "exchange": self.exchange,
         }
+
+
+@dataclass(frozen=True)
+class LastClose:
+    """The last stored traded close of a listing, in the major unit of its currency."""
+
+    price: Decimal
+    day: date
+    currency: str | None
 
 
 class FiscalYearPrices:
@@ -97,6 +113,53 @@ class FiscalYearPrices:
                 for moment, close in rows
                 if close is not None
             }
+
+    async def last_close(self, listing: Listing) -> LastClose | None:
+        """The last stored daily close, whatever its age: its day is given with it."""
+        async with self.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(PriceEOD.timestamp, PriceEOD.close)
+                    .where(
+                        PriceEOD.asset_listing_id == listing.listing_id,
+                        PriceEOD.resolution == "1D",
+                        PriceEOD.close.is_not(None),
+                    )
+                    .order_by(PriceEOD.timestamp.desc())
+                    .limit(1)
+                )
+            ).first()
+        if row is None:
+            return None
+        code = currency_code(listing.currency)
+        major, units = MINOR_UNITS.get(code or "", (code, Decimal(1)))
+        return LastClose(Decimal(str(row.close)) / units, session_date(row.timestamp), major)
+
+    async def last_split(self, listing_id: int, after: date) -> date | None:
+        """The last session after ``after`` on which the shares were split."""
+        async with self.session_factory() as session:
+            moment = (
+                await session.execute(
+                    select(func.max(PriceEOD.timestamp)).where(
+                        PriceEOD.asset_listing_id == listing_id,
+                        PriceEOD.resolution == "1D",
+                        PriceEOD.timestamp >= after + timedelta(days=1),
+                        PriceEOD.split_ratio.is_not(None),
+                        PriceEOD.split_ratio.not_in((0, 1)),
+                    )
+                )
+            ).scalar()
+        return session_date(moment) if moment is not None else None
+
+    async def rate(self, base: str | None, quote: str, day: date) -> Decimal | None:
+        """Units of ``quote`` for one ``base`` on ``day`` (or up to ``FX_DAYS`` before)."""
+        if base == quote:
+            return ONE
+        if base is None or self.fx_rates is None:
+            return None
+        rates = await self.fx_rates.rates(base, quote, day - timedelta(days=FX_DAYS), day)
+        found = last_on_or_before(rates, day, FX_DAYS)
+        return rates[found] if found is not None else None
 
     async def market(
         self, listing: Listing, years: Sequence[StatementYear]

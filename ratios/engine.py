@@ -39,14 +39,22 @@ Solvency (closing balance)
 Valuation (the share price of the fiscal year end)
     market_cap = price x exchange rate x shares
     pe = price / (net income / shares), kept when negative
+    peg = pe / the growth in percent of the diluted EPS over the year before; none when it
+        does not grow or starts from a loss
     pb = market cap / total equity
     ps = market cap / revenue
     enterprise_value = market cap + total debt (+ minority interests when published)
         - cash - short-term investments
     ev_ebitda = enterprise value / EBITDA
+    ev_ebit = enterprise value / operating income
     ev_sales = enterprise value / revenue
+    ev_fcf = enterprise value / (operating cash flow - capex)
     fcf_yield = (operating cash flow - capex) / market cap
     dividend_yield = dividends paid / market cap
+    eps = diluted EPS, as published (``per_share``)
+    dividend_per_share = dividend of the fiscal year, as published by the filing: under
+        IFRS the one proposed after the year end, without the interim dividends
+    payout_ratio = dividend per share / diluted EPS, none for a loss
 """
 
 from __future__ import annotations
@@ -59,6 +67,7 @@ from ratios.inputs import (
     DAYS,
     DAYS_PER_YEAR,
     ONE,
+    PER_SHARE,
     RATIO,
     TIMES,
     ZERO,
@@ -70,6 +79,7 @@ from ratios.inputs import (
     multiply,
     subtract,
 )
+from ratios.market import split_suspected_years
 from ratios.reasons import Reason
 
 Family = dict[str, Measure]
@@ -79,6 +89,8 @@ LIQUIDITY = "liquidity"
 EFFICIENCY = "efficiency"
 SOLVENCY = "solvency"
 VALUATION = "valuation"
+PERCENT = Decimal(100)
+PROPOSED_DIVIDEND = "DividendsProposed"
 
 
 # ── Shared pieces ─────────────────────────────────────────────────────────────
@@ -295,7 +307,48 @@ def enterprise_value(operands: Operands, year: YearInputs, market: MarketInputs)
     return value
 
 
-def valuation(year: YearInputs, market: MarketInputs | None) -> Family:
+def earnings_growth(
+    operands: Operands, year: YearInputs, previous: YearInputs | None
+) -> Decimal | None:
+    """The growth of the diluted EPS over the year before (0.1 for 10 %), if positive."""
+    current = operands.line(year, "eps_diluted")
+    before = operands.previous_line(year, previous, "eps_diluted")
+    if previous is None or current is None or before is None:
+        return None
+    shares = {
+        item.period_end: count
+        for item in (year, previous)
+        if (count := item.value("shares_diluted")) is not None
+    }
+    if split_suspected_years(shares):
+        operands.stop(Reason.SHARE_SPLIT_SUSPECTED)
+        return None
+    if before <= 0 or current <= before:
+        operands.stop(Reason.NON_POSITIVE_GROWTH)
+        return None
+    return current / before - ONE
+
+
+def dividend_per_share(operands: Operands, year: YearInputs) -> Decimal | None:
+    value = operands.line(year, "dividend_per_share")
+    line = year.lines.get("dividend_per_share")
+    if line is not None and (line.concept or "").startswith(PROPOSED_DIVIDEND):
+        operands.warn("dividend proposed for the year: interim dividends paid are not in it")
+    return value
+
+
+def payout_ratio(operands: Operands, year: YearInputs) -> Decimal | None:
+    dividend = dividend_per_share(operands, year)
+    earnings = operands.line(year, "eps_diluted")
+    if earnings is not None and earnings < 0:
+        operands.stop(Reason.NON_POSITIVE_AMOUNT)
+        return None
+    return operands.divide(dividend, earnings)
+
+
+def valuation(
+    year: YearInputs, market: MarketInputs | None, previous: YearInputs | None = None
+) -> Family:
     def measure(unit: str, compute: Callable[[Operands, MarketInputs], Decimal | None]) -> Measure:
         operands = Operands(unit)
         known = operands.market(market)
@@ -305,25 +358,43 @@ def valuation(year: YearInputs, market: MarketInputs | None) -> Family:
         earnings_per_share = o.divide(o.line(year, "net_income"), m.shares)
         return o.divide(m.share_price, earnings_per_share)
 
+    def peg(o: Operands, m: MarketInputs) -> Decimal | None:
+        growth = earnings_growth(o, year, previous)
+        return o.divide(pe(o, m), growth * PERCENT if growth is not None else None)
+
+    def published(unit: str, compute: Callable[[Operands], Decimal | None]) -> Measure:
+        """A figure that needs no share price."""
+        operands = Operands(unit)
+        return operands.result(compute(operands))
+
     def fcf(o: Operands) -> Decimal | None:
         return subtract(o.line(year, "operating_cashflow"), o.line(year, "capex"))
 
     return {
         "market_cap": measure(AMOUNT, lambda o, m: m.market_cap),
         "pe": measure(TIMES, pe),
+        "peg": measure(TIMES, peg),
         "pb": measure(TIMES, lambda o, m: o.divide(m.market_cap, o.line(year, "total_equity"))),
         "ps": measure(TIMES, lambda o, m: o.divide(m.market_cap, o.line(year, "revenue"))),
         "enterprise_value": measure(AMOUNT, lambda o, m: enterprise_value(o, year, m)),
         "ev_ebitda": measure(
             TIMES, lambda o, m: o.divide(enterprise_value(o, year, m), ebitda(o, year))
         ),
+        "ev_ebit": measure(
+            TIMES,
+            lambda o, m: o.divide(enterprise_value(o, year, m), o.line(year, "operating_income")),
+        ),
         "ev_sales": measure(
             TIMES, lambda o, m: o.divide(enterprise_value(o, year, m), o.line(year, "revenue"))
         ),
+        "ev_fcf": measure(TIMES, lambda o, m: o.divide(enterprise_value(o, year, m), fcf(o))),
         "fcf_yield": measure(RATIO, lambda o, m: o.divide(fcf(o), m.market_cap)),
         "dividend_yield": measure(
             RATIO, lambda o, m: o.divide(o.line(year, "dividends_paid"), m.market_cap)
         ),
+        "eps": published(PER_SHARE, lambda o: o.line(year, "eps_diluted")),
+        "dividend_per_share": published(PER_SHARE, lambda o: dividend_per_share(o, year)),
+        "payout_ratio": published(RATIO, lambda o: payout_ratio(o, year)),
     }
 
 
@@ -339,5 +410,5 @@ def measure_ratios(
         LIQUIDITY: liquidity(year),
         EFFICIENCY: efficiency(year, previous),
         SOLVENCY: solvency(year),
-        VALUATION: valuation(year, market),
+        VALUATION: valuation(year, market, previous),
     }

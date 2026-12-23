@@ -441,6 +441,19 @@ COMPONENTS: tuple[Column, ...] = (
         ("GeneralAndAdministrativeExpense",),
         ("AdministrativeExpense",),
     ),
+    # The dividend per ordinary share of the fiscal year. IFRS: the one proposed after the
+    # year end, never the one recognised in the year (that of the year before). It leaves
+    # out the interim dividends already paid: the ratios say so.
+    _column(
+        "dividend_per_share",
+        "income",
+        ("CommonStockDividendsPerShareDeclared",),
+        (
+            "DividendsProposedOrDeclaredBeforeFinancialStatementsAuthorisedForIssueBut"
+            "NotRecognisedAsDistributionToOwnersPerShare",
+        ),
+        PER_SHARE,
+    ),
 )
 COMPONENTS_BY_NAME = {column.name: column for column in COMPONENTS}
 # The totals of a balance sheet presented as current and non-current (IAS 1, ASC 210),

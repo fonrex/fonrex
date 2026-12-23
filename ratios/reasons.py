@@ -23,6 +23,8 @@ class Reason(StrEnum):
     NON_POSITIVE_INCOME_BEFORE_TAX = "non_positive_income_before_tax"
     #: A logarithm of an amount that is not positive.
     NON_POSITIVE_AMOUNT = "non_positive_amount"
+    #: A price to earnings to growth of earnings that do not grow, or that start from a loss.
+    NON_POSITIVE_GROWTH = "non_positive_growth"
     #: No traded close within the days allowed before the fiscal year end.
     NO_PRICE = "no_price"
     #: No exchange rate to put the price or the amounts in the currency needed.
@@ -38,3 +40,5 @@ class Reason(StrEnum):
     MISSING_COMPONENTS = "missing_components"
     #: Inputs in two currencies that cannot be converted.
     CURRENCY_MISMATCH = "currency_mismatch"
+    #: An estimate stored without its currency (before migration 033): never guessed.
+    CURRENCY_UNKNOWN = "currency_unknown"

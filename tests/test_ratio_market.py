@@ -139,6 +139,16 @@ async def test_without_rates_or_with_a_listing_of_unknown_currency_no_market_fig
         assert figures[END].blocking_reason is Reason.NO_FX_RATE, currency
 
 
+async def test_a_rate_between_two_currencies():
+    fx = FakeRates({("USD", "EUR"): {date(2025, 12, 29): Decimal("0.9")}})
+    reader = prices({}, fx)
+    assert await reader.rate("EUR", "EUR", END) == 1
+    assert await reader.rate("USD", "EUR", END) == Decimal("0.9")
+    assert await reader.rate("CHF", "EUR", END) is None
+    assert await reader.rate(None, "EUR", END) is None
+    assert await prices({}).rate("USD", "EUR", END) is None
+
+
 async def test_the_years_before_a_split_get_no_market_figure():
     before, after = date(2023, 12, 31), date(2024, 12, 31)
     years = [statement_year(after, shares=Decimal(400)), statement_year(before)]

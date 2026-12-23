@@ -789,7 +789,7 @@
   },
   "fonrex_ratios": {
     "name": "Fonrex Ratios",
-    "description": "Financial ratios of a listing by fiscal year: margins, ROA, ROE, ROIC, liquidity, turnovers and days, solvency, and valuation at the share price of each year end, from the SEC or ESEF filing first then Yahoo; why a ratio is empty, and its derived lines or mixed sources",
+    "description": "Financial ratios of a listing by fiscal year: margins, ROA, ROE, ROIC, liquidity, turnovers and days, solvency, and valuation at the share price of each year end and on the analysts' estimates (est.), from the SEC or ESEF filing first then Yahoo; why a ratio is empty, and its derived lines or mixed sources",
     "category": "Fundamentals",
     "type": "table",
     "endpoint": "openbb/ratios/{ticker}",

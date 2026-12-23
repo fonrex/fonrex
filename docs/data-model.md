@@ -299,8 +299,10 @@ erDiagram
         string period
         numeric revenue_avg
         numeric revenue_growth
+        string revenue_currency
         numeric eps_avg
         numeric eps_growth
+        string eps_currency
     }
 
     OUTSTANDING_SHARES_HISTORY {
@@ -419,7 +421,7 @@ Constraints, indexes, and compatibility:
 - `etf_details` and `etf_holdings` are read by `get_deep_fundamentals()` for an ETF, but nothing in the application writes them: they stay empty unless they are filled by hand. `/etf/{isin}/details` answers from JustETF and Redis, without these tables.
 - `earnings_history` holds one row per quarter of an instrument (`period`, the calendar quarter of `period_end`: `2025Q3` for 2025-09-30), with the reported and estimated EPS, their difference (`surprise`) and the surprise as a ratio (`surprise_pct`: `0.1273` for 12.73 %, as Yahoo gives it). yfinance gives the quarter end dates as the index of its table; rows without a date are not stored, and the enricher logs a warning when none could be.
 - `analyst_ratings` holds one row per instrument, rewritten by each enrichment: the `mean`, `median`, `low` and `high` price targets of yfinance's `analyst_price_targets` (its `current` is the share price, not a target), the count of analysts from Yahoo's info (`numberOfAnalystOpinions`; empty when info is), and the votes of the current month: the `0m` row of `recommendations` (the first row without a `period` column), from which `consensus` is the majority vote. A column the current fetch has no value for is NULL, whether the row is new or refreshed: no current month leaves the five vote columns and `consensus` NULL (unknown, not "0 votes"), no price targets leaves the four targets NULL, and nothing from an earlier fetch is kept. A fetch with no targets, no votes and no count writes nothing: the stored row stays as it was, dated by its `fetched_at`. Earlier versions stored the share price as `target_mean`, the mean as `target_median`, no count and the votes of three months earlier; the next enrichment rewrites them.
-- `earnings_trend` stores consensus estimates over four time horizons: `0q`, `+1q`, `0y`, `+1y`. These labels are relative to the day of the fetch. A row is unique on `(asset_id, period)`, and each enrichment rewrites it. `period_end` is the last day of the quarter or fiscal year of the row. The enricher reads it from the `endDate` of the items of Yahoo's `earningsTrend` module. yfinance drops this field from `earnings_estimate`, so the enricher reads the raw module that yfinance keeps on the ticker. The figures and the dates come from the same module, with Yahoo's default EPS methodology. When Yahoo gives no `endDate`, the enricher computes the date from `info`:
+- `earnings_trend` stores consensus estimates over four time horizons: `0q`, `+1q`, `0y`, `+1y`. These labels are relative to the day of the fetch. A row is unique on `(asset_id, period)`, and each enrichment rewrites it. `eps_currency` and `revenue_currency` (migration 033) are Yahoo's own for each estimate and may differ from each other and from the prices; `NULL` means unknown (a row stored before the migration), never the currency of the listing. `period_end` is the last day of the quarter or fiscal year of the row. The enricher reads it from the `endDate` of the items of Yahoo's `earningsTrend` module. yfinance drops this field from `earnings_estimate`, so the enricher reads the raw module that yfinance keeps on the ticker. The figures and the dates come from the same module, with Yahoo's default EPS methodology. When Yahoo gives no `endDate`, the enricher computes the date from `info`:
   - `0q` is `mostRecentQuarter` plus 3 calendar months, and `+1q` is 3 months later.
   - `0y` is `lastFiscalYearEnd` plus 12 months. `+1y` is 12 months after `0y`, the one from Yahoo or the computed one.
   - A month end stays a month end: 2026-09-30 gives 2026-12-31, then 2027-03-31.

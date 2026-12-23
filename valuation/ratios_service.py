@@ -11,7 +11,7 @@ during a request.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Protocol
 
@@ -19,8 +19,10 @@ from financials.statement_years import StatementYear, previous_of
 from financials.statement_years_reader import StatementYears, StoredStatements
 from macro.price_levels import PriceLevel, rebased_index
 from ratios.engine import Family, measure_ratios
+from ratios.estimates import DatedEstimate, Estimate, estimated_valuation, upcoming
 from ratios.inputs import ONE, MarketInputs
-from ratios.market import FX_DAYS, last_on_or_before
+from ratios.market import FX_DAYS, PRICE_DAYS, last_on_or_before
+from ratios.reasons import Reason
 from scores.altman import Z_DOUBLE_PRIME, Z_ORIGINAL, altman
 from scores.beneish import beneish
 from scores.common import Score
@@ -50,6 +52,12 @@ class PriceLevelsPort(Protocol):
     ) -> list[tuple[date, Decimal]]: ...
 
 
+class EstimatesPort(Protocol):
+    """The stored estimates of an instrument (``StoredEstimates``)."""
+
+    async def read(self, asset_id: int) -> list[Estimate]: ...
+
+
 class RatiosError(Exception):
     """The ratios of a listing cannot be given; ``status`` is the HTTP status to answer."""
 
@@ -63,6 +71,18 @@ class RatiosYear:
     year: StatementYear
     market: MarketInputs
     families: dict[str, Family]
+
+
+@dataclass
+class EstimatedYear:
+    """An estimated fiscal year: the last close, and the ratios on the estimates."""
+
+    dated: DatedEstimate
+    balance_sheet_date: date
+    market: MarketInputs
+    eps_market: MarketInputs
+    ratios: Family
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -96,6 +116,8 @@ class RatiosResult:
     filing_source: str | None
     years: list[RatiosYear]
     warnings: list[str] = field(default_factory=list)
+    #: The fiscal years not published yet, furthest first.
+    estimates: list[EstimatedYear] = field(default_factory=list)
 
 
 @dataclass
@@ -119,10 +141,12 @@ class RatiosService:
         price_levels: PriceLevelsPort | None = None,
         *,
         refresh_price_levels: bool = False,
+        estimates: EstimatesPort | None = None,
     ) -> None:
         self.statements = statements
         self.prices = prices
         self.price_levels = price_levels
+        self.estimates = estimates
         # Read FRED again when the stored index is older than FRED_REFRESH_HOURS, as the
         # risk-free rates are (a failure keeps the stored index): a new year is published
         # each autumn, and nothing else would read it.
@@ -204,9 +228,87 @@ class RatiosService:
                     ),
                 )
             )
+        estimated, notes = await self._estimated(read)
         return RatiosResult(
-            read.listing, read.stored.filing_source, measured, list(read.stored.warnings)
+            read.listing,
+            read.stored.filing_source,
+            measured,
+            [*read.stored.warnings, *notes],
+            estimated,
         )
+
+    async def _estimated(self, read: _Read) -> tuple[list[EstimatedYear], list[str]]:
+        """The ratios of the fiscal years not published yet, on the last stored close."""
+        if self.estimates is None:
+            return [], []
+        last = read.stored.years[0]
+        dated, warnings = upcoming(
+            await self.estimates.read(read.listing.asset_id), last.period_end
+        )
+        if warnings:
+            warnings.append(
+                "Read the estimates again with GET /fundamental/deep?"
+                f"ticker={read.listing.ticker}&refresh=true"
+            )
+        if not dated:
+            return [], warnings
+        lines = last.inputs(financial_company=read.stored.financial_company)
+        close = await self.prices.last_close(read.listing)
+        split = await self.prices.last_split(read.listing.listing_id, last.period_end)
+        line = last.lines.get("shares_diluted") or last.lines.get("shares_basic")
+        kind = "diluted" if "shares_diluted" in last.lines else "basic"
+
+        async def priced(
+            currency: str | None, shares: Decimal | None, shares_kind: str, counted_on: date
+        ) -> MarketInputs:
+            """The last close in ``currency``, for amounts per share of ``counted_on``."""
+            if close is None:
+                return MarketInputs(None, None, shares, shares_kind)
+            return MarketInputs(
+                close.price,
+                close.day,
+                shares,
+                shares_kind,
+                fx_rate=(
+                    await self.prices.rate(close.currency, currency, close.day)
+                    if currency is not None
+                    else None
+                ),
+                # The close is adjusted for the split, the older figure is not.
+                reason=(
+                    Reason.SHARE_SPLIT_SUSPECTED
+                    if split is not None and split > counted_on
+                    else None
+                ),
+            )
+
+        market = await priced(
+            last.currency, line.value if line is not None else None, kind, last.period_end
+        )
+        notes = []
+        today = datetime.now(timezone.utc).date()
+        if close is not None and (today - close.day).days > PRICE_DAYS:
+            notes.append(f"last stored close of {close.day}: ingest the prices to update it")
+        years = []
+        for item in dated:
+            read_on = item.estimate.fetched_at
+            eps_market = await priced(
+                item.estimate.eps_currency,
+                ONE,  # a price over an EPS needs no number of shares
+                "diluted",
+                read_on.date() if read_on is not None else last.period_end,
+            )
+            years.append(
+                EstimatedYear(
+                    item,
+                    last.period_end,
+                    market,
+                    eps_market,
+                    estimated_valuation(item, lines, market, eps_market),
+                    list(notes),
+                )
+            )
+        return years, warnings
 
     async def _dollars_per_unit(self, year: StatementYear) -> Decimal | None:
         """US dollars for one unit of the currency of the statements, at the year end."""

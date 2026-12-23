@@ -535,7 +535,8 @@ function fonrexFiscalYear_(data, year) {
  *
  * Ratios (margins, returns, yields) are fractions (0.2 = 20 %); turnovers and
  * coverages are multiples; dso, dio, dpo and cash_conversion_cycle are days.
- * A ratio that cannot be measured says why.
+ * A ratio that cannot be measured says why. A year not published yet gives the
+ * ratios on the analysts' estimates: eps, pe, peg, ps, enterprise_value, ev_sales.
  *
  * @param {string} ticker The stock symbol (e.g. AIR.PA, AAPL)
  * @param {string} ratio  e.g. gross_margin, net_margin, roe, roic, current_ratio, dso, debt_to_equity, pe, ev_ebitda
@@ -552,7 +553,9 @@ function FONREX_RATIO(ticker, ratio, year) {
     const data = fetchFonrexEndpoint(
       `/ratios/${encodeURIComponent(ticker)}?years=${year ? 10 : 1}`, apiKey
     );
-    const fiscal = fonrexFiscalYear_(data, year);
+    // A year not published yet is read from the analysts' estimates (pe, peg, ps, ev_sales, eps).
+    const fiscal = fonrexFiscalYear_(data, year) ||
+      (year ? fonrexFiscalYear_({ years: data.estimates }, year) : undefined);
     if (!fiscal) return 'N/A: no fiscal year ending in ' + year;
     for (const family of FONREX_RATIO_FAMILIES) {
       const measure = (fiscal[family] || {})[name];

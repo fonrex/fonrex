@@ -621,12 +621,14 @@ class EarningsTrend(Base):
     revenue_high = Column(Numeric(20, 2))
     revenue_nb_analysts = Column(Integer)
     revenue_growth = Column(Numeric(10, 6))
+    revenue_currency = Column(String(10))  # NULL: unknown (stored before migration 033)
     # EPS
     eps_avg = Column(Numeric(10, 4))
     eps_low = Column(Numeric(10, 4))
     eps_high = Column(Numeric(10, 4))
     eps_nb_analysts = Column(Integer)
     eps_growth = Column(Numeric(10, 6))
+    eps_currency = Column(String(10))  # may differ from the currency of the revenue
 
     asset = relationship("Asset", back_populates="earnings_trend")
 

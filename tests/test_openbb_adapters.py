@@ -623,6 +623,27 @@ def _measure(value, unit="ratio", **extra):
     }
 
 
+def test_format_ratios_table_marks_the_estimated_years():
+    rows = format_ratios_table(
+        {
+            "years": [
+                {
+                    "period_end": "2025-12-31",
+                    "profitability": {"roe": _measure(0.2)},
+                    "valuation": {"pe": _measure(30.05, "times")},
+                }
+            ],
+            "estimates": [
+                {"period_end": "2026-12-31", "valuation": {"pe": _measure(28.2, "times")}}
+            ],
+        }
+    )
+    roe, pe = rows
+    assert list(pe) == ["Family", "Ratio", "2026-12-31 (est.)", "2025-12-31", "Note"]
+    assert (pe["2026-12-31 (est.)"], pe["2025-12-31"]) == (28.2, 30.05)
+    assert roe["2026-12-31 (est.)"] is None
+
+
 def test_format_ratios_table_one_row_per_ratio_one_column_per_year():
     years = [
         {

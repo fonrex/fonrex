@@ -45,8 +45,11 @@ INDUSTRIAL = {
     "operating_cashflow": 180,
     "capex": 60,
     "dividends_paid": 30,
+    "eps_diluted": 2,
+    "dividend_per_share": "0.8",
 }
 INDUSTRIAL_BEFORE = {
+    "eps_diluted": "1.6",
     "total_assets": 1800,
     "total_equity": 700,
     "total_debt": 400,
@@ -133,20 +136,64 @@ def test_solvency():
 
 
 def test_valuation():
-    measured = valuation(CURRENT, MARKET)
+    measured = valuation(CURRENT, MARKET, PREVIOUS)
     assert values(measured) == {
         "market_cap": Decimal(1000),
         "pe": Decimal(10),
+        "peg": Decimal("0.4"),  # the EPS grows by 25 %
         "pb": Decimal("1.25"),
         "ps": Decimal(1),
         "enterprise_value": Decimal(1350),
         "ev_ebitda": Decimal("6.75"),
+        "ev_ebit": Decimal(9),
         "ev_sales": Decimal("1.35"),
+        "ev_fcf": Decimal("11.25"),
         "fcf_yield": Decimal("0.12"),
         "dividend_yield": Decimal("0.03"),
+        "eps": Decimal(2),
+        "dividend_per_share": Decimal("0.8"),
+        "payout_ratio": Decimal("0.4"),
     }
     assert measured["pe"].sources == {"sec", PRICES}
     assert measured["enterprise_value"].warnings == ("minority interests not published: not added",)
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "reason"),
+    [
+        ({}, {"eps_diluted": 2}, Reason.LINE_NOT_PUBLISHED),
+        ({"eps_diluted": 2}, {"eps_diluted": 2}, Reason.NON_POSITIVE_GROWTH),
+        ({"eps_diluted": 3}, {"eps_diluted": 2}, Reason.NON_POSITIVE_GROWTH),
+        ({"eps_diluted": -1}, {"eps_diluted": 2}, Reason.NON_POSITIVE_GROWTH),
+        # Four for one, the year before not restated: its EPS is on the old shares.
+        (
+            {"eps_diluted": 1, "shares_diluted": 100},
+            {"eps_diluted": 2, "shares_diluted": 400},
+            Reason.SHARE_SPLIT_SUSPECTED,
+        ),
+    ],
+)
+def test_no_peg_without_a_growth_of_the_earnings(before, now, reason):
+    peg = valuation(year(net_income=100, **now), MARKET, year(N1, **before))["peg"]
+    assert (peg.value, peg.reason) == (None, reason)
+
+
+def test_no_peg_for_the_first_year():
+    assert valuation(CURRENT, MARKET)["peg"].reason is Reason.NO_PREVIOUS_YEAR
+
+
+def test_a_dividend_proposed_says_that_it_leaves_the_interim_ones_out():
+    proposed = Line(Decimal("3.2"), "esef", "DividendsProposedOrDeclaredBefore")
+    measured = valuation(year(eps_diluted="6.4", dividend_per_share=proposed), None)
+    assert measured["payout_ratio"].value == Decimal("0.5")
+    for name in ("dividend_per_share", "payout_ratio"):
+        assert "interim dividends" in measured[name].warnings[0]
+
+
+def test_no_payout_ratio_of_a_loss():
+    measured = valuation(year(eps_diluted=-1, dividend_per_share=1), None)
+    assert measured["eps"].value == Decimal(-1)
+    assert measured["payout_ratio"].reason is Reason.NON_POSITIVE_AMOUNT
 
 
 def test_minority_interests_are_added_to_the_enterprise_value_when_published():
@@ -275,7 +322,11 @@ def test_without_a_gross_profit_the_inventory_and_payable_days_are_not_measured(
     ],
 )
 def test_without_market_figures_every_valuation_ratio_gives_the_same_reason(market, reason):
-    for measure in valuation(CURRENT, market).values():
+    measured = valuation(CURRENT, market, PREVIOUS)
+    # The figures of the statements alone need no share price.
+    for name in ("eps", "dividend_per_share", "payout_ratio"):
+        assert measured.pop(name).value is not None
+    for measure in measured.values():
         assert (measure.value, measure.reason) == (None, reason)
 
 

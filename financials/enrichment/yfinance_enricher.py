@@ -271,6 +271,10 @@ def _estimate_values(row, prefix: str) -> dict:
     if nb_analysts == 0:
         figures = dict.fromkeys(figures)
     figures[f"{prefix}_nb_analysts"] = nb_analysts
+    # Yahoo's own currency of the estimate: not always the one of the prices, nor the same
+    # for the EPS and the revenue (TSMC's ADR: USD and TWD).
+    currency = row.get("currency")
+    figures[f"{prefix}_currency"] = currency if isinstance(currency, str) and currency else None
     return figures
 
 

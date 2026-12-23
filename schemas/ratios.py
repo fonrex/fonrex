@@ -7,7 +7,7 @@ Every figure is a ``float`` (Pydantic writes a ``Decimal`` as a string in JSON) 
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -17,7 +17,9 @@ class MeasureInfo(BaseModel):
     """A ratio or a component of a score."""
 
     value: Optional[float] = None
-    unit: str = Field(..., description="ratio (0.12 for 12 %), times, days, amount, index, flag")
+    unit: str = Field(
+        ..., description="ratio (0.12 for 12 %), times, days, amount, per_share, index, flag"
+    )
     reason: Optional[str] = Field(None, description="Why the value is null")
     missing: List[str] = Field(default_factory=list, description="Lines not published")
     sources: List[str] = Field(
@@ -61,6 +63,26 @@ class RatiosYear(BaseModel):
     warnings: List[str] = Field(default_factory=list)
 
 
+class EstimatedYear(BaseModel):
+    """A fiscal year not published yet: the analysts' estimates and the ratios on them."""
+
+    period_end: date
+    period: str = Field(..., description="0y (current fiscal year) or +1y, when it was read")
+    source: str = Field("yahoo", description="Who publishes the estimates")
+    fetched_at: Optional[datetime] = Field(None, description="When the estimates were read")
+    balance_sheet_date: date = Field(..., description="Year end of the net debt and shares")
+    currency: str = Field(..., description="Of the market cap and the enterprise value")
+    eps_currency: Optional[str] = None
+    eps_growth: Optional[float] = Field(None, description="Given by the analysts: 0.1 for 10 %")
+    eps_analysts: Optional[int] = None
+    revenue: Optional[float] = None
+    revenue_currency: Optional[str] = None
+    revenue_analysts: Optional[int] = None
+    market: MarketInfo
+    valuation: Dict[str, MeasureInfo]
+    warnings: List[str] = Field(default_factory=list)
+
+
 class RatiosResponse(BaseModel):
     """The ratios of a listing by fiscal year, most recent first."""
 
@@ -69,6 +91,10 @@ class RatiosResponse(BaseModel):
     years_asked: int
     statements: StatementSources
     years: List[RatiosYear]
+    # Without default: a cached answer of before the estimates is measured again.
+    estimates: List[EstimatedYear] = Field(
+        ..., description="Fiscal years not published yet, furthest first; never mixed with years"
+    )
     warnings: List[str] = Field(default_factory=list)
 
 

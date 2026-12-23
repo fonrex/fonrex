@@ -171,10 +171,18 @@ def test_valuation():
             {"eps_diluted": 2, "shares_diluted": 400},
             Reason.SHARE_SPLIT_SUSPECTED,
         ),
+        (
+            {"eps_diluted": 1, "shares_basic": 100},
+            {"eps_diluted": 2, "shares_basic": 400},
+            Reason.SHARE_SPLIT_SUSPECTED,
+        ),
+        # A loss of the group, the EPS of the continuing operations rising.
+        ({"eps_diluted": 1}, {"eps_diluted": 2, "net_income": -5}, Reason.NON_POSITIVE_GROWTH),
     ],
 )
 def test_no_peg_without_a_growth_of_the_earnings(before, now, reason):
-    peg = valuation(year(net_income=100, **now), MARKET, year(N1, **before))["peg"]
+    now = {"net_income": 100} | now
+    peg = valuation(year(**now), MARKET, year(N1, **before))["peg"]
     assert (peg.value, peg.reason) == (None, reason)
 
 
@@ -188,6 +196,12 @@ def test_a_dividend_proposed_says_that_it_leaves_the_interim_ones_out():
     assert measured["payout_ratio"].value == Decimal("0.5")
     for name in ("dividend_per_share", "payout_ratio"):
         assert "interim dividends" in measured[name].warnings[0]
+
+
+def test_a_dividend_paid_in_the_year_says_that_it_is_not_the_declared_one():
+    paid = Line(Decimal(1), "sec", "CommonStockDividendsPerShareCashPaid")
+    measured = valuation(year(eps_diluted=2, dividend_per_share=paid), None)
+    assert "dividend paid in the year" in measured["dividend_per_share"].warnings[0]
 
 
 def test_no_payout_ratio_of_a_loss():

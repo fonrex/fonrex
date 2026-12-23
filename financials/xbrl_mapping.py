@@ -443,11 +443,13 @@ COMPONENTS: tuple[Column, ...] = (
     ),
     # The dividend per ordinary share of the fiscal year. IFRS: the one proposed after the
     # year end, never the one recognised in the year (that of the year before). It leaves
-    # out the interim dividends already paid: the ratios say so.
+    # out the interim dividends already paid: the ratios say so. US GAAP: the one declared,
+    # else the one paid (341 filers of fiscal year 2025 tag only it, beside the 1,182 that
+    # tag the declared one; within 1 % of it for 77 % of the 168 that tag both).
     _column(
         "dividend_per_share",
         "income",
-        ("CommonStockDividendsPerShareDeclared",),
+        ("CommonStockDividendsPerShareDeclared", "CommonStockDividendsPerShareCashPaid"),
         (
             "DividendsProposedOrDeclaredBeforeFinancialStatementsAuthorisedForIssueBut"
             "NotRecognisedAsDistributionToOwnersPerShare",

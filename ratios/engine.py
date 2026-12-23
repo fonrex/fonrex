@@ -91,6 +91,7 @@ SOLVENCY = "solvency"
 VALUATION = "valuation"
 PERCENT = Decimal(100)
 PROPOSED_DIVIDEND = "DividendsProposed"
+PAID_DIVIDEND = "CommonStockDividendsPerShareCashPaid"
 
 
 # ── Shared pieces ─────────────────────────────────────────────────────────────
@@ -316,9 +317,9 @@ def earnings_growth(
     if previous is None or current is None or before is None:
         return None
     shares = {
-        item.period_end: count
+        item.period_end: line.value
         for item in (year, previous)
-        if (count := item.value("shares_diluted")) is not None
+        if (line := item.lines.get("shares_diluted") or item.lines.get("shares_basic"))
     }
     if split_suspected_years(shares):
         operands.stop(Reason.SHARE_SPLIT_SUSPECTED)
@@ -334,6 +335,8 @@ def dividend_per_share(operands: Operands, year: YearInputs) -> Decimal | None:
     line = year.lines.get("dividend_per_share")
     if line is not None and (line.concept or "").startswith(PROPOSED_DIVIDEND):
         operands.warn("dividend proposed for the year: interim dividends paid are not in it")
+    if line is not None and line.concept == PAID_DIVIDEND:
+        operands.warn("dividend paid in the year: the one declared is not published")
     return value
 
 
@@ -359,8 +362,14 @@ def valuation(
         return o.divide(m.share_price, earnings_per_share)
 
     def peg(o: Operands, m: MarketInputs) -> Decimal | None:
-        growth = earnings_growth(o, year, previous)
-        return o.divide(pe(o, m), growth * PERCENT if growth is not None else None)
+        multiple, growth = pe(o, m), earnings_growth(o, year, previous)
+        if multiple is None or growth is None:
+            return None
+        # A loss of the group beside a rising EPS (discontinued operations, two sources).
+        if multiple <= 0:
+            o.stop(Reason.NON_POSITIVE_GROWTH)
+            return None
+        return multiple / (growth * PERCENT)
 
     def published(unit: str, compute: Callable[[Operands], Decimal | None]) -> Measure:
         """A figure that needs no share price."""

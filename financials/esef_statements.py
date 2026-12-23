@@ -228,6 +228,34 @@ def check_per_share(years: list[FiscalYear]) -> list[FiscalYear]:
     return years
 
 
+def check_dividend_per_share(years: list[FiscalYear]) -> list[FiscalYear]:
+    """Leave out a dividend per share that would pay more than the whole equity.
+
+    Some filings tag the total dividend, or pence, as euros or pounds a share: 55 of the
+    1,558 dividends of an instance were above 20 times the earnings (2026-12-23). Times the
+    number of shares (the profit over the EPS, else the published number), such a dividend
+    exceeds the equity of the owners; a real one did in 1 case of about 1,200. Without
+    positive equity or number of shares, the figure is not judged.
+    """
+    for year in years:
+        dividend, equity = year.value("dividend_per_share"), year.value("total_equity")
+        income, earnings = year.value("net_income"), year.value("eps_diluted")
+        shares = (
+            income / earnings
+            if income and earnings
+            else year.value("shares_diluted") or year.value("shares_basic")
+        )
+        if not dividend or not shares or equity is None or equity <= 0:
+            continue
+        if dividend * shares > equity:
+            year.figures.pop("dividend_per_share")
+            year.warnings.append(
+                f"dividend_per_share {dividend.normalize():f} left out: it would pay more than "
+                "the whole equity (an error of scale in the filing)"
+            )
+    return years
+
+
 def _reason(error: Exception) -> str:
     message = str(error).splitlines()[0] if str(error) else ""
     text = f"{type(error).__name__}: {message}" if message else type(error).__name__
@@ -392,7 +420,8 @@ class EsefStatements:
                 load = self._as_load("fresh", stored)
         if load.lei is None:
             return load, []
-        return load, check_per_share(annual_statements(await self.stored_rows(load.lei)))
+        years = check_per_share(annual_statements(await self.stored_rows(load.lei)))
+        return load, check_dividend_per_share(years)
 
     async def stored_rows(self, lei: str) -> list[FactRow]:
         """The stored values of a company that make annual statements.

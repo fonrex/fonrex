@@ -1611,6 +1611,17 @@ class TestFetchEarningsTrend(_DatabaseTestCase):
         )
         self.assertIsNone(self._rows()["+1y"].revenue_currency)
 
+        self.enricher._fetch_earnings_trend(
+            1,
+            _trend_ticker(
+                eps=_estimates()[0].assign(currency=" USD "),
+                revenue=revenue.assign(currency="not a currency"),
+            ),
+            _AAPL_INFO,
+        )
+        row = self._rows()["+1y"]
+        self.assertEqual((row.eps_currency, row.revenue_currency), ("USD", None))
+
     def test_rows_are_dated_from_info_without_end_date(self):
         self.enricher._fetch_earnings_trend(1, _trend_ticker(), _PODD_INFO)
 

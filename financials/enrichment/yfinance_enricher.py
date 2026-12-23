@@ -274,7 +274,9 @@ def _estimate_values(row, prefix: str) -> dict:
     # Yahoo's own currency of the estimate: not always the one of the prices, nor the same
     # for the EPS and the revenue (TSMC's ADR: USD and TWD).
     currency = row.get("currency")
-    figures[f"{prefix}_currency"] = currency if isinstance(currency, str) and currency else None
+    code = currency.strip() if isinstance(currency, str) else ""
+    # Longer than the column: not a currency code.
+    figures[f"{prefix}_currency"] = code if 0 < len(code) <= 10 else None
     return figures
 
 

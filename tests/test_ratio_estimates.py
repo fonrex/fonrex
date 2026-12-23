@@ -101,6 +101,9 @@ def test_the_price_is_converted_to_the_currency_of_the_eps():
     ratios = measured(eps_currency="USD", eps_fx=Decimal("1.1"))
     assert float(ratios["pe"].value) == pytest.approx(187.8 * 1.1 / 7.2725)
     assert float(ratios["ps"].value) == pytest.approx(1.836367, rel=1e-5)
+    assert ratios["eps"].warnings == ("EPS in USD, the statements in EUR",)
+    assert measured(eps_currency=None)["eps"].warnings == ("currency of the estimated EPS unknown",)
+    assert measured()["eps"].warnings == ()
 
 
 @pytest.mark.parametrize(
@@ -267,9 +270,11 @@ async def test_a_split_since_the_year_end_stops_the_figures_on_its_shares():
     ratios = (await service(estimate(), prices=prices).ratios("AIR")).estimates[0].ratios
     assert ratios["ps"].reason is Reason.SHARE_SPLIT_SUSPECTED
     assert ratios["pe"].value is not None
+    assert ratios["eps"].value == Decimal("7.2725")
     prices = FakePrices(split=date(2026, 10, 12), day=date(2026, 10, 13))  # after
     ratios = (await service(estimate(), prices=prices).ratios("AIR")).estimates[0].ratios
     assert ratios["pe"].reason is Reason.SHARE_SPLIT_SUSPECTED
+    assert (ratios["eps"].value, ratios["eps"].reason) == (None, Reason.SHARE_SPLIT_SUSPECTED)
 
 
 async def test_without_close_or_number_of_shares():

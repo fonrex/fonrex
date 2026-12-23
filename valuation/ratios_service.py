@@ -79,6 +79,7 @@ class EstimatedYear:
 
     dated: DatedEstimate
     balance_sheet_date: date
+    currency: str
     market: MarketInputs
     eps_market: MarketInputs
     ratios: Family
@@ -302,6 +303,7 @@ class RatiosService:
                 EstimatedYear(
                     item,
                     last.period_end,
+                    last.currency,
                     market,
                     eps_market,
                     estimated_valuation(item, lines, market, eps_market),

@@ -125,7 +125,7 @@ def response_of(result: RatiosResult, years: int) -> RatiosResponse:
                 period=item.dated.estimate.period,
                 fetched_at=item.dated.estimate.fetched_at,
                 balance_sheet_date=item.balance_sheet_date,
-                currency=result.years[0].year.currency,
+                currency=item.currency,
                 eps_currency=item.dated.estimate.eps_currency,
                 eps_growth=_float(item.dated.estimate.eps_growth),
                 eps_analysts=item.dated.estimate.eps_analysts,

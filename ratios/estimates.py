@@ -5,7 +5,7 @@ yet: their EPS and revenue are the mean of the analysts' estimates, the share pr
 last stored close, and everything else comes from the last fiscal year published. These
 figures are never mixed with those of the fiscal years: they answer in a block of their own.
 
-    eps = estimated EPS, in its own currency
+    eps = estimated EPS, in its own currency (said when it is not the one of the statements)
     pe = last close / estimated EPS, kept when negative
     peg = pe / the growth in percent of the EPS the analysts give; none without growth
     market_cap = last close x shares of the last fiscal year
@@ -114,6 +114,15 @@ def estimated_valuation(
         operands = Operands(unit)
         return operands.result(compute(operands))
 
+    def eps(o: Operands) -> Decimal | None:
+        if eps_market.reason is Reason.SHARE_SPLIT_SUSPECTED:
+            o.stop(Reason.SHARE_SPLIT_SUSPECTED)  # estimated on the shares before the split
+        if estimate.eps_currency is None:
+            o.warn("currency of the estimated EPS unknown")
+        elif estimate.eps_currency != last.currency:
+            o.warn(f"EPS in {estimate.eps_currency}, the statements in {last.currency}")
+        return o.line(expected, "eps")
+
     def pe(o: Operands) -> Decimal | None:
         earnings = o.line(expected, "eps")
         if estimate.eps_currency is None:
@@ -154,7 +163,7 @@ def estimated_valuation(
         return measure(TIMES, compute)
 
     return {
-        "eps": measure(PER_SHARE, lambda o: o.line(expected, "eps")),
+        "eps": measure(PER_SHARE, eps),
         "market_cap": measure(AMOUNT, market_cap),
         "pe": measure(TIMES, pe),
         "peg": measure(TIMES, peg),

@@ -621,6 +621,38 @@ class TestEarningsPerShare:
         assert all(not year.warnings for year in checked)
         assert checked[1].value("eps_basic") == Decimal("0.01")
 
+    @pytest.mark.parametrize(
+        ("dividend", "changes", "kept"),
+        [
+            ("1.2", {}, True),
+            ("1200000000", {}, False),  # the total dividend tagged as an amount a share
+            ("120", {}, False),  # pence tagged as pounds
+            ("120", {"eps_diluted": None, "shares_basic": "1000000000"}, False),
+            ("120", {"eps_diluted": None}, True),  # no number of shares
+            ("120", {"total_equity": "-1"}, True),
+            ("120", {"total_equity": None}, True),
+        ],
+    )
+    def test_a_dividend_above_the_whole_equity_is_left_out(self, dividend, changes, kept):
+        from financials.esef_statements import check_dividend_per_share
+
+        [year] = self.years({2025: "3"})
+        sample = year.figures["net_income"]
+        lines = {
+            "net_income": "3000000000",
+            "eps_diluted": "3",
+            "total_equity": "20000000000",
+            "dividend_per_share": dividend,
+        } | changes
+        year.figures = {
+            name: replace(sample, value=Decimal(value))
+            for name, value in lines.items()
+            if value is not None
+        }
+        [checked] = check_dividend_per_share([year])
+        assert ("dividend_per_share" in checked.figures) is kept
+        assert len(checked.warnings) == (0 if kept else 1)
+
     def test_too_few_years_to_judge(self):
         from financials.esef_statements import check_per_share
 

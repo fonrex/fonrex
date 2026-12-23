@@ -634,12 +634,24 @@ def test_format_ratios_table_marks_the_estimated_years():
                 }
             ],
             "estimates": [
-                {"period_end": "2026-12-31", "valuation": {"pe": _measure(28.2, "times")}}
+                {
+                    "period_end": end,
+                    "valuation": {"pe": _measure(28.2, "times", warnings=["EPS in USD"])},
+                }
+                for end in ("2027-12-31", "2026-12-31")
             ],
         }
     )
     roe, pe = rows
-    assert list(pe) == ["Family", "Ratio", "2026-12-31 (est.)", "2025-12-31", "Note"]
+    assert list(pe) == [
+        "Family",
+        "Ratio",
+        "2027-12-31 (est.)",
+        "2026-12-31 (est.)",
+        "2025-12-31",
+        "Note",
+    ]
+    assert (pe["Note"], roe["Note"]) == ("est.: EPS in USD", None)  # said once
     assert (pe["2026-12-31 (est.)"], pe["2025-12-31"]) == (28.2, 30.05)
     assert roe["2026-12-31 (est.)"] is None
 

@@ -4328,3 +4328,88 @@ class TestSingleAssetMappingOnPostgres:
             with engine.begin() as connection:
                 connection.execute(text("DELETE FROM asset_mappings WHERE asset_id = 9101"))
                 connection.execute(text("DELETE FROM assets WHERE id = 9101"))
+
+
+class TestSuffixedTickerHomonymsOnPostgres:
+    """Issue #101: suffixed ticker place filter and homonym ordering on PostgreSQL."""
+
+    IDS = (9201, 9202, 9203, 9204)
+
+    CATALOGUE = """
+        INSERT INTO assets (id, ticker, name, quote_type, is_active, isin) VALUES
+         (9201, 'MC', 'Moelis & Co', 'STOCK', true, 'US60786M1053'),
+         (9202, 'MOH', 'LVMH', 'STOCK', true, 'FR0000121014'),
+         (9203, 'SAN', 'Banco Santander', 'STOCK', true, 'ES0113900J37'),
+         (9204, 'SAN', 'Sanofi', 'STOCK', true, 'FR0000120578');
+        INSERT INTO asset_listings
+         (id, asset_id, ticker, exchange, currency, source, is_primary, is_active,
+          created_at, updated_at)
+        VALUES
+         (9211, 9201, 'MC', '', 'USD', 'csv_import', true, true, now(), now()),
+         (9212, 9201, '17M', '', 'EUR', 'csv_import', false, true, now(), now()),
+         (9213, 9202, 'MC', '', 'EUR', 'csv_import', false, true, now(), now()),
+         (9214, 9203, 'SAN', '', 'EUR', 'csv_import', true, true, now(), now()),
+         (9215, 9204, 'SAN', '', 'EUR', 'csv_import', true, true, now(), now());
+        INSERT INTO asset_mappings
+         (id, asset_id, asset_listing_id, provider_name, provider_ticker, source,
+          is_active, failure_count, created_at, updated_at)
+        VALUES
+         (9221, 9203, 9214, 'YahooFinance', 'SAN.PA', 'csv_import', true, 0, now(), now());
+    """
+
+    @classmethod
+    def _clean(cls, engine) -> None:
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM asset_mappings WHERE asset_id IN (9201, 9202, 9203, 9204)")
+            )
+            connection.execute(
+                text("DELETE FROM asset_listings WHERE asset_id IN (9201, 9202, 9203, 9204)")
+            )
+            connection.execute(text("DELETE FROM assets WHERE id IN (9201, 9202, 9203, 9204)"))
+
+    def test_suffixed_tickers_and_homonyms_resolve_consistently_on_postgres(self, engine):
+        from unittest.mock import MagicMock
+
+        from sqlalchemy.orm import sessionmaker
+
+        from database.assets import AssetRepository
+        from database.price_series import resolve_price_series
+        from valuation.dcf_service import DCFService
+
+        Session = sessionmaker(bind=engine)
+        self._clean(engine)
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(self.CATALOGUE))
+
+            repository = AssetRepository(engine, Session)
+            dcf = DCFService(MagicMock())
+
+            for ticker, expected_id in (("MC.PA", 9202), ("SAN.PA", 9204), ("SAN.MC", 9203)):
+                context = repository.get_asset_context(ticker=ticker)
+                assert context is not None and context["details"]["asset_id"] == expected_id
+                with Session() as session:
+                    series = resolve_price_series(session, ticker)
+                    assert series is not None and series.asset_id == expected_id
+                    asset = dcf._find_asset_by_ticker(session, ticker)
+                    assert asset is not None and asset.id == expected_id
+
+            # Once verified, the stored Yahoo symbol overrides the ISIN country tie-break.
+            with engine.begin() as connection:
+                connection.execute(
+                    text("""
+                        UPDATE asset_mappings
+                           SET source = 'isin_search', last_verified_at = now()
+                         WHERE id = 9221
+                    """)
+                )
+            context = repository.get_asset_context(ticker="SAN.PA")
+            assert context is not None and context["details"]["asset_id"] == 9203
+            with Session() as session:
+                series = resolve_price_series(session, "SAN.PA")
+                assert series is not None and series.asset_id == 9203
+                asset = dcf._find_asset_by_ticker(session, "SAN.PA")
+                assert asset is not None and asset.id == 9203
+        finally:
+            self._clean(engine)

@@ -5,6 +5,8 @@ had no such listing, and the first ``AIR`` found was taken: ``AIR.PA`` gave the
 fundamentals and the valuation of AAR Corp, listed in New York.
 """
 
+import logging
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,9 +15,9 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from database.assets import AssetRepository
-from database.price_series import PriceSeries, resolve_price_series
-from database.ticker_suffix import PLACES, TickerLookup, ticker_lookups
-from models import Asset, AssetListing, Base, FundamentalsHighlights
+from database.price_series import PriceSeries, resolve_price_series, resolve_price_series_async
+from database.ticker_suffix import PLACES, TickerLookup, place_country_rank, ticker_lookups
+from models import Asset, AssetListing, AssetMapping, Base, FundamentalsHighlights
 from news.news_service import NewsService
 from valuation.dcf_service import DCFService
 
@@ -416,3 +418,218 @@ class TestSameListingRule:
         dcf_asset = DCFService(MagicMock())._find_asset_by_ticker(Session(), ticker)
         assert dcf_asset is not None and dcf_asset.id == fr_id
         assert await self._news_asset(Session, ticker) == fr_id
+
+
+SANOFI_ISIN = "FR0000120578"
+SANTANDER_ISIN = "ES0113900J37"
+
+
+def _san_catalogue(*, sanofi_first=True):
+    """Sanofi and Banco Santander both listed as ``SAN`` in EUR without exchange."""
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+
+    entries = [
+        ("Sanofi", SANOFI_ISIN),
+        ("Banco Santander", SANTANDER_ISIN),
+    ]
+    if not sanofi_first:
+        entries.reverse()
+
+    ids_by_isin = {}
+    listing_ids_by_isin = {}
+    for index, (name, isin) in enumerate(entries, start=1):
+        asset_id = index
+        listing_id = index * 100
+        ids_by_isin[isin] = asset_id
+        listing_ids_by_isin[isin] = listing_id
+        session.add(
+            Asset(
+                id=asset_id,
+                ticker="SAN",
+                name=name,
+                isin=isin,
+                quote_type="STOCK",
+                is_active=True,
+            )
+        )
+        session.add(
+            AssetListing(
+                id=listing_id,
+                asset_id=asset_id,
+                ticker="SAN",
+                exchange="",
+                currency="EUR",
+                source="csv_import",
+                is_primary=True,
+                is_active=True,
+            )
+        )
+    # Populate highlights only on Santander to verify DCF still names Sanofi for SAN.PA.
+    session.add(FundamentalsHighlights(asset_id=ids_by_isin[SANTANDER_ISIN]))
+    session.commit()
+    session.close()
+    return engine, Session, ids_by_isin, listing_ids_by_isin
+
+
+class TestHomonyms:
+    """Real homonyms sharing a bare ticker and currency on a suffixed place."""
+
+    async def _all_resolvers(self, engine, Session, ticker):
+        repository = AssetRepository(engine, Session)
+        context = repository.get_asset_context(ticker=ticker)
+        repo_id = context["details"]["asset_id"] if context else None
+
+        sync_series = resolve_price_series(Session(), ticker)
+        price_id = sync_series.asset_id if sync_series else None
+
+        async_session = Session()
+        async_db = MagicMock()
+        async_db.execute = AsyncMock(side_effect=async_session.execute)
+        async_series = await resolve_price_series_async(async_db, ticker)
+        async_price_id = async_series.asset_id if async_series else None
+        async_session.close()
+
+        dcf_asset = DCFService(MagicMock())._find_asset_by_ticker(Session(), ticker)
+        dcf_id = dcf_asset.id if dcf_asset else None
+
+        news_session = Session()
+        news_db = MagicMock()
+        news_db.execute = AsyncMock(side_effect=news_session.execute)
+        news_asset = await NewsService(db_session=news_db)._resolve_asset(ticker)
+        news_id = news_asset.id if news_asset else None
+        news_session.close()
+
+        assert repo_id == price_id == async_price_id == dcf_id == news_id
+        return repo_id
+
+    @pytest.mark.parametrize("sanofi_first", [True, False])
+    async def test_san_pa_and_san_mc_resolve_by_isin_country_whatever_insertion_order(
+        self, caplog, sanofi_first
+    ):
+        engine, Session, ids_by_isin, _ = _san_catalogue(sanofi_first=sanofi_first)
+
+        with caplog.at_level(logging.WARNING, logger="database.ticker_suffix"):
+            pa_id = await self._all_resolvers(engine, Session, "SAN.PA")
+            mc_id = await self._all_resolvers(engine, Session, "SAN.MC")
+
+        assert pa_id == ids_by_isin[SANOFI_ISIN]
+        assert mc_id == ids_by_isin[SANTANDER_ISIN]
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        ("source", "verified_at", "active", "wins"),
+        [
+            ("isin_search", datetime(2026, 12, 1, tzinfo=UTC), True, True),
+            ("ticker_check", datetime(2026, 12, 1, tzinfo=UTC), True, True),
+            ("manual", None, True, True),
+            ("csv_import", None, True, False),
+            ("csv_import", datetime(2026, 12, 1, tzinfo=UTC), True, False),
+            ("symbol_not_found", None, False, False),
+            ("isin_search", datetime(2026, 12, 1, tzinfo=UTC), False, False),
+        ],
+    )
+    async def test_verified_symbol_wins_over_isin_country_while_csv_import_does_not(
+        self, source, verified_at, active, wins
+    ):
+        engine, Session, ids_by_isin, listing_ids_by_isin = _san_catalogue(sanofi_first=True)
+        session = Session()
+        # Attach a SAN.PA mapping on Santander (ES ISIN) competing against Sanofi (FR ISIN).
+        session.add(
+            AssetMapping(
+                asset_id=ids_by_isin[SANTANDER_ISIN],
+                asset_listing_id=listing_ids_by_isin[SANTANDER_ISIN],
+                provider_name="YahooFinance",
+                provider_ticker="SAN.PA",
+                source=source,
+                is_active=active,
+                last_verified_at=verified_at,
+            )
+        )
+        session.commit()
+        session.close()
+
+        expected = ids_by_isin[SANTANDER_ISIN] if wins else ids_by_isin[SANOFI_ISIN]
+        assert await self._all_resolvers(engine, Session, "SAN.PA") == expected
+
+    async def test_air_pa_still_resolves_to_airbus_despite_its_dutch_isin(self):
+        engine, Session = _catalogue(("", "EUR"))
+        assert await self._all_resolvers(engine, Session, "AIR.PA") == AIRBUS
+
+    async def test_multi_country_place_recognizes_crown_dependency_isin_on_london(self):
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+        session = Session()
+        session.add_all(
+            [
+                Asset(id=1, ticker="GLEN", isin="US0000000001", quote_type="STOCK", is_active=True),
+                AssetListing(
+                    id=10, asset_id=1, ticker="GLEN", exchange="", currency="GBX", is_active=True
+                ),
+                Asset(id=2, ticker="GLEN", isin="JE00B4T3BW64", quote_type="STOCK", is_active=True),
+                AssetListing(
+                    id=20, asset_id=2, ticker="GLEN", exchange="", currency="GBX", is_active=True
+                ),
+            ]
+        )
+        session.commit()
+        session.close()
+
+        assert await self._all_resolvers(engine, Session, "GLEN.L") == 2
+
+    async def test_unseparated_homonyms_choose_deterministically_and_warn_with_both_isins(
+        self, caplog
+    ):
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+        session = Session()
+        session.add_all(
+            [
+                Asset(id=1, ticker="FOO", isin="LU0000000001", quote_type="STOCK", is_active=True),
+                AssetListing(
+                    id=10,
+                    asset_id=1,
+                    ticker="FOO",
+                    exchange="",
+                    currency="EUR",
+                    is_primary=False,
+                    is_active=True,
+                ),
+                Asset(id=2, ticker="FOO", isin="IE0000000002", quote_type="STOCK", is_active=True),
+                AssetListing(
+                    id=20,
+                    asset_id=2,
+                    ticker="FOO",
+                    exchange="",
+                    currency="EUR",
+                    is_primary=False,
+                    is_active=True,
+                ),
+            ]
+        )
+        session.commit()
+        session.close()
+
+        with caplog.at_level(logging.WARNING, logger="database.ticker_suffix"):
+            chosen = await self._all_resolvers(engine, Session, "FOO.PA")
+
+        assert chosen == 1
+        # AssetRepository, sync price_series, async price_series, DCFService, NewsService = 5 calls.
+        assert len(caplog.records) == 5
+        for record in caplog.records:
+            assert "FOO.PA" in record.message
+            assert "LU0000000001" in record.message
+            assert "IE0000000002" in record.message
+
+    def test_place_country_rank_without_place_is_neutral(self):
+        assert place_country_rank(None) is not None

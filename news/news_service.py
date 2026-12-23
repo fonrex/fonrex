@@ -29,7 +29,14 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from database.ticker_suffix import listing_named, listing_on, ticker_lookups
+from database.ticker_suffix import (
+    homonym_order,
+    listing_named,
+    place_country_rank,
+    ticker_lookups,
+    verified_symbol_rank,
+    warn_homonym_tie,
+)
 from financials.providers.base import clear_refusal_status, last_refusal_status
 from models import Asset, AssetListing, AssetMapping, NewsArticle
 from news.providers.boursorama_news import BoursoramaNewsProvider
@@ -622,34 +629,57 @@ class NewsService:
         try:
             async with self._session() as db:
                 for lookup in ticker_lookups(ticker):
-                    stmt = (
-                        select(Asset)
-                        .join(AssetListing, AssetListing.asset_id == Asset.id)
-                        .where(AssetListing.ticker == lookup.symbol)
-                        .where(AssetListing.is_active == True)  # noqa: E712
-                        .order_by(AssetListing.is_primary.desc(), AssetListing.id.asc())
-                        .limit(1)
-                    )
                     if lookup.place is not None:
-                        # AIR.PA: the bare AIR only when it is listed in Paris.
-                        stmt = stmt.where(listing_on(lookup.place))
-                    result = await db.execute(stmt)
-                    asset = result.scalars().first()
-                    if asset:
-                        return asset
+                        # AIR.PA: the bare AIR only when that listing carries AIR in Paris.
+                        v_rank = verified_symbol_rank(ticker)
+                        c_rank = place_country_rank(lookup.place)
+                        stmt_place = (
+                            select(Asset, v_rank, c_rank)
+                            .join(AssetListing, AssetListing.asset_id == Asset.id)
+                            .where(listing_named(lookup.symbol, lookup.place))
+                            .where(AssetListing.is_active == True)  # noqa: E712
+                            .order_by(*homonym_order(ticker, lookup.place))
+                            .limit(2)
+                        )
+                        rows = [
+                            row
+                            for row in (await db.execute(stmt_place)).all()
+                            if isinstance(row[0], Asset)
+                        ]
+                        if rows:
+                            if (
+                                len(rows) > 1
+                                and rows[0][0].id != rows[1][0].id
+                                and (rows[0][1], rows[0][2]) == (rows[1][1], rows[1][2])
+                            ):
+                                warn_homonym_tie(ticker, rows[0][0].isin, rows[1][0].isin)
+                            return rows[0][0]
+                    else:
+                        stmt = (
+                            select(Asset)
+                            .join(AssetListing, AssetListing.asset_id == Asset.id)
+                            .where(AssetListing.ticker == lookup.symbol)
+                            .where(AssetListing.is_active == True)  # noqa: E712
+                            .order_by(AssetListing.is_primary.desc(), AssetListing.id.asc())
+                            .limit(1)
+                        )
+                        result = await db.execute(stmt)
+                        asset = result.scalars().first()
+                        if asset:
+                            return asset
 
                     stmt2 = (
                         select(Asset)
                         .where(Asset.ticker == lookup.symbol)
                         .where(Asset.is_active == True)  # noqa: E712
-                        .order_by(Asset.id.asc())
-                        .limit(1)
                     )
                     if lookup.place is not None:
                         stmt2 = stmt2.where(
                             Asset.listings.any(listing_named(lookup.symbol, lookup.place))
-                        )
-                    result2 = await db.execute(stmt2)
+                        ).order_by(place_country_rank(lookup.place), Asset.id.asc())
+                    else:
+                        stmt2 = stmt2.order_by(Asset.id.asc())
+                    result2 = await db.execute(stmt2.limit(1))
                     asset = result2.scalars().first()
                     if asset:
                         return asset
@@ -672,14 +702,19 @@ class NewsService:
                     stmt = (
                         select(AssetListing)
                         .where(AssetListing.asset_id == asset.id)
-                        .where(AssetListing.ticker == lookup.symbol)
                         .where(AssetListing.is_active == True)  # noqa: E712
-                        .order_by(AssetListing.is_primary.desc(), AssetListing.id.asc())
-                        .limit(1)
                     )
                     if lookup.place is not None:
-                        stmt = stmt.where(listing_on(lookup.place))
-                    listing = (await db.execute(stmt)).scalars().first()
+                        stmt = stmt.where(listing_named(lookup.symbol, lookup.place)).order_by(
+                            verified_symbol_rank(ticker),
+                            AssetListing.is_primary.desc(),
+                            AssetListing.id.asc(),
+                        )
+                    else:
+                        stmt = stmt.where(AssetListing.ticker == lookup.symbol).order_by(
+                            AssetListing.is_primary.desc(), AssetListing.id.asc()
+                        )
+                    listing = (await db.execute(stmt.limit(1))).scalars().first()
                     if isinstance(listing, AssetListing):
                         return listing
         except Exception as exc:

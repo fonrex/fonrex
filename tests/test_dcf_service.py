@@ -840,8 +840,12 @@ def test_sensitivity_matrix_models(mock_session):
         _currency_result("USD"),
         _currency_result("USD"),
     ]
-    # One run for the EPS model, one for the DDM model.
-    mock_session.execute.side_effect = one_run + one_run
+    no_estimates = MagicMock()
+    no_estimates.scalars.return_value.all.return_value = []
+    no_quarter = MagicMock()
+    no_quarter.scalar.return_value = None
+    # The EPS model also reads the analyst estimates and the last quarterly balance sheet.
+    mock_session.execute.side_effect = [*one_run, no_estimates, no_quarter, *one_run]
 
     wacc_range = [Decimal("0.08"), Decimal("0.10")]
     growth_range = [Decimal("0.02")]

@@ -196,3 +196,6 @@ class SensitivityResult(BaseModel):
     wacc_range: List[Decimal]
     growth_range: List[Decimal]
     matrix: List[List[SensitivityCell]]
+    warnings: List[str] = Field(
+        default_factory=list, description="Warnings on the base and the growth of the EPS model"
+    )

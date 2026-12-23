@@ -133,7 +133,8 @@ The GET routes of the DCF keep the CAPM. Factor premia are estimated with a larg
    - Deducts net debt (Total Debt - Cash) from the Enterprise Value to get the equity value, then divides by the number of outstanding shares to get the intrinsic value per share.
 
 2. **Earnings Per Share (EPS) Model**: 
-   - Estimates EPS growth over the projection period from historical growth rate and analyst consensus (`EarningsTrend`), moving linearly towards the terminal growth rate.
+   - Starts from the trailing EPS (else the EPS of the last fiscal year) and moves its growth linearly towards the terminal growth rate. The growth is the one of the request, else the one the analysts expect (`EarningsTrend`), else the historical EPS growth bounded to 0–20 %, failing that 5 %.
+   - The analysts' growth is the one of the **twelve months after the base EPS** (`valuation/eps_growth.py`). They give it by fiscal year, from the last one to the current one (`0y`) and from there to the next (`+1y`); a trailing EPS already holds the reported quarters of the current year, so `0y` applied to it would count them twice. The EPS of the last and of the next twelve months are read on the analysts' path, by the part of the current year already reported (up to the last quarterly balance sheet stored, which stops in June for a company publishing its results every half-year, else up to the quarter before the one in progress, `0q`): `0y` alone when nothing is reported, `+1y` alone when the whole year is. Without dates, `+1y` is used and a `warning` says so. Yahoo measures a growth from the absolute value of the EPS before, so a loss is read on the EPS, not on the growth: when the analysts expect no profit this year (`eps_avg` of `0y`), the growth is -100 %; when the last fiscal year was a loss and `0y` is above 100 %, `+1y` alone is used. A `warning` says so in both cases, and when the growth used is above 100 %.
    - Calculates future terminal value using a terminal P/E multiple: the current P/E of the company (trailing, else forward) bounded to 10–30, or 15 when it is unknown.
    - Discounts the projected EPS and terminal price at the cost of equity (CAPM) to get the stock's fair value.
 
@@ -207,7 +208,8 @@ The final intrinsic value (consensus) is calculated by combining active models a
 ### Sensitivity Analysis
 
 The service provides the `compute_sensitivity` method exposed on `GET /dcf/{ticker}/sensitivity`:
-- Generates a two-way matrix varying the WACC rate (Y axis) and terminal growth rate (X axis).
+- Generates a two-way matrix varying the WACC rate (Y axis) and terminal growth rate (X axis). For the EPS and DDM models the rate of the Y axis is the cost of equity.
+- Starts from the base and the growth rate of the model, over 5 years; `warnings` holds those of the EPS model on them.
 - Provides for each cell the intrinsic value and the upside/downside potential % relative to the current closing price.
 
 The current price is the last daily close stored for the preferred listing of the instrument; without stored prices it is estimated from the stored highlights (P/E × EPS, otherwise the middle of the 52-week range).

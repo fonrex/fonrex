@@ -88,6 +88,80 @@ async def test_same_providers_in_another_order_or_case_share_one_entry():
     assert runner.run.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_fundamentals_ticker_then_ticker_with_another_isin_do_not_share_cache():
+    """``ticker=MC.PA`` cached for another instrument must never answer ``ticker=MC.PA&isin=FR0000121014``."""
+    store = AsyncStore()
+    moelis = {"asset_id": 1, "ticker": "17M", "isin": "US60786M1053", "name": "Moelis & Co"}
+    lvmh = {"asset_id": 2, "ticker": "MC", "isin": "FR0000121014", "name": "LVMH"}
+
+    def lookup(ticker=None, isin=None, exchange=None, currency=None):
+        return lvmh if (isin and isin.strip().upper() == "FR0000121014") else moelis
+
+    database = SimpleNamespace(
+        get_asset_details=MagicMock(side_effect=lookup),
+        get_asset_context=MagicMock(
+            side_effect=lambda **kwargs: {"details": dict(lookup(**kwargs)), "mappings": {}}
+        ),
+        get_deep_fundamentals=MagicMock(return_value=None),
+    )
+    runner = SimpleNamespace(
+        run=AsyncMock(
+            side_effect=lambda **kwargs: ({"A": {"isin": kwargs["isin"]}}, {})
+        )
+    )
+    use_case = GetFundamentals(database=database, redis=store, provider_runner=runner)
+
+    first = await use_case.execute(ticker="MC.PA", fmt="raw")
+    second = await use_case.execute(ticker="MC.PA", isin="fr0000121014", fmt="raw")
+    second_again = await use_case.execute(ticker="mc.pa", isin="FR0000121014", fmt="raw")
+
+    assert first.data["asset_profile"]["isin"] == "US60786M1053"
+    assert second.cache_hit is False
+    assert second.data["asset_profile"]["isin"] == "FR0000121014"
+    assert second_again.cache_hit is True
+    assert second_again.data["asset_profile"]["isin"] == "FR0000121014"
+    assert runner.run.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_fundamentals_isin_only_does_not_collide_with_homonym_of_catalogue_ticker():
+    """``isin=FR0000121014`` (LVMH, catalogue ticker ``MOH``) must not poison ``ticker=MOH`` (Molina)."""
+    store = AsyncStore()
+    lvmh = {"asset_id": 2, "ticker": "MOH", "isin": "FR0000121014", "name": "LVMH"}
+    molina = {"asset_id": 3, "ticker": "MOH", "isin": "US60855R1005", "name": "Molina Healthcare"}
+
+    def lookup(ticker=None, isin=None, exchange=None, currency=None):
+        if isin and isin.strip().upper() == "FR0000121014":
+            return lvmh
+        return molina
+
+    database = SimpleNamespace(
+        get_asset_details=MagicMock(side_effect=lookup),
+        get_asset_context=MagicMock(
+            side_effect=lambda **kwargs: {"details": dict(lookup(**kwargs)), "mappings": {}}
+        ),
+        get_deep_fundamentals=MagicMock(return_value=None),
+    )
+    runner = SimpleNamespace(
+        run=AsyncMock(
+            side_effect=lambda **kwargs: ({"A": {"isin": kwargs["isin"]}}, {})
+        )
+    )
+    use_case = GetFundamentals(database=database, redis=store, provider_runner=runner)
+
+    by_isin = await use_case.execute(isin="fr0000121014", fmt="raw")
+    by_ticker = await use_case.execute(ticker="MOH", fmt="raw")
+    by_isin_again = await use_case.execute(isin="FR0000121014", fmt="raw")
+
+    assert by_isin.data["asset_profile"]["isin"] == "FR0000121014"
+    assert by_ticker.cache_hit is False
+    assert by_ticker.data["asset_profile"]["isin"] == "US60855R1005"
+    assert by_isin_again.cache_hit is True
+    assert by_isin_again.data["asset_profile"]["isin"] == "FR0000121014"
+    assert runner.run.await_count == 2
+
+
 # ── /fundamental/deep ────────────────────────────────────────────────────────
 
 AAPL = {"asset_id": 42, "ticker": "AAPL", "isin": "US0378331005", "name": "Apple"}

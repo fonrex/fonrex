@@ -631,5 +631,46 @@ class TestHomonyms:
             assert "LU0000000001" in record.message
             assert "IE0000000002" in record.message
 
+    def _two_companies(self, first, second):
+        """Companies 1 and 2, both listed as ``FOO`` in EUR: (isin, exchange, is_active) each."""
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+        session = Session()
+        for asset_id, (isin, exchange, active) in enumerate((first, second), start=1):
+            session.add_all(
+                [
+                    Asset(id=asset_id, ticker="FOO", isin=isin, quote_type="STOCK", is_active=True),
+                    AssetListing(
+                        id=asset_id * 10,
+                        asset_id=asset_id,
+                        ticker="FOO",
+                        exchange=exchange,
+                        currency="EUR",
+                        is_primary=True,
+                        is_active=active,
+                    ),
+                ]
+            )
+        session.commit()
+        session.close()
+        return engine, Session
+
+    async def test_a_listing_recorded_on_the_place_wins_over_an_unknown_exchange(self):
+        """A Dutch company listed on XPAR is in Paris; a French one without exchange may not be."""
+        engine, Session = self._two_companies(
+            ("FR0000000001", "", True), ("NL0000000002", "XPAR", True)
+        )
+        assert await self._all_resolvers(engine, Session, "FOO.PA") == 2
+
+    async def test_an_inactive_listing_never_wins_over_an_active_one(self):
+        """The price series accepts inactive listings: it must still name the same company."""
+        engine, Session = self._two_companies(
+            ("FR0000000001", "XPAR", False), ("ES0000000002", "", True)
+        )
+        assert await self._all_resolvers(engine, Session, "FOO.PA") == 2
+
     def test_place_country_rank_without_place_is_neutral(self):
         assert place_country_rank(None) is not None

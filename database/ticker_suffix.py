@@ -149,19 +149,38 @@ def place_country_rank(place: Place | None) -> ColumnElement[int]:
     return case((country.in_(sorted(place.countries)), 0), else_=1)
 
 
+def place_exchange_rank(place: Place) -> ColumnElement[int]:
+    """0 when the exchange of the listing is recorded as ``place``, 1 when it is unknown."""
+    exchange = func.upper(func.coalesce(AssetListing.exchange, ""))
+    return case((exchange.in_(sorted(place.exchanges)), 0), else_=1)
+
+
+def homonym_ranks(requested_ticker: str, place: Place) -> tuple[ColumnElement[int], ...]:
+    """What separates two companies carrying the bare symbol on ``place``.
+
+    An active listing comes first: a reader that accepts inactive listings then
+    names the same company as the readers that do not. Two companies with equal
+    ranks are ambiguous (:func:`warn_homonym_tie`).
+    """
+    return (
+        case((AssetListing.is_active.is_(True), 0), else_=1),
+        verified_symbol_rank(requested_ticker),
+        place_exchange_rank(place),
+        place_country_rank(place),
+    )
+
+
 def homonym_order(requested_ticker: str, place: Place) -> tuple[ColumnElement[Any], ...]:
     """Deterministic SQL order between listings carrying the bare symbol on ``place``."""
     return (
-        verified_symbol_rank(requested_ticker),
-        place_country_rank(place),
+        *homonym_ranks(requested_ticker, place),
         AssetListing.is_primary.desc(),
-        AssetListing.is_active.desc(),
         AssetListing.id.asc(),
     )
 
 
-def listing_homonym_tiebreak(requested_ticker: str, place: Place, listing: Any) -> tuple[int, int]:
-    """In-memory twin of ``(verified_symbol_rank, place_country_rank)`` on a loaded listing."""
+def listing_homonym_tiebreak(requested_ticker: str, place: Place, listing: Any) -> tuple[int, ...]:
+    """In-memory twin of :func:`homonym_ranks` on a loaded listing."""
     normalized = requested_ticker.strip().upper()
     verified = any(
         getattr(mapping, "provider_name", None) == "YahooFinance"
@@ -177,13 +196,15 @@ def listing_homonym_tiebreak(requested_ticker: str, place: Place, listing: Any) 
     asset = getattr(listing, "asset", None)
     isin = (getattr(asset, "isin", "") or "").strip().upper()
     in_country = bool(place.countries and len(isin) >= 2 and isin[:2] in place.countries)
-    return (0 if verified else 1, 0 if in_country else 1)
+    on_exchange = (getattr(listing, "exchange", "") or "").upper() in place.exchanges
+    active = bool(getattr(listing, "is_active", False))
+    return tuple(0 if first else 1 for first in (active, verified, on_exchange, in_country))
 
 
 def warn_homonym_tie(
     requested_ticker: str, chosen_isin: str | None, other_isin: str | None
 ) -> None:
-    """Warn when neither a verified Yahoo symbol nor the ISIN country separates two companies."""
+    """Warn when nothing in :func:`homonym_ranks` separates two companies."""
     logger.warning(
         "Ambiguous ticker %s matches multiple instruments (%s, %s); choosing %s",
         requested_ticker.strip().upper(),

@@ -59,6 +59,11 @@ DEEP_SECTION_KEYS = {
 }
 
 
+def _upper(value: str | None) -> str | None:
+    """A parameter without its spaces, in upper case; ``None`` when it is blank."""
+    return (value or "").strip().upper() or None
+
+
 def _text(record: Mapping[str, object] | None, key: str) -> str | None:
     """A text field of a record read from the database, or None when it is blank."""
     value = (record or {}).get(key)
@@ -155,7 +160,14 @@ class GetFundamentals:
         if provider:
             provider_params = [p.strip() for p in provider.split(",") if p.strip()]
 
-        isin = isin.strip().upper() or None if isin else None
+        # One spelling of each parameter for the lookups, the providers, the rendering
+        # and the cache key: a key normalized alone served the answer of one spelling
+        # to another. A blank parameter is a parameter that was not given.
+        ticker = _upper(ticker)
+        isin = _upper(isin)
+        exchange = _upper(exchange)
+        currency = _upper(currency)
+        fmt = fmt.strip().lower() or "eodhd"
 
         if not ticker:
             if not isin:
@@ -215,12 +227,8 @@ class GetFundamentals:
         # of it: without the ISIN, homonymous catalogue tickers collided and an
         # explicit ISIN could be served an entry cached for another instrument.
         providers_key = ",".join(sorted(name.lower() for name in provider_params)) or "all"
-        ticker_key = ticker.strip().upper()
-        exchange_key = exchange.strip().upper() if exchange and exchange.strip() else None
-        currency_key = currency.strip().upper() if currency and currency.strip() else None
-        fmt_key = fmt.strip().lower() if fmt else "eodhd"
         cache_key = (
-            f"fundamental:{isin or '-'}:{ticker_key}:{exchange_key}:{currency_key}:{fmt_key}:{providers_key}"
+            f"fundamental:{isin or '-'}:{ticker}:{exchange}:{currency}:{fmt}:{providers_key}"
         )
         if not nocache and redis_client:
             cached = await redis_client.get(cache_key)

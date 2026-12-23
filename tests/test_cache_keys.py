@@ -162,6 +162,55 @@ async def test_fundamentals_isin_only_does_not_collide_with_homonym_of_catalogue
     assert runner.run.await_count == 2
 
 
+def _fundamentals_without_catalogue():
+    runner = SimpleNamespace(run=AsyncMock(return_value=({"A": {"eps": 1}}, {})))
+    formatter = SimpleNamespace(to_eodhd=lambda _results: {"General": "formatted"})
+    return GetFundamentals(redis=AsyncStore(), provider_runner=runner, formatter=formatter), runner
+
+
+@pytest.mark.asyncio
+async def test_fundamentals_format_is_rendered_as_it_is_keyed():
+    use_case, runner = _fundamentals_without_catalogue()
+
+    upper = await use_case.execute(ticker="AAPL", fmt="EODHD")
+    lower = await use_case.execute(ticker="AAPL", fmt="eodhd")
+    raw = await use_case.execute(ticker="AAPL", fmt="raw")
+
+    assert upper.data == lower.data == {"General": "formatted"}
+    assert lower.cache_hit is True
+    assert raw.cache_hit is False and raw.data["A"] == {"eps": 1}
+    assert runner.run.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_fundamentals_providers_receive_the_ticker_of_the_key():
+    use_case, runner = _fundamentals_without_catalogue()
+
+    await use_case.execute(ticker=" air.pa ")
+    again = await use_case.execute(ticker="AIR.PA")
+
+    assert again.cache_hit is True
+    assert runner.run.await_args.kwargs["ticker"] == "AIR.PA"
+
+
+@pytest.mark.asyncio
+async def test_fundamentals_blank_exchange_and_currency_are_parameters_not_given():
+    """The repository filters on ``""`` (listings without exchange): it must receive ``None``."""
+    use_case, _ = _fundamentals_without_catalogue()
+    use_case.database = SimpleNamespace(
+        get_asset_details=MagicMock(return_value=None),
+        get_asset_context=MagicMock(return_value=None),
+    )
+
+    await use_case.execute(ticker="FOO", exchange="", currency=" ")
+    again = await use_case.execute(ticker="FOO")
+
+    assert again.cache_hit is True
+    for lookup in (use_case.database.get_asset_details, use_case.database.get_asset_context):
+        assert lookup.call_args.kwargs["exchange"] is None
+        assert lookup.call_args.kwargs["currency"] is None
+
+
 # ── /fundamental/deep ────────────────────────────────────────────────────────
 
 AAPL = {"asset_id": 42, "ticker": "AAPL", "isin": "US0378331005", "name": "Apple"}

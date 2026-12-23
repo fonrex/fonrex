@@ -23,10 +23,9 @@ from sqlalchemy.orm import Session
 from database.ticker_suffix import (
     Place,
     homonym_order,
+    homonym_ranks,
     listing_named,
-    place_country_rank,
     ticker_lookups,
-    verified_symbol_rank,
     warn_homonym_tie,
 )
 from models import Asset, AssetListing, PriceEOD
@@ -171,15 +170,12 @@ def latest_daily_close_of_asset(asset_id: int) -> Select:
 def _listing_on_place(
     requested_ticker: str, symbol: str, place: Place, choice: ListingChoice
 ) -> Select:
-    v_rank = verified_symbol_rank(requested_ticker)
-    c_rank = place_country_rank(place)
     statement = choice.narrow(
         select(
             AssetListing.asset_id,
             AssetListing.id,
             Asset.isin,
-            v_rank,
-            c_rank,
+            *homonym_ranks(requested_ticker, place),
         )
         .join(Asset, Asset.id == AssetListing.asset_id)
         .where(listing_named(symbol, place))
@@ -209,7 +205,7 @@ def _series_from_result(ticker: str, result: Any, *, on_place: bool) -> PriceSer
     if (
         len(rows) > 1
         and rows[0][0] != rows[1][0]
-        and (rows[0][3], rows[0][4]) == (rows[1][3], rows[1][4])
+        and tuple(rows[0][3:]) == tuple(rows[1][3:])
     ):
         warn_homonym_tie(ticker, rows[0][2], rows[1][2])
     return PriceSeries(asset_id=rows[0][0], listing_id=rows[0][1])

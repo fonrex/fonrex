@@ -15,10 +15,10 @@ from concurrency import run_sync
 from database.price_series import latest_daily_close_of_asset
 from database.ticker_suffix import (
     homonym_order,
+    homonym_ranks,
     listing_named,
     place_country_rank,
     ticker_lookups,
-    verified_symbol_rank,
     warn_homonym_tie,
 )
 from factors.cost_of_equity import FactorCostOfEquity, factor_cost_of_equity
@@ -219,10 +219,8 @@ class DCFService:
         for lookup in ticker_lookups(ticker):
             sym = lookup.symbol
             if lookup.place is not None:
-                v_rank = verified_symbol_rank(ticker)
-                c_rank = place_country_rank(lookup.place)
                 stmt_place = (
-                    select(Asset, v_rank, c_rank)
+                    select(Asset, *homonym_ranks(ticker, lookup.place))
                     .join(AssetListing, AssetListing.asset_id == Asset.id)
                     .where(listing_named(sym, lookup.place))
                     .where(AssetListing.is_active.is_(True))
@@ -236,7 +234,7 @@ class DCFService:
                     if (
                         len(rows) > 1
                         and rows[0][0].id != rows[1][0].id
-                        and (rows[0][1], rows[0][2]) == (rows[1][1], rows[1][2])
+                        and tuple(rows[0][1:]) == tuple(rows[1][1:])
                     ):
                         warn_homonym_tie(ticker, rows[0][0].isin, rows[1][0].isin)
                     return rows[0][0]

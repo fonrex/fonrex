@@ -31,10 +31,10 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database.ticker_suffix import (
     homonym_order,
+    homonym_ranks,
     listing_named,
     place_country_rank,
     ticker_lookups,
-    verified_symbol_rank,
     warn_homonym_tie,
 )
 from financials.providers.base import clear_refusal_status, last_refusal_status
@@ -631,10 +631,8 @@ class NewsService:
                 for lookup in ticker_lookups(ticker):
                     if lookup.place is not None:
                         # AIR.PA: the bare AIR only when that listing carries AIR in Paris.
-                        v_rank = verified_symbol_rank(ticker)
-                        c_rank = place_country_rank(lookup.place)
                         stmt_place = (
-                            select(Asset, v_rank, c_rank)
+                            select(Asset, *homonym_ranks(ticker, lookup.place))
                             .join(AssetListing, AssetListing.asset_id == Asset.id)
                             .where(listing_named(lookup.symbol, lookup.place))
                             .where(AssetListing.is_active == True)  # noqa: E712
@@ -650,7 +648,7 @@ class NewsService:
                             if (
                                 len(rows) > 1
                                 and rows[0][0].id != rows[1][0].id
-                                and (rows[0][1], rows[0][2]) == (rows[1][1], rows[1][2])
+                                and tuple(rows[0][1:]) == tuple(rows[1][1:])
                             ):
                                 warn_homonym_tie(ticker, rows[0][0].isin, rows[1][0].isin)
                             return rows[0][0]
@@ -701,14 +699,13 @@ class NewsService:
                 for lookup in ticker_lookups(ticker):
                     stmt = (
                         select(AssetListing)
+                        .join(Asset, Asset.id == AssetListing.asset_id)
                         .where(AssetListing.asset_id == asset.id)
                         .where(AssetListing.is_active == True)  # noqa: E712
                     )
                     if lookup.place is not None:
                         stmt = stmt.where(listing_named(lookup.symbol, lookup.place)).order_by(
-                            verified_symbol_rank(ticker),
-                            AssetListing.is_primary.desc(),
-                            AssetListing.id.asc(),
+                            *homonym_order(ticker, lookup.place)
                         )
                     else:
                         stmt = stmt.where(AssetListing.ticker == lookup.symbol).order_by(

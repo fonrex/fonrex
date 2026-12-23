@@ -162,14 +162,12 @@ def latest_daily_close_of_asset(asset_id: int) -> Select:
 def _statements(ticker: str, choice: ListingChoice) -> list[Select]:
     statements = []
     for lookup in ticker_lookups(ticker):
-        for statement in (
-            _listing_by_ticker(lookup.symbol, choice),
-            _listing_of_asset_ticker(lookup.symbol, choice),
-        ):
-            if lookup.place is not None:
-                # AIR.PA is Airbus in Paris: the bare AIR of another exchange is not it.
-                statement = statement.where(listing_on(lookup.place))
-            statements.append(statement)
+        if lookup.place is not None:
+            # AIR.PA is Airbus in Paris: the listing itself must carry AIR on that place.
+            statements.append(_listing_by_ticker(lookup.symbol, choice).where(listing_on(lookup.place)))
+        else:
+            statements.append(_listing_by_ticker(lookup.symbol, choice))
+            statements.append(_listing_of_asset_ticker(lookup.symbol, choice))
     return statements
 
 

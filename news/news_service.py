@@ -29,7 +29,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from database.ticker_suffix import listing_on, ticker_lookups
+from database.ticker_suffix import listing_named, listing_on, ticker_lookups
 from financials.providers.base import clear_refusal_status, last_refusal_status
 from models import Asset, AssetListing, AssetMapping, NewsArticle
 from news.providers.boursorama_news import BoursoramaNewsProvider
@@ -646,7 +646,9 @@ class NewsService:
                         .limit(1)
                     )
                     if lookup.place is not None:
-                        stmt2 = stmt2.where(Asset.listings.any(listing_on(lookup.place)))
+                        stmt2 = stmt2.where(
+                            Asset.listings.any(listing_named(lookup.symbol, lookup.place))
+                        )
                     result2 = await db.execute(stmt2)
                     asset = result2.scalars().first()
                     if asset:

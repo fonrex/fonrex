@@ -207,3 +207,212 @@ class TestNews:
         asset = Asset(id=99, ticker="ZZZ", exchange="NYQ")
         service = NewsService(db_session=database)
         assert await self._exchange_of(service, asset, "ZZZ") == "NYQ"
+
+
+MOELIS = 10
+LVMH = 20
+DOLLAR_GENERAL = 30
+VINCI = 31
+KERNEL = 40
+KERING = 41
+SUNCOR = 50
+SCHNEIDER = 51
+
+
+def _sibling_catalogue(*, include_lvmh=True):
+    """Moelis (``MC`` USD primary, ``17M`` EUR) and optionally LVMH (instrument ``MOH``, listing ``MC`` EUR)."""
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+    session.add_all(
+        [
+            Asset(
+                id=MOELIS,
+                ticker="MC",
+                name="Moelis & Co",
+                isin="US60786M1053",
+                quote_type="STOCK",
+                is_active=True,
+            ),
+            AssetListing(
+                id=15946,
+                asset_id=MOELIS,
+                ticker="MC",
+                exchange="",
+                currency="USD",
+                source="csv_import",
+                is_primary=True,
+                is_active=True,
+            ),
+            AssetListing(
+                id=22991,
+                asset_id=MOELIS,
+                ticker="17M",
+                exchange="",
+                currency="EUR",
+                source="csv_import",
+                is_primary=False,
+                is_active=True,
+            ),
+            FundamentalsHighlights(asset_id=MOELIS),
+        ]
+    )
+    if include_lvmh:
+        session.add_all(
+            [
+                Asset(
+                    id=LVMH,
+                    ticker="MOH",
+                    name="LVMH",
+                    isin="FR0000121014",
+                    quote_type="STOCK",
+                    is_active=True,
+                ),
+                AssetListing(
+                    id=19549,
+                    asset_id=LVMH,
+                    ticker="MC",
+                    exchange="",
+                    currency="EUR",
+                    source="csv_import",
+                    is_primary=False,
+                    is_active=True,
+                ),
+                FundamentalsHighlights(asset_id=LVMH),
+            ]
+        )
+    session.commit()
+    session.close()
+    return engine, Session
+
+
+class TestSameListingRule:
+    """The ticker and the place must match on the same listing, never across siblings."""
+
+    async def _news_asset(self, Session, ticker):
+        session = Session()
+        database = MagicMock()
+        database.execute = AsyncMock(side_effect=session.execute)
+        asset = await NewsService(db_session=database)._resolve_asset(ticker)
+        return asset.id if asset else None
+
+    async def test_mc_pa_resolves_to_lvmh_in_every_resolver(self):
+        engine, Session = _sibling_catalogue(include_lvmh=True)
+        repository = AssetRepository(engine, Session)
+
+        context = repository.get_asset_context(ticker="MC.PA")
+        assert context is not None
+        assert context["details"]["asset_id"] == LVMH
+        assert context["details"]["isin"] == "FR0000121014"
+        assert _resolve(Session, "MC.PA") == LVMH
+        dcf_asset = DCFService(MagicMock())._find_asset_by_ticker(Session(), "MC.PA")
+        assert dcf_asset is not None and dcf_asset.id == LVMH
+        assert await self._news_asset(Session, "MC.PA") == LVMH
+
+    async def test_without_lvmh_mc_pa_resolves_to_nothing_in_every_resolver(self):
+        engine, Session = _sibling_catalogue(include_lvmh=False)
+        repository = AssetRepository(engine, Session)
+
+        assert repository.find_listings(ticker="MC.PA") == []
+        assert repository.get_asset_context(ticker="MC.PA") is None
+        assert _resolve(Session, "MC.PA") is None
+        assert DCFService(MagicMock())._find_asset_by_ticker(Session(), "MC.PA") is None
+        assert await self._news_asset(Session, "MC.PA") is None
+
+    def test_currency_selects_the_listing_carrying_the_ticker_while_bare_ticker_keeps_moelis(self):
+        engine, Session = _sibling_catalogue(include_lvmh=True)
+        repository = AssetRepository(engine, Session)
+
+        eur = repository.get_asset_context(ticker="MC", currency="EUR")
+        assert eur is not None and eur["details"]["asset_id"] == LVMH
+        bare = repository.get_asset_context(ticker="MC")
+        assert bare is not None and bare["details"]["asset_id"] == MOELIS
+
+    def test_find_listings_for_bare_ticker_still_includes_sibling_listings_of_the_instrument(self):
+        engine, Session = _sibling_catalogue(include_lvmh=True)
+        repository = AssetRepository(engine, Session)
+
+        listings = repository.find_listings(ticker="MC")
+        assert [(item.asset_id, item.ticker) for item in listings] == [
+            (MOELIS, "MC"),
+            (LVMH, "MC"),
+            (MOELIS, "17M"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("ticker", "us_id", "us_isin", "sibling_ticker", "fr_id", "fr_isin", "fr_instrument_ticker"),
+        [
+            ("DG.PA", DOLLAR_GENERAL, "US2566771059", "7DG", VINCI, "FR0000125486", "DG"),
+            ("KER.PA", KERNEL, "LU0327357389", "0KE", KERING, "FR0000121485", "PPX"),
+            ("SU.PA", SUNCOR, "CA8672241079", "SM3", SCHNEIDER, "FR0000121972", "SBGSY"),
+        ],
+    )
+    async def test_cac_stocks_are_not_beaten_by_alphabetically_earlier_eur_siblings(
+        self,
+        ticker,
+        us_id,
+        us_isin,
+        sibling_ticker,
+        fr_id,
+        fr_isin,
+        fr_instrument_ticker,
+    ):
+        bare = ticker.split(".")[0]
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+        session = Session()
+        session.add_all(
+            [
+                Asset(id=us_id, ticker=bare, isin=us_isin, quote_type="STOCK", is_active=True),
+                AssetListing(
+                    id=100,
+                    asset_id=us_id,
+                    ticker=bare,
+                    exchange="",
+                    currency="USD",
+                    is_primary=True,
+                    is_active=True,
+                ),
+                AssetListing(
+                    id=101,
+                    asset_id=us_id,
+                    ticker=sibling_ticker,
+                    exchange="",
+                    currency="EUR",
+                    is_primary=False,
+                    is_active=True,
+                ),
+                Asset(
+                    id=fr_id,
+                    ticker=fr_instrument_ticker,
+                    isin=fr_isin,
+                    quote_type="STOCK",
+                    is_active=True,
+                ),
+                AssetListing(
+                    id=200,
+                    asset_id=fr_id,
+                    ticker=bare,
+                    exchange="",
+                    currency="EUR",
+                    is_primary=False,
+                    is_active=True,
+                ),
+            ]
+        )
+        session.commit()
+        session.close()
+
+        repository = AssetRepository(engine, Session)
+        context = repository.get_asset_context(ticker=ticker)
+        assert context is not None and context["details"]["isin"] == fr_isin
+        assert _resolve(Session, ticker) == fr_id
+        dcf_asset = DCFService(MagicMock())._find_asset_by_ticker(Session(), ticker)
+        assert dcf_asset is not None and dcf_asset.id == fr_id
+        assert await self._news_asset(Session, ticker) == fr_id

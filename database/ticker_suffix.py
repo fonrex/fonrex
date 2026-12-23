@@ -2,16 +2,19 @@
 
 A ticker such as ``AIR.PA`` is looked up as it is, then without its suffix when
 the catalogue stores the bare symbol (``AIR``) on its listing. The bare symbol
-alone is not an identity: ``AIR`` is also AAR Corp in New York. A listing found
-by the bare symbol is therefore taken only when it is on the place the suffix
-names:
+alone is not an identity: ``AIR`` is also AAR Corp in New York, and ``MC`` is
+Moelis in New York (listed as ``17M`` in EUR) and LVMH in Paris. The ticker and
+the place are therefore checked on the **same** listing: a listing found by the
+bare symbol is taken only when that listing itself carries the symbol and is on
+the place the suffix names:
 
 * its exchange is one of the codes of that place (MIC ``XPAR``, Google ``EPA``,
   Yahoo ``PAR``, the suffix ``PA``...);
 * or its exchange is empty or unknown and it is quoted in a currency of that
   place (EUR for Paris).
 
-A listing on another known exchange, or in another currency, is never taken. A
+Another listing of an instrument whose own ticker is that symbol, a listing on
+another known exchange, or a listing in another currency is never taken. A
 suffix that names no known place (``BRK.B`` is a share class) gives no lookup
 without suffix.
 """
@@ -100,3 +103,8 @@ def listing_on(place: Place) -> ColumnElement[bool]:
             func.upper(AssetListing.currency).in_(sorted(place.currencies)),
         ),
     )
+
+
+def listing_named(symbol: str, place: Place) -> ColumnElement[bool]:
+    """SQL condition: the listing itself carries ``symbol`` on ``place``."""
+    return and_(AssetListing.ticker == symbol, listing_on(place))

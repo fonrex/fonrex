@@ -22,6 +22,11 @@ one address, and answers 429 beyond: the provider asks once, without retrying,
 and the caller keeps the rates it has. The rates are kept as ratios (``2.63``
 becomes ``0.0263``); a row that is not a monthly rate of the measure asked, in
 percent, is refused, never ignored, so that a change of the dataflow is seen.
+
+One value beyond ``_LARGEST_PERCENT`` is another matter: the history from 1990 holds
+one (``104.31``, seen on 2026-12-23), and refusing the answer for it left every other
+country without any rate. Such a month is left out, with a warning naming it; an
+answer where most values are beyond is not in percent, and is refused.
 """
 
 from __future__ import annotations
@@ -51,9 +56,10 @@ SOURCE = (
 
 # The columns read; the others (TIME_HORIZ, DECIMALS, BASE_PER...) are not used.
 _COLUMNS = ("REF_AREA", "FREQ", "MEASURE", "UNIT_MEASURE", "TIME_PERIOD", "OBS_VALUE")
-# A rate is a percent of a few units, a few tens at most; beyond this the answer is not read.
+# A rate is a percent of a few units, a few tens at most; a month beyond this is left out.
 _LARGEST_PERCENT = Decimal(100)
 _HUNDRED = Decimal(100)
+_NAMED = 5  # months left out named in a message
 
 
 class OECDError(ValueError):
@@ -102,9 +108,25 @@ def _rate(cell: str, line: int) -> Decimal | None:
         percent = Decimal(text)
     except InvalidOperation as error:
         raise OECDError(f"line {line}: {text!r} is not a rate") from error
-    if not percent.is_finite() or abs(percent) > _LARGEST_PERCENT:
+    if not percent.is_finite():
         raise OECDError(f"line {line}: {text!r} is not a rate in percent")
     return percent / _HUNDRED
+
+
+def _check_left_out(left_out: list[str], kept: int, measure: str) -> None:
+    """Say which months are left out; refuse an answer where they are not the exception."""
+    if not left_out:
+        return
+    named = ", ".join(left_out[:_NAMED]) + (", ..." if len(left_out) > _NAMED else "")
+    if len(left_out) >= kept:
+        raise OECDError(f"{len(left_out)} values are not rates in percent: {named}")
+    logger.warning(
+        "OECD %s: %d month(s) beyond %s %% left out: %s",
+        _MEASURES[measure],
+        len(left_out),
+        _LARGEST_PERCENT,
+        named,
+    )
 
 
 def parse_rates_csv(text: str, measure: str) -> list[ShortRate]:
@@ -117,6 +139,7 @@ def parse_rates_csv(text: str, measure: str) -> list[ShortRate]:
         raise OECDError(f"the answer has no column {', '.join(missing)}: {header[:4]}")
     at = {column: header.index(column) for column in header}
     rates: dict[tuple[str, date], ShortRate] = {}
+    left_out: list[str] = []
     for line, row in enumerate(rows[1:], start=2):
         if not row:
             continue
@@ -134,10 +157,14 @@ def parse_rates_csv(text: str, measure: str) -> list[ShortRate]:
         value = _rate(row[at["OBS_VALUE"]], line)
         if value is None:
             continue
+        if abs(value) * _HUNDRED > _LARGEST_PERCENT:
+            left_out.append(f"{area} {period:%Y-%m} ({row[at['OBS_VALUE']].strip()})")
+            continue
         if (area, period) in rates:
             raise OECDError(f"line {line}: {area} {period:%Y-%m} is given twice")
         status = (row[at["OBS_STATUS"]].strip() or None) if "OBS_STATUS" in at else None
         rates[(area, period)] = ShortRate(area, period, value, status)
+    _check_left_out(left_out, len(rates), measure)
     return [rates[key] for key in sorted(rates)]
 
 

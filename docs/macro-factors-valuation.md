@@ -76,7 +76,7 @@ None of the scores applies to a bank or an insurer (Yahoo's sector "Financial Se
 
 **FinanceToolkit.** The figures match those of FinanceToolkit on fixed statements within 1e-12 (`tests/test_ratios_reference.py`). Deliberate differences: the share price of the fiscal year end (FinanceToolkit: of the calendar year end), the dividend yield from the cash flow statement (no dividend per share is stored), the net debt net of the short-term investments, the share criterion of Piotroski, and Ohlson's size in US dollars and deflated by the GNP price-level index.
 
-**Cache.** Each answer is kept 24 hours in Redis under a key holding every parameter, and dropped by an ingestion of the ticker (not by a reading of the SEC or of the ESEF); it is not dropped by an enrichment either, so new estimates may take a day to show; an answer whose market figures lack an exchange rate, or whose Ohlson score lacks the price-level index, is not kept; `force_refresh=true` measures again.
+**Cache.** Each answer is kept 24 hours in Redis under a key holding every parameter (5 minutes while it lacks a line of a source, `line_not_published` or `no_shares`: the enrichment that stores the line may be running), and dropped by an ingestion of the ticker (not by a reading of the SEC or of the ESEF); it is not dropped by an enrichment either, so new estimates may take a day to show; an answer whose market figures lack an exchange rate, or whose Ohlson score lacks the price-level index, is not kept; `force_refresh=true` measures again.
 
 ## Financial Valuation and DCF Models
 

@@ -361,7 +361,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `routers/sec.py` | HTTP routes of the annual statements filed with the SEC: statements, check against Yahoo, refresh; the instrument of the ticker, then its verified CIK. |
 | `routers/esef.py` | HTTP routes of the ESEF filings of European listed companies: statements, check against Yahoo, filings, refresh; the instrument of the ticker, then its verified LEI. |
 | `routers/risk.py` | HTTP route of the risk of a listing, its answer kept 6 hours in Redis under a key holding every parameter. |
-| `routers/ratios.py` | HTTP route of the ratios of a listing by fiscal year, its answer kept 24 hours in Redis under a key holding every parameter, not kept without an exchange rate. |
+| `routers/ratios.py` | HTTP route of the ratios of a listing by fiscal year, its answer kept 24 hours in Redis under a key holding every parameter, 5 minutes while a line of a source is lacking, not kept without an exchange rate. |
 | `routers/scores.py` | HTTP route of the quality and distress scores of a listing by fiscal year, cached as the ratios; an answer whose Ohlson score lacks the price-level index is not kept. |
 | `routers/statements.py` | HTTP route of the statement lines the ratios and scores read, by fiscal year, each with its source, concept and whether it is derived; not cached (an enrichment would leave a cached answer behind). |
 | `routers/factors.py` | HTTP routes of the factor returns: the datasets, the series of one dataset, the refresh of the files. |
@@ -522,8 +522,8 @@ What is cached, and for how long:
 | `GET /news/{ticker}` | `news:{ticker}:{limit}:{language}` | 1 800 s (30 min) | `NEWS_CACHE_TTL` |
 | `GET /dcf/*` | `dcf:{TICKER}:…` | 21 600 s (6 h) | `DCF_CACHE_TTL` |
 | `GET /risk/{ticker}` | `risk:{TICKER}:{years}y:{confidence}:{currency}:{exchange}:{isin}` | 21 600 s (6 h) | `RISK_CACHE_TTL` |
-| `GET /ratios/{ticker}` | `ratios:{TICKER}:{years}y:{currency}:{exchange}:{isin}` | 86 400 s (24 h) | `RATIOS_CACHE_TTL` |
-| `GET /scores/{ticker}` | `scores:{TICKER}:{years}y:{currency}:{exchange}:{isin}` | 86 400 s (24 h) | `RATIOS_CACHE_TTL` |
+| `GET /ratios/{ticker}` | `ratios:{TICKER}:{years}y:{currency}:{exchange}:{isin}` | 86 400 s (24 h), 300 s while a line of a source is lacking | `RATIOS_CACHE_TTL`, `INCOMPLETE_CACHE_TTL` |
+| `GET /scores/{ticker}` | `scores:{TICKER}:{years}y:{currency}:{exchange}:{isin}` | 86 400 s (24 h), 300 s while a line of a source is lacking | `RATIOS_CACHE_TTL`, `INCOMPLETE_CACHE_TTL` |
 | FRED series | `macro:fred:{series}` | 21 600 s (6 h) | `MACRO_RATES_CACHE_TTL` |
 | Last realtime quote | `quote:{ticker}` | 60 s | `REALTIME_QUOTE_TTL` |
 | Provider health summary | `provider:health:summary` | 3 600 s (1 h) | `monitoring/canary_monitor.py` |

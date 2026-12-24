@@ -278,12 +278,14 @@ class TestService:
 class AsyncStore:
     def __init__(self):
         self.entries: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
 
     async def get(self, key):
         return self.entries.get(key)
 
     async def setex(self, key, ttl, value):
         self.entries[key] = value
+        self.ttls[key] = ttl
 
 
 @pytest.fixture
@@ -511,6 +513,45 @@ class TestScoresRoute:
     def test_without_service(self, client):
         app.state.ratios_service = None
         assert client.get("/scores/XYZ").status_code == 503
+
+
+def without(*names: str) -> list[StatementYear]:
+    """The fiscal years of the filing alone, before Yahoo's lines are stored."""
+    years = filing_years()
+    for year in years:
+        for name in names:
+            year.figures.pop(name, None)
+    return merge_years(years, SEC, [])
+
+
+class TestAnswerMeasuredBeforeTheEnrichment:
+    """/scores asked with /fundamental/deep: the lines only Yahoo gives are not stored yet
+    (Airbus on 2026-12-23), and the Beneish score stayed null for a day."""
+
+    LINES = ("sga_expense", "long_term_debt")
+
+    def test_scores_lacking_a_line_are_kept_minutes_only(self, client):
+        app.state.ratios_service = RatiosService(
+            FakeStatements(without(*self.LINES)), FakePrices(), FakeLevels()
+        )
+        beneish = client.get("/scores/XYZ?years=1").json()["years"][0]["beneish"]
+
+        assert beneish["value"] is None
+        assert beneish["components"]["sgai"]["missing"] == ["sga_expense"]
+        assert beneish["components"]["lvgi"]["missing"] == ["long_term_debt"]
+        assert app.state.redis_client.ttls == {"scores:XYZ:1y:::": 300}
+
+    def test_complete_scores_are_kept_a_day(self, client):
+        app.state.ratios_service = RatiosService(FakeStatements(), FakePrices(), FakeLevels())
+        latest = client.get("/scores/XYZ?years=1").json()["years"][0]
+
+        assert latest["beneish"]["value"] is not None
+        assert app.state.redis_client.ttls == {"scores:XYZ:1y:::": 86400}
+
+    def test_ratios_lacking_a_line_are_kept_minutes_only(self, client):
+        app.state.ratios_service = service(FakeStatements(without(*self.LINES)))
+        client.get("/ratios/XYZ?years=1")
+        assert app.state.redis_client.ttls == {"ratios:XYZ:1y:::": 300}
 
 
 class TestOpenBB:

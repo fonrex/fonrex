@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Optional
 
@@ -26,6 +26,10 @@ router = APIRouter(prefix="/ratios", tags=["Ratios and scores"])
 
 # Statements change a few times a year and the price of a past year end never: a day.
 RATIOS_CACHE_TTL = 24 * 3600
+# An answer lacking a line of a source is kept five minutes: the enrichment that stores the
+# line may be running (both are asked together), and a day would hide it.
+INCOMPLETE_CACHE_TTL = 5 * 60
+_LACKING = frozenset({Reason.LINE_NOT_PUBLISHED, Reason.NO_SHARES})
 
 YearsParameter = Query(DEFAULT_YEARS, ge=1, le=10, description="Fiscal years given")
 CurrencyParameter = Query(None, description="Currency of the listing to read")
@@ -66,6 +70,13 @@ def worth_caching(markets: list[MarketInputs]) -> bool:
     """An answer without exchange rate is not kept: the ECB rates may not be loaded yet,
     and the cached answer would hide the valuation for a day."""
     return all(market.blocking_reason is not Reason.NO_FX_RATE for market in markets)
+
+
+def cache_ttl(measures: Iterable[Measure]) -> int:
+    """How long an answer is kept: a day, or minutes while a line of a source is lacking."""
+    if any(measure.reason in _LACKING for measure in measures):
+        return INCOMPLETE_CACHE_TTL
+    return RATIOS_CACHE_TTL
 
 
 def _float(value: Optional[Decimal]) -> Optional[float]:
@@ -182,5 +193,11 @@ async def get_ratios_of_listing(
         if estimated.eps_market.fx_rate is None and estimated.dated.estimate.eps_currency:
             markets.append(estimated.eps_market)
     if cache is not None and worth_caching(markets):
-        await cache.setex(key, RATIOS_CACHE_TTL, response.model_dump_json())
+        measures = (
+            measure
+            for item in result.years
+            for family in item.families.values()
+            for measure in family.values()
+        )
+        await cache.setex(key, cache_ttl(measures), response.model_dump_json())
     return response

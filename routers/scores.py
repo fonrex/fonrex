@@ -107,11 +107,11 @@ async def get_scores_of_listing(
         raise HTTPException(status_code=error.status, detail=str(error)) from error
     response = response_of(result, years)
     if cache is not None and worth_caching(result):
-        measures = (
+        latest = (
             measure
-            for item in result.years
+            for item in result.years[:1]
             for score in item.scores.values()
             for measure in score.components.values()
         )
-        await cache.setex(key, cache_ttl(measures), response.model_dump_json())
+        await cache.setex(key, cache_ttl(latest), response.model_dump_json())
     return response

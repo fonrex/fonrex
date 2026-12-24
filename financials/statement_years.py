@@ -106,6 +106,8 @@ LINES: tuple[str, ...] = (
     "stock_repurchases",
     "depreciation_amortization",
 )
+#: The lines only a filing gives: ``financial_statements`` (Yahoo) has no column for them.
+FILING_ONLY_LINES = frozenset({"dividend_per_share", "minority_interest"})
 #: Payments and expenses given as positive amounts, whatever the sign of the source.
 POSITIVE_LINES = frozenset(
     {

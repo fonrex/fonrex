@@ -7,20 +7,29 @@ replaced by fakes of the reader and of the prices.
 """
 
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from financials.statement_years import SEC, YAHOO, StatementYear, merge_years
+from financials.statement_years import (
+    FILING_ONLY_LINES,
+    LINES,
+    SEC,
+    YAHOO,
+    StatementYear,
+    merge_years,
+)
 from financials.statement_years_reader import StoredStatements
 from financials.xbrl_mapping import Figure, FiscalYear
 from main import app
-from ratios.inputs import ConceptChange, Line
+from models import FinancialStatement
+from ratios.estimates import Estimate
+from ratios.inputs import ConceptChange, Line, MarketInputs
 from ratios.market import market_inputs
-from valuation.fiscal_year_prices import Listing
+from valuation.fiscal_year_prices import LastClose, Listing
 from valuation.ratios_service import RatiosError, RatiosService
 
 FIXTURE = Path(__file__).parent / "fixtures" / "ratios" / "statements.json"
@@ -515,43 +524,122 @@ class TestScoresRoute:
         assert client.get("/scores/XYZ").status_code == 503
 
 
-def without(*names: str) -> list[StatementYear]:
-    """The fiscal years of the filing alone, before Yahoo's lines are stored."""
-    years = filing_years()
-    for year in years:
-        for name in names:
-            year.figures.pop(name, None)
-    return merge_years(years, SEC, [])
+def stored(*, lacking=(), oldest_lacking=(), years=3) -> FakeStatements:
+    """Fiscal years carrying every line of the ratios, less ``lacking`` in each of them and
+    ``oldest_lacking`` in the oldest."""
+    filings = filing_years()[:years]
+    for filing in filings:
+        for name in ("eps_diluted", "dividend_per_share"):
+            filing.figures[name] = Figure(Decimal("2"), "us-gaap", name, "USD", "x", "10-K", LAST)
+        for name in lacking:
+            del filing.figures[name]
+    for name in oldest_lacking:
+        del filings[-1].figures[name]
+    return FakeStatements(merge_years(filings, SEC, []))
 
 
-class TestAnswerMeasuredBeforeTheEnrichment:
-    """/scores asked with /fundamental/deep: the lines only Yahoo gives are not stored yet
+class FakeEstimates:
+    """One estimated year, as Yahoo gives it."""
+
+    async def read(self, asset_id):
+        return [
+            Estimate(
+                "0y",
+                date(2026, 12, 31),
+                datetime(2026, 10, 11, tzinfo=timezone.utc),
+                eps=Decimal("6"),
+                eps_growth=Decimal("0.05"),
+                eps_currency="USD",
+                eps_analysts=9,
+                revenue=Decimal("95000"),
+                revenue_currency="USD",
+                revenue_analysts=9,
+            )
+        ]
+
+
+class PricesWithLastClose(FakePrices):
+    async def last_close(self, listing):
+        return LastClose(price=Decimal("150"), day=date(2026, 10, 9), currency="USD")
+
+    async def last_split(self, listing_id, since):
+        return None
+
+    async def rate(self, base, quote, day):
+        return Decimal(1)
+
+
+class TestHowLongAnAnswerIsKept:
+    """/scores asked with /fundamental/deep: the lines only Yahoo gives were not stored yet
     (Airbus on 2026-12-23), and the Beneish score stayed null for a day."""
 
-    LINES = ("sga_expense", "long_term_debt")
+    DAY, MINUTES = 86400, 300
 
-    def test_scores_lacking_a_line_are_kept_minutes_only(self, client):
+    def ttl(self, client, path, statements, *, prices=None, estimates=True) -> int:
+        app.state.redis_client = AsyncStore()
         app.state.ratios_service = RatiosService(
-            FakeStatements(without(*self.LINES)), FakePrices(), FakeLevels()
+            statements,
+            prices or PricesWithLastClose(),
+            FakeLevels(rows=[*FakeLevels.ROWS, (date(2022, 1, 1), Decimal("118"))]),
+            estimates=FakeEstimates() if estimates else None,
         )
-        beneish = client.get("/scores/XYZ?years=1").json()["years"][0]["beneish"]
+        assert client.get(path).status_code == 200
+        (ttl,) = app.state.redis_client.ttls.values()
+        return ttl
 
+    def test_scores_lacking_a_line_of_yahoo(self, client):
+        lacking = stored(lacking=("sga_expense", "long_term_debt"))
+        assert self.ttl(client, "/scores/XYZ?years=1", lacking) == self.MINUTES
+        beneish = client.get("/scores/XYZ?years=1").json()["years"][0]["beneish"]
         assert beneish["value"] is None
         assert beneish["components"]["sgai"]["missing"] == ["sga_expense"]
         assert beneish["components"]["lvgi"]["missing"] == ["long_term_debt"]
-        assert app.state.redis_client.ttls == {"scores:XYZ:1y:::": 300}
 
-    def test_complete_scores_are_kept_a_day(self, client):
-        app.state.ratios_service = RatiosService(FakeStatements(), FakePrices(), FakeLevels())
-        latest = client.get("/scores/XYZ?years=1").json()["years"][0]
+    @pytest.mark.parametrize("path", ["/scores/XYZ?years=1", "/ratios/XYZ?years=1"])
+    def test_a_complete_answer(self, client, path):
+        assert self.ttl(client, path, stored()) == self.DAY
 
-        assert latest["beneish"]["value"] is not None
-        assert app.state.redis_client.ttls == {"scores:XYZ:1y:::": 86400}
+    @pytest.mark.parametrize("line", ["inventory", "interest_expense"])
+    def test_ratios_lacking_a_line_of_yahoo(self, client, line):
+        assert self.ttl(client, "/ratios/XYZ?years=1", stored(lacking=(line,))) == self.MINUTES
 
-    def test_ratios_lacking_a_line_are_kept_minutes_only(self, client):
-        app.state.ratios_service = service(FakeStatements(without(*self.LINES)))
-        client.get("/ratios/XYZ?years=1")
-        assert app.state.redis_client.ttls == {"ratios:XYZ:1y:::": 300}
+    def test_a_line_yahoo_never_gives_is_not_waited_for(self, client):
+        lacking = stored(lacking=("dividend_per_share",))
+        assert self.ttl(client, "/ratios/XYZ?years=1", lacking) == self.DAY
+
+    @pytest.mark.parametrize("path", ["/scores/XYZ", "/ratios/XYZ"])
+    def test_an_older_year_lacking_a_line_and_the_year_before(self, client, path):
+        old = stored(oldest_lacking=("sga_expense", "inventory"))
+        assert self.ttl(client, path, old) == self.DAY
+
+    @pytest.mark.parametrize("path", ["/scores/XYZ?years=1", "/ratios/XYZ?years=1"])
+    def test_the_latest_year_without_the_years_before(self, client, path):
+        # Yahoo's older years may still come.
+        assert self.ttl(client, path, stored(years=1)) == self.MINUTES
+
+    def test_scores_of_a_first_filing_of_two_years(self, client):
+        # Piotroski needs the total assets of N-2.
+        assert self.ttl(client, "/scores/XYZ?years=1", stored(years=2)) == self.MINUTES
+
+    def test_ratios_without_estimates(self, client):
+        path = "/ratios/XYZ?years=1"
+        assert self.ttl(client, path, stored(), estimates=False) == self.MINUTES
+
+    def test_the_number_of_shares_lacking_in_the_estimates_only(self, client):
+        class NoYearEndClose(PricesWithLastClose):
+            async def market(self, listing, years):
+                return {year.period_end: MarketInputs(None, None, None) for year in years}
+
+        lacking = stored(lacking=("shares_diluted", "shares_basic"))
+        path = "/ratios/XYZ?years=1"
+        assert self.ttl(client, path, lacking, prices=NoYearEndClose()) == self.MINUTES
+        answer = client.get(path).json()
+        assert "no_shares" not in json.dumps(answer["years"])
+        assert "no_shares" in json.dumps(answer["estimates"])
+
+    def test_the_lines_only_a_filing_gives_have_no_column(self):
+        columns = set(FinancialStatement.__table__.columns.keys())
+        assert set(LINES) - columns == FILING_ONLY_LINES
 
 
 class TestOpenBB:

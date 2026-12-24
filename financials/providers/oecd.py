@@ -59,6 +59,7 @@ _COLUMNS = ("REF_AREA", "FREQ", "MEASURE", "UNIT_MEASURE", "TIME_PERIOD", "OBS_V
 # A rate is a percent of a few units, a few tens at most; a month beyond this is left out.
 _LARGEST_PERCENT = Decimal(100)
 _HUNDRED = Decimal(100)
+_LARGEST_RATE = _LARGEST_PERCENT / _HUNDRED
 _NAMED = 5  # months left out named in a message
 
 
@@ -139,6 +140,7 @@ def parse_rates_csv(text: str, measure: str) -> list[ShortRate]:
         raise OECDError(f"the answer has no column {', '.join(missing)}: {header[:4]}")
     at = {column: header.index(column) for column in header}
     rates: dict[tuple[str, date], ShortRate] = {}
+    seen: set[tuple[str, date]] = set()
     left_out: list[str] = []
     for line, row in enumerate(rows[1:], start=2):
         if not row:
@@ -157,11 +159,12 @@ def parse_rates_csv(text: str, measure: str) -> list[ShortRate]:
         value = _rate(row[at["OBS_VALUE"]], line)
         if value is None:
             continue
-        if abs(value) * _HUNDRED > _LARGEST_PERCENT:
+        if (area, period) in seen:
+            raise OECDError(f"line {line}: {area} {period:%Y-%m} is given twice")
+        seen.add((area, period))
+        if abs(value) > _LARGEST_RATE:
             left_out.append(f"{area} {period:%Y-%m} ({row[at['OBS_VALUE']].strip()})")
             continue
-        if (area, period) in rates:
-            raise OECDError(f"line {line}: {area} {period:%Y-%m} is given twice")
         status = (row[at["OBS_STATUS"]].strip() or None) if "OBS_STATUS" in at else None
         rates[(area, period)] = ShortRate(area, period, value, status)
     _check_left_out(left_out, len(rates), measure)

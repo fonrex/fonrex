@@ -150,6 +150,12 @@ class TestAMonthBeyondAPercent:
         assert by_area(rates)["EA20"]["2026-10"] == Decimal("0.02634682")
         assert "3-month rate: 1 month(s) beyond 100 % left out: XXX 1995-05 (104.31)" in caplog.text
 
+    @pytest.mark.parametrize("values", [("1.5", "150"), ("150", "1.5"), ("150", "160")])
+    def test_a_month_given_twice_is_refused_even_beyond_a_percent(self, values):
+        twice = [row(area="XXX", value=value) for value in values]
+        with pytest.raises(OECDError, match="XXX 2026-10 is given twice"):
+            parse_short_rates_csv(answer() + "\r\n".join(twice))
+
     def test_nothing_is_said_of_an_answer_within_bounds(self, caplog):
         parse_short_rates_csv(answer() + row(area="XXX", value="100") + "\r\n")
         assert caplog.text == ""

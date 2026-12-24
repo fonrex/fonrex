@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Optional
 
@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import ValidationError
 
 from cache.adapters import ResilientAsyncJsonCache
+from financials.statement_years import FILING_ONLY_LINES
 from ratios.inputs import MarketInputs, Measure
 from ratios.reasons import Reason
 from schemas.ratios import (
@@ -26,6 +27,9 @@ router = APIRouter(prefix="/ratios", tags=["Ratios and scores"])
 
 # Statements change a few times a year and the price of a past year end never: a day.
 RATIOS_CACHE_TTL = 24 * 3600
+# An answer the enrichment may complete is kept five minutes: it may be running (both are
+# asked together), and a day would hide what it stores.
+INCOMPLETE_CACHE_TTL = 5 * 60
 
 YearsParameter = Query(DEFAULT_YEARS, ge=1, le=10, description="Fiscal years given")
 CurrencyParameter = Query(None, description="Currency of the listing to read")
@@ -66,6 +70,24 @@ def worth_caching(markets: list[MarketInputs]) -> bool:
     """An answer without exchange rate is not kept: the ECB rates may not be loaded yet,
     and the cached answer would hide the valuation for a day."""
     return all(market.blocking_reason is not Reason.NO_FX_RATE for market in markets)
+
+
+def _may_be_completed(measure: Measure) -> bool:
+    """Whether an enrichment may give what the measure lacks."""
+    if measure.reason is Reason.LINE_NOT_PUBLISHED:
+        return not FILING_ONLY_LINES.issuperset(measure.missing)
+    return measure.reason in (Reason.NO_SHARES, Reason.NO_PREVIOUS_YEAR)
+
+
+def cache_ttl(latest: Iterable[Measure]) -> int:
+    """How long an answer is kept: a day, or minutes when an enrichment may complete it.
+
+    ``latest`` are the measures of the most recent fiscal year (and of the estimates): an
+    older year often lacks a line, or the year before it, for good.
+    """
+    if any(_may_be_completed(measure) for measure in latest):
+        return INCOMPLETE_CACHE_TTL
+    return RATIOS_CACHE_TTL
 
 
 def _float(value: Optional[Decimal]) -> Optional[float]:
@@ -182,5 +204,12 @@ async def get_ratios_of_listing(
         if estimated.eps_market.fx_rate is None and estimated.dated.estimate.eps_currency:
             markets.append(estimated.eps_market)
     if cache is not None and worth_caching(markets):
-        await cache.setex(key, RATIOS_CACHE_TTL, response.model_dump_json())
+        families = [
+            *(family for item in result.years[:1] for family in item.families.values()),
+            *(estimated.ratios for estimated in result.estimates),
+        ]
+        ttl = cache_ttl(measure for family in families for measure in family.values())
+        if not result.estimates:  # the enrichment stores them too
+            ttl = INCOMPLETE_CACHE_TTL
+        await cache.setex(key, ttl, response.model_dump_json())
     return response

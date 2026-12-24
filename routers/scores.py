@@ -10,13 +10,13 @@ from pydantic import ValidationError
 from cache.adapters import ResilientAsyncJsonCache
 from ratios.reasons import Reason
 from routers.ratios import (
-    RATIOS_CACHE_TTL,
     CurrencyParameter,
     ExchangeParameter,
     ForceParameter,
     IsinParameter,
     YearsParameter,
     cache_key,
+    cache_ttl,
     get_ratios_cache,
     get_ratios_service,
     measure_info,
@@ -107,5 +107,11 @@ async def get_scores_of_listing(
         raise HTTPException(status_code=error.status, detail=str(error)) from error
     response = response_of(result, years)
     if cache is not None and worth_caching(result):
-        await cache.setex(key, RATIOS_CACHE_TTL, response.model_dump_json())
+        latest = (
+            measure
+            for item in result.years[:1]
+            for score in item.scores.values()
+            for measure in score.components.values()
+        )
+        await cache.setex(key, cache_ttl(latest), response.model_dump_json())
     return response

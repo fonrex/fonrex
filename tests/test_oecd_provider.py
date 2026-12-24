@@ -107,7 +107,10 @@ class TestAnswersThatCannotBeRead:
             (HEADER + "\n" + row(period="2026-Q3"), "'2026-Q3' is not a month"),
             (HEADER + "\n" + row(period="2026-13"), "'2026-13' is not a month"),
             (HEADER + "\n" + row(value="n/a"), "'n/a' is not a rate"),
-            (HEADER + "\n" + row(value="250"), "'250' is not a rate in percent"),
+            (
+                HEADER + "\n" + row(value="250"),
+                r"1 values are not rates in percent: CHE 2026-10 \(250\)",
+            ),
             (HEADER + "\n" + row(value="NaN"), "'NaN' is not a rate in percent"),
             (HEADER + "\n" + row() + "\n" + row(value="1.6"), "CHE 2026-10 is given twice"),
         ],
@@ -115,6 +118,12 @@ class TestAnswersThatCannotBeRead:
     def test_nothing_is_kept(self, text, message):
         with pytest.raises(OECDError, match=message):
             parse_short_rates_csv(text)
+
+    def test_an_answer_mostly_beyond_a_percent_is_refused(self):
+        # Basis points instead of percent: the unit changed, nothing is kept.
+        months = [row(period=f"2026-0{month}", value="263") for month in range(1, 8)]
+        with pytest.raises(OECDError, match=r"7 values are not rates.*2026-05 \(263\), \.\.\.$"):
+            parse_short_rates_csv("\n".join([HEADER, *months, row(value="1.5")]))
 
     def test_a_byte_order_mark_a_blank_line_and_a_month_without_value(self):
         text = "﻿" + HEADER + "\n\n" + row(value="") + "\n" + row(area="NOR", value="4.78")
@@ -126,6 +135,30 @@ class TestAnswersThatCannotBeRead:
         header = "REF_AREA,FREQ,MEASURE,UNIT_MEASURE,TIME_PERIOD,OBS_VALUE"
         rates = parse_short_rates_csv(header + "\nEA20,M,IR3TIB,PA,2026-10,2.5")
         assert rates == [ShortRate("EA20", date(2026, 10, 1), Decimal("0.025"))]
+
+
+class TestAMonthBeyondAPercent:
+    """The history from 1990 holds a rate of 104.31 %: it took every country away."""
+
+    def test_only_this_month_is_left_out(self, caplog):
+        text = answer() + row(area="XXX", period="1995-05", value="104.31") + "\r\n"
+
+        with caplog.at_level("WARNING", logger="financials.providers.oecd"):
+            rates = parse_short_rates_csv(text)
+
+        assert rates == parse_short_rates_csv(answer())
+        assert by_area(rates)["EA20"]["2026-10"] == Decimal("0.02634682")
+        assert "3-month rate: 1 month(s) beyond 100 % left out: XXX 1995-05 (104.31)" in caplog.text
+
+    @pytest.mark.parametrize("values", [("1.5", "150"), ("150", "1.5"), ("150", "160")])
+    def test_a_month_given_twice_is_refused_even_beyond_a_percent(self, values):
+        twice = [row(area="XXX", value=value) for value in values]
+        with pytest.raises(OECDError, match="XXX 2026-10 is given twice"):
+            parse_short_rates_csv(answer() + "\r\n".join(twice))
+
+    def test_nothing_is_said_of_an_answer_within_bounds(self, caplog):
+        parse_short_rates_csv(answer() + row(area="XXX", value="100") + "\r\n")
+        assert caplog.text == ""
 
 
 class TestProvider:

@@ -26,6 +26,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODULE_THRESHOLDS = {
     "cache/adapters.py": 95.0,
     "financials/enrichment/adapters.py": 90.0,
+    "historical/adjustment.py": 95.0,
     "historical/ingestion_service.py": 64.0,
     "historical/normalization.py": 93.0,
     "historical/price_writer.py": 100.0,

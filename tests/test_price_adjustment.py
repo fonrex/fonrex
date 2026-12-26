@@ -26,6 +26,7 @@ from database.price_series import session_date, session_timestamp
 from historical.adjustment import (
     ADJUSTMENT_SCHEME,
     OVERLAP_SESSIONS,
+    UNADJUSTED_OVERLAP_SESSIONS,
     adjustment_changed,
     record_series_scheme,
 )
@@ -36,7 +37,7 @@ from historical.yahoo_symbols import SymbolResolution
 from models import Asset, AssetListing, Base, PriceEOD, PriceSeriesAdjustment
 
 LISTING, ASSET = 20, 2
-SESSIONS = list(pd.bdate_range("2024-01-02", "2024-03-29").date)  # 63 sessions
+SESSIONS = list(pd.bdate_range("2024-01-02", "2024-07-31").date)  # 152 sessions
 
 
 # ── the source ────────────────────────────────────────────────────────────────
@@ -250,6 +251,26 @@ class TestAdjustmentChanged:
         tradingview = [{"time": session_timestamp(SESSIONS[0]), "close": 100.0, "adj_close": None}]
         assert adjustment_changed(tradingview, self._fresh(100.0, 95.0))
 
+    @pytest.mark.parametrize("action", ["dividend", "split_ratio"])
+    @pytest.mark.parametrize(
+        ("stored", "fetched", "changed"),
+        [
+            (0.0, 0.5, True),  # published late
+            (0.5, 0.0, True),  # withdrawn
+            (0.5, 0.6, True),  # corrected
+            (0.5, 0.500001, False),
+            (0.0, 0.0, False),
+            (None, 0.5, False),  # unknown is never a change
+            (0.5, None, False),
+        ],
+    )
+    def test_a_dividend_or_split_is_compared_when_both_sides_know_it(
+        self, action, stored, fetched, changed
+    ):
+        before = [{**self.STORED[0], action: stored}]
+        after = [{**self.STORED[0], action: fetched}]
+        assert adjustment_changed(before, after) is changed
+
 
 # ── the ingestion ─────────────────────────────────────────────────────────────
 def _raw(day: date, close: float, adj_close: float | None = None) -> dict:
@@ -398,17 +419,19 @@ class TestIngestionKeepsOneBasis:
     def test_completing_an_unchanged_series_writes_only_the_new_sessions(
         self, ingestion, factory, market
     ):
-        _ingest(ingestion, SESSIONS[29])
+        market.dividend(SESSIONS[60], 0.98)
+        _ingest(ingestion, SESSIONS[99])
         ingestion._upsert_prices_eod = AsyncMock(wraps=ingestion._upsert_prices_eod)
 
-        result = _ingest(ingestion, SESSIONS[39])
+        result = _ingest(ingestion, SESSIONS[109])
 
-        # The last stored bars were fetched again to be compared, not rewritten.
-        assert market.calls[-1] == (SESSIONS[30 - OVERLAP_SESSIONS], SESSIONS[39])
+        # The last stored bars were fetched again to be compared (and the one before
+        # them, for what its next session may carry), not rewritten.
+        assert market.calls[1:] == [(SESSIONS[99 - OVERLAP_SESSIONS], SESSIONS[109])]
         assert result.records_added == 10
         assert result.note is None
         assert ingestion._upsert_prices_eod.await_args.kwargs == {"replace": False}
-        assert len(_stored(factory)) == 40
+        assert len(_stored(factory)) == 110
 
     def test_a_dividend_since_the_last_ingestion_fetches_the_whole_series_again(
         self, ingestion, factory, market
@@ -428,6 +451,71 @@ class TestIngestionKeepsOneBasis:
         # ... so no false return where the old and the new bars meet (30th to 31st).
         junction = stored[SESSIONS[30]][1] / stored[SESSIONS[29]][1] - 1
         assert junction == pytest.approx(130 / 129 - 1)  # the market move, nothing else
+
+    @pytest.mark.parametrize("after", range(9))
+    def test_a_dividend_published_late_is_stored(self, ingestion, factory, market, after):
+        ex_date = SESSIONS[29 - after]
+        _ingest(ingestion, SESSIONS[29])  # Yahoo does not know the dividend yet
+        market.dividend(ex_date, 0.98)  # it publishes it `after` sessions later
+
+        result = _ingest(ingestion, SESSIONS[31])
+
+        assert "split or dividend" in result.note
+        assert _actions(factory)[ex_date][0] == market.dividends[ex_date]
+        stored = _stored(factory)
+        for day in SESSIONS[:32]:
+            assert stored[day][1] == pytest.approx(market.close[day] * market.factor[day])
+
+    @pytest.mark.parametrize("after", range(9))
+    def test_a_split_published_late_is_stored(self, ingestion, factory, market, after):
+        split_day = SESSIONS[29 - after]
+        _ingest(ingestion, SESSIONS[29])
+        market.split(split_day, 4)
+
+        result = _ingest(ingestion, SESSIONS[31])
+
+        assert "split or dividend" in result.note
+        assert _actions(factory)[split_day][1] == 4.0
+        stored = _stored(factory)
+        for day in SESSIONS[:32]:
+            assert stored[day][0] == pytest.approx(market.close[day])
+
+    @pytest.mark.parametrize("action", ["dividend", "split"])
+    def test_an_action_on_the_oldest_compared_bar_is_found(
+        self, ingestion, factory, market, action
+    ):
+        """Every compared price is the same on both sides: only the action tells."""
+        oldest = SESSIONS[100 - OVERLAP_SESSIONS]
+        _ingest(ingestion, SESSIONS[99])
+        if action == "dividend":
+            market.dividend(oldest, 0.98)
+        else:
+            market.split(oldest, 4)
+
+        result = _ingest(ingestion, SESSIONS[101])
+
+        assert "split or dividend" in result.note
+        assert _actions(factory)[oldest] == (market.dividends[oldest], market.splits[oldest])
+        assert _stored(factory)[SESSIONS[0]] == (
+            pytest.approx(market.close[SESSIONS[0]]),
+            pytest.approx(market.close[SESSIONS[0]] * market.factor[SESSIONS[0]]),
+        )
+
+    def test_a_dividend_carried_to_the_oldest_compared_bar_is_no_change(
+        self, ingestion, factory, market
+    ):
+        """Its session has no price: it is stored on the next bar, the oldest compared."""
+        oldest = 100 - OVERLAP_SESSIONS
+        market.dividend(SESSIONS[oldest - 1], 0.98)
+        paid = market.dividends[SESSIONS[oldest - 1]]
+        market.close[SESSIONS[oldest - 1]] = float("nan")
+        _ingest(ingestion, SESSIONS[99])
+        assert _actions(factory)[SESSIONS[oldest]][0] == paid
+
+        result = _ingest(ingestion, SESSIONS[101])
+
+        assert (result.note, result.records_added) == (None, 2)
+        assert _actions(factory)[SESSIONS[oldest]][0] == paid
 
     def test_a_split_since_the_last_ingestion_leaves_no_false_drop(
         self, ingestion, factory, market
@@ -582,6 +670,43 @@ class TestIngestionKeepsOneBasis:
         assert all(adjusted is not None for _, adjusted in _stored(factory).values())
         assert _scheme(factory) == ADJUSTMENT_SCHEME
 
+    @pytest.mark.parametrize("moved", [None, 60, 99 - UNADJUSTED_OVERLAP_SESSIONS])
+    def test_tradingview_completes_a_yahoo_series_without_a_full_fetch(
+        self, ingestion, factory, market, moved
+    ):
+        """It has no adjusted close nor dividend to give: a close it quotes otherwise
+        weeks ago must not make its bars replace the whole Yahoo history."""
+        market.dividend(SESSIONS[70], 0.98)
+        _ingest(ingestion, SESSIONS[99])
+        before = _stored(factory)
+        if moved is not None:
+            market.close[SESSIONS[moved]] *= 1.001
+        ingestion._fetch_with_fallback = self._tradingview(market)
+
+        result = _ingest(ingestion, SESSIONS[109])
+
+        assert (result.note, result.records_added) == (None, 10)
+        assert len(market.calls) == 2
+        stored = _stored(factory)
+        assert {day: stored[day] for day in SESSIONS[:100]} == before
+        assert _actions(factory)[SESSIONS[70]][0] == market.dividends[SESSIONS[70]]
+
+    def test_tradingview_adds_older_sessions_without_a_full_fetch(self, ingestion, factory, market):
+        """The bars nearest to the older sessions are the first stored ones."""
+        _ingest(ingestion, SESSIONS[129], first=SESSIONS[30])
+        before = _stored(factory)
+        market.close[SESSIONS[30 + UNADJUSTED_OVERLAP_SESSIONS]] *= 1.001
+        ingestion._fetch_with_fallback = self._tradingview(market)
+
+        with patch("historical.ingestion_service.date") as clock:
+            clock.today.return_value = SESSIONS[129] + timedelta(days=1)
+            result = _ingest(ingestion, SESSIONS[129], first=SESSIONS[10])
+
+        assert (result.note, result.records_added) == (None, 20)
+        assert len(market.calls) == 2
+        stored = _stored(factory)
+        assert {day: stored[day] for day in SESSIONS[30:130]} == before
+
     def test_tradingview_with_other_closes_writes_nothing_on_a_former_scheme(
         self, ingestion, factory, market, former_series
     ):
@@ -633,16 +758,16 @@ class TestIngestionKeepsOneBasis:
     def test_older_sessions_are_checked_against_the_first_stored_bars(
         self, ingestion, factory, market
     ):
-        _ingest(ingestion, SESSIONS[59], first=SESSIONS[30])
-        today = SESSIONS[59] + timedelta(days=1)
+        _ingest(ingestion, SESSIONS[129], first=SESSIONS[30])
+        today = SESSIONS[129] + timedelta(days=1)
 
         with patch("historical.ingestion_service.date") as clock:
             clock.today.return_value = today
-            result = _ingest(ingestion, SESSIONS[59], first=SESSIONS[10])
+            result = _ingest(ingestion, SESSIONS[129], first=SESSIONS[10])
 
         assert market.calls[-1] == (SESSIONS[10], SESSIONS[30 + OVERLAP_SESSIONS - 1])
         assert result.records_added == 20
-        assert len(_stored(factory)) == 50
+        assert len(_stored(factory)) == 120
 
     def test_forced_refresh_fetches_the_stored_range_too(self, ingestion, factory, market):
         _ingest(ingestion, SESSIONS[59])

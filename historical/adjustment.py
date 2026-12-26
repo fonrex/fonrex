@@ -11,6 +11,10 @@ So an ingestion that completes a series also fetches its last stored bars
 (:data:`OVERLAP_SESSIONS`) and compares them with the source
 (:func:`adjustment_changed`). When they differ, the whole series is fetched again
 and replaces the stored one.
+
+A dividend or a split changes the prices of the sessions before it only. Published
+late, once the compared bars all come after it, it would go unseen: the overlap is
+longer than a quarter, and the dividends and splits are compared with the prices.
 """
 
 from __future__ import annotations
@@ -34,8 +38,14 @@ ADJUSTMENT_SCHEME = "close:splits;adj_close:splits+dividends;dividend:splits"
 ``dividend`` is per share on the basis of ``close``. A series recorded with another
 scheme (its bars hold no dividend) is fetched again in full."""
 
-# Stored bars fetched again next to the new ones, to compare them with the source.
-OVERLAP_SESSIONS = 5
+# Stored bars fetched again next to the new ones, to compare them with the source: a
+# little more than a quarter, so that a dividend or a split published late is found.
+OVERLAP_SESSIONS = 70
+
+# Stored bars compared with a source that gives no adjusted close (TradingView). It has
+# no late dividend to tell, and its closes may differ slightly from Yahoo's: comparing
+# more of them would only make its bars replace a Yahoo history more often.
+UNADJUSTED_OVERLAP_SESSIONS = 5
 
 # Relative difference above which a stored price no longer matches the source.
 # Prices are kept to eight significant digits: an unchanged price differs by far
@@ -57,10 +67,11 @@ def _differs(stored: float | None, fetched: float | None) -> bool:
 
 
 def adjustment_changed(stored: Iterable[dict[str, Any]], fetched: Iterable[dict[str, Any]]) -> bool:
-    """Whether the source now gives other prices for sessions already stored.
+    """Whether the source now gives other figures for sessions already stored.
 
-    ``stored`` and ``fetched`` are bars with ``time``, ``close`` and ``adj_close``.
-    Sessions present on one side only are not compared.
+    ``stored`` and ``fetched`` are bars with ``time``, ``close``, ``adj_close``,
+    ``dividend`` and ``split_ratio``. Sessions present on one side only are not
+    compared, nor a dividend or a split unknown (``None``) on one side.
 
     TradingView gives no ``adj_close``. A stored bar without one while the source
     now gives one counts as a change: the series is then fetched again in full,
@@ -71,7 +82,10 @@ def adjustment_changed(stored: Iterable[dict[str, Any]], fetched: Iterable[dict[
         fresh = fetched_by_day.get(_day(bar["time"]))
         if fresh is None:
             continue
-        if _differs(bar.get("close"), fresh.get("close")):
+        if any(
+            _differs(bar.get(name), fresh.get(name))
+            for name in ("close", "dividend", "split_ratio")
+        ):
             return True
         stored_adjusted, fetched_adjusted = bar.get("adj_close"), fresh.get("adj_close")
         if stored_adjusted is None and fetched_adjusted is not None:
@@ -137,13 +151,30 @@ def edge_bars(
     """The ``limit`` newest (or oldest) stored bars of a series, oldest first."""
     order = PriceEOD.timestamp.desc() if newest else PriceEOD.timestamp.asc()
     rows = session.execute(
-        select(PriceEOD.timestamp, PriceEOD.close, PriceEOD.adj_close)
+        select(
+            PriceEOD.timestamp.label("time"),
+            PriceEOD.close,
+            PriceEOD.adj_close,
+            PriceEOD.dividend,
+            PriceEOD.split_ratio,
+        )
         .where(PriceEOD.asset_listing_id == listing_id, PriceEOD.resolution == resolution)
         .order_by(order)
         .limit(limit)
     ).all()
-    bars = [{"time": row[0], "close": row[1], "adj_close": row[2]} for row in rows]
-    return sorted(bars, key=lambda bar: _day(bar["time"]))
+    return sorted((dict(row._mapping) for row in rows), key=lambda bar: _day(bar["time"]))
+
+
+def _comparable(
+    edge: list[dict[str, Any]], fetched: list[dict[str, Any]], newest: bool
+) -> list[dict[str, Any]]:
+    """The bars of ``edge`` to compare with ``fetched``: those nearest to the new
+    sessions only when the source gives no adjusted close."""
+    if any(bar["adj_close"] is not None for bar in fetched):
+        return edge
+    if newest:
+        return edge[-UNADJUSTED_OVERLAP_SESSIONS:]
+    return edge[:UNADJUSTED_OVERLAP_SESSIONS]
 
 
 @dataclass
@@ -185,7 +216,7 @@ async def fetch_on_one_basis(
     - Forced refresh, or a series stored with another scheme or none: the
       stored range and the window are fetched again in one piece.
     - Otherwise the window is fetched with the stored bars next to it
-      (:data:`OVERLAP_SESSIONS`). If the source gives other prices for them, the
+      (:data:`OVERLAP_SESSIONS`). If the source gives other figures for them, the
       stored range and the window are fetched again in one piece; if not, only
       the bars outside the stored range are kept.
     - A series of an earlier scheme is right but for its dividends. When the source that
@@ -216,10 +247,14 @@ async def fetch_on_one_basis(
                 listing_id,
                 resolution,
                 forward,
-                OVERLAP_SESSIONS,
+                OVERLAP_SESSIONS + 1 if forward else OVERLAP_SESSIONS,
             )
             if edge and forward:
                 start = min(start, _day(edge[0]["time"]))
+                # The bar before the compared ones is fetched, not compared: the first
+                # bar of an answer lacks what a session without a price just before it
+                # carries to it (``normalize_bars``), and would look changed.
+                edge = edge[-OVERLAP_SESSIONS:]
             elif edge:
                 end = max(end, _day(edge[-1]["time"]))
     if reason:
@@ -234,7 +269,13 @@ async def fetch_on_one_basis(
     if earlier_scheme and not force_refresh and all(bar["adj_close"] is None for bar in bars):
         reason = None
         edge = await run_sync(
-            _in_session, get_session, edge_bars, listing_id, resolution, forward, OVERLAP_SESSIONS
+            _in_session,
+            get_session,
+            edge_bars,
+            listing_id,
+            resolution,
+            forward,
+            UNADJUSTED_OVERLAP_SESSIONS,
         )
         if adjustment_changed(edge, bars):
             return SeriesFetch(
@@ -243,9 +284,9 @@ async def fetch_on_one_basis(
                 "dividend-adjusted price to replace it: nothing was written"
             )
 
-    if edge and adjustment_changed(edge, bars):
-        # A split or a dividend since the last ingestion: the source has adjusted
-        # the stored sessions again. The new bars alone would not match them.
+    if edge and adjustment_changed(_comparable(edge, bars, forward), bars):
+        # A split or a dividend the stored series does not know: the source has
+        # adjusted the stored sessions again. The new bars alone would not match them.
         reason = "the source adjusted the stored bars again (split or dividend)"
         result = await fetch(min(start, stored.first), max(end, stored.last))
         if not result or not result.get("bars"):

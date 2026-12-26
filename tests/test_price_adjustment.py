@@ -718,6 +718,120 @@ class TestIngestionKeepsOneBasis:
         assert "does not match tradingview" in result.error
         assert _stored(factory) == former_series
 
+    @pytest.mark.parametrize("cause", ["quote", "split"])
+    def test_tradingview_with_other_closes_never_replaces_a_yahoo_series(
+        self, ingestion, factory, market, cause
+    ):
+        market.dividend(SESSIONS[10], 0.98)
+        _ingest(ingestion, SESSIONS[29])
+        before, actions = _stored(factory), _actions(factory)
+        if cause == "split":
+            market.split(SESSIONS[35], 4)
+        shift = 0.05 if cause == "quote" else 0.0
+        ingestion._fetch_with_fallback = self._tradingview(market, shift=shift)
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert result.status == "failed"
+        assert "does not match tradingview" in result.error
+        assert "nothing was written" in result.error
+        assert (_stored(factory), _actions(factory)) == (before, actions)
+
+        # Yahoo answers again: the series is completed, on one basis.
+        ingestion._fetch_with_fallback = market.fetch
+        assert _ingest(ingestion, SESSIONS[39]).status == "success"
+        stored = _stored(factory)
+        for day in SESSIONS[:40]:
+            assert stored[day] == (
+                pytest.approx(market.close[day]),
+                pytest.approx(market.close[day] * market.factor[day]),
+            )
+
+    @pytest.mark.parametrize("first_source", ["yfinance", "tradingview"])
+    def test_the_source_of_the_full_fetch_decides_whether_it_replaces(
+        self, ingestion, factory, market, first_source
+    ):
+        """Each request may fall back on its own: Yahoo then TradingView, or the reverse."""
+        _ingest(ingestion, SESSIONS[29])
+        before = _stored(factory)
+        market.split(SESSIONS[35], 4)
+        sources = [market.fetch, self._tradingview(market)]
+        if first_source == "tradingview":
+            sources.reverse()
+
+        async def fetch(*args, **kwargs):
+            return await sources.pop(0)(*args, **kwargs)
+
+        ingestion._fetch_with_fallback = fetch
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert not sources  # both requests were made
+        if first_source == "yfinance":
+            assert result.status == "failed"
+            assert "does not match tradingview" in result.error
+            assert _stored(factory) == before
+        else:
+            assert "split or dividend" in result.note
+            assert _stored(factory)[SESSIONS[0]] == (25.0, 25.0)
+
+    def test_yahoo_bars_completed_by_tradingview_are_not_replaced_either(
+        self, ingestion, factory, market
+    ):
+        """No compared bar has an adjusted close, but older ones do."""
+        _ingest(ingestion, SESSIONS[29])
+        ingestion._fetch_with_fallback = self._tradingview(market)
+        assert _ingest(ingestion, SESSIONS[39]).records_added == 10
+        before = _stored(factory)
+        market.split(SESSIONS[45], 4)
+
+        result = _ingest(ingestion, SESSIONS[49])
+
+        assert result.status == "failed"
+        assert _stored(factory) == before
+
+    def test_a_tradingview_series_is_fetched_again_in_full_after_a_split(
+        self, ingestion, factory, market
+    ):
+        ingestion._fetch_with_fallback = self._tradingview(market)
+        _ingest(ingestion, SESSIONS[29])
+        market.split(SESSIONS[35], 4)
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert "split or dividend" in result.note
+        assert _stored(factory) == {
+            day: (pytest.approx(market.close[day]), None) for day in SESSIONS[:40]
+        }
+
+    def test_tradingview_does_not_replace_adjusted_bars_without_a_scheme(
+        self, ingestion, factory, market
+    ):
+        """Their close is adjusted for dividends: they are not completed either."""
+        ingestion._upsert_prices_eod_sync(
+            normalize_bars(
+                [_raw(day, market.close[day]) for day in SESSIONS[:30]], ASSET, LISTING, "1D"
+            )
+        )
+        before = _stored(factory)
+        ingestion._fetch_with_fallback = self._tradingview(market)
+
+        result = _ingest(ingestion, SESSIONS[39])
+
+        assert result.status == "failed"
+        assert "nothing was written" in result.error
+        assert _stored(factory) == before
+        assert _scheme(factory) is None
+
+    def test_a_forced_refresh_takes_the_bars_of_tradingview(self, ingestion, factory, market):
+        _ingest(ingestion, SESSIONS[29])
+        ingestion._fetch_with_fallback = self._tradingview(market)
+
+        result = _ingest(ingestion, SESSIONS[29], force_refresh=True)
+
+        assert "forced refresh" in result.note
+        assert {adjusted for _, adjusted in _stored(factory).values()} == {None}
+
     def test_an_up_to_date_series_of_a_former_scheme_still_gets_its_dividends(
         self, ingestion, factory, market, former_series
     ):

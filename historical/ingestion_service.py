@@ -177,6 +177,7 @@ class HistoricalIngestionService:
             fetch_start,
             fetch_end,
             force_refresh,
+            source,
         )
         if outcome.error:
             return await stop("failed", outcome.error)

@@ -823,14 +823,45 @@ class TestIngestionKeepsOneBasis:
         assert _stored(factory) == before
         assert _scheme(factory) is None
 
-    def test_a_forced_refresh_takes_the_bars_of_tradingview(self, ingestion, factory, market):
+    def test_a_forced_refresh_falling_back_on_tradingview_writes_nothing(
+        self, ingestion, factory, market
+    ):
+        """The closes are the same: the adjusted prices and dividends would be lost."""
+        market.dividend(SESSIONS[10], 0.98)
+        _ingest(ingestion, SESSIONS[29])
+        before, actions = _stored(factory), _actions(factory)
+        tradingview = self._tradingview(market)
+
+        async def fallback(*args, **kwargs):
+            return {**await tradingview(*args, **kwargs), "note": "Yahoo has no bar for AIR.PA"}
+
+        ingestion._fetch_with_fallback = fallback
+
+        result = _ingest(ingestion, SESSIONS[39], force_refresh=True)
+
+        assert result.status == "failed"
+        assert "tradingview gives none to replace them: nothing was written" in result.error
+        assert "Yahoo has no bar for AIR.PA" in result.error
+        assert (_stored(factory), _actions(factory)) == (before, actions)
+
+    def test_a_forced_refresh_from_tradingview_by_name_replaces_the_series(
+        self, ingestion, factory, market
+    ):
         _ingest(ingestion, SESSIONS[29])
         ingestion._fetch_with_fallback = self._tradingview(market)
 
-        result = _ingest(ingestion, SESSIONS[29], force_refresh=True)
+        result = _ingest(ingestion, SESSIONS[29], source="tradingview", force_refresh=True)
 
         assert "forced refresh" in result.note
         assert {adjusted for _, adjusted in _stored(factory).values()} == {None}
+
+    def test_a_forced_refresh_still_renews_a_tradingview_series(self, ingestion, factory, market):
+        ingestion._fetch_with_fallback = self._tradingview(market)
+        _ingest(ingestion, SESSIONS[29])
+
+        result = _ingest(ingestion, SESSIONS[39], force_refresh=True)
+
+        assert (result.status, len(_stored(factory))) == ("success", 40)
 
     def test_an_up_to_date_series_of_a_former_scheme_still_gets_its_dividends(
         self, ingestion, factory, market, former_series

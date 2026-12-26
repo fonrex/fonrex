@@ -202,13 +202,19 @@ class SeriesFetch:
         return "; ".join(note for note in notes if note) or None
 
 
-def _not_replaced(result: dict[str, Any]) -> SeriesFetch:
-    """The refusal of a source without adjusted close to replace adjusted prices."""
-    return SeriesFetch(
-        error="The stored history does not match "
-        f"{result.get('source_used') or 'the source'}, which gives no "
-        "dividend-adjusted price to replace it: nothing was written"
+def _not_replaced(result: dict[str, Any], compared: bool = True) -> SeriesFetch:
+    """The refusal of a source without adjusted close to replace adjusted prices, with
+    the note of the answer (why Yahoo was not the source)."""
+    source = result.get("source_used") or "the source"
+    why = (
+        f"The stored history does not match {source}, which gives no "
+        "dividend-adjusted price to replace it"
+        if compared
+        else f"The stored history has dividend-adjusted prices and {source} gives none "
+        "to replace them"
     )
+    note = result.get("note")
+    return SeriesFetch(error=f"{why}: nothing was written" + (f" ({note})" if note else ""))
 
 
 Fetch = Callable[[date, date], Awaitable[Optional[dict[str, Any]]]]
@@ -223,6 +229,7 @@ async def fetch_on_one_basis(
     start: date,
     end: date,
     force_refresh: bool,
+    source: str = "auto",
 ) -> SeriesFetch:
     """Fetch the bars of ``start``..``end`` so that the series stays on one basis.
 
@@ -234,9 +241,10 @@ async def fetch_on_one_basis(
       stored range and the window are fetched again in one piece; if not, only
       the bars outside the stored range are kept.
     - A source that gives no adjusted close (TradingView, Yahoo being unavailable) never
-      replaces a series that has adjusted prices, unless the refresh is forced: nothing is
-      written, and the next ingestion compares or fetches the series again. Each request
-      may fall back on its own, so the bars of the full fetch are the ones checked.
+      replaces a series that has adjusted prices: nothing is written, and the next
+      ingestion compares or fetches the series again. Each request may fall back on its
+      own, so the bars of the full fetch are the ones checked. Only a forced refresh that
+      names TradingView as its ``source`` replaces them: a choice, not a fallback.
     - A series of an earlier scheme is right but for its dividends: such a source
       completes it as above, and the next ingestion asks for the whole series again. A
       series without a scheme is not completed: its ``close`` is adjusted for dividends.
@@ -282,10 +290,10 @@ async def fetch_on_one_basis(
         return SeriesFetch(error=result.get("error") if result else "No data fetched")
     bars = normalize(result["bars"])
 
-    protected = stored.adjusted and not force_refresh
+    protected = stored.adjusted and not (force_refresh and source == "tradingview")
     if reason and protected and _unadjusted(bars):
-        if stored.scheme is None:
-            return _not_replaced(result)
+        if force_refresh or stored.scheme is None:
+            return _not_replaced(result, compared=False)
         reason = None
         edge = await run_sync(
             _in_session,

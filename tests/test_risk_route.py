@@ -50,20 +50,22 @@ def bars_of(closes, adjusted=True):
     return {day: (price if adjusted else None, price) for day, price in closes.items()}
 
 
-def service(closes, rates=None, listing=True, currency="EUR", bars=None) -> RiskService:
+def service(
+    closes, rates=None, listing=True, currency="EUR", bars=None, listed_since=None
+) -> RiskService:
     risk = RiskService(None, rates or FakeRates())  # type: ignore[arg-type]
     bars = bars if bars is not None else bars_of(closes)
 
     async def listing_of(ticker, currency_, exchange, isin):
         if not listing:
-            return None, {}
+            return None, {}, None
         identity = {
             "ticker": ticker,
             "isin": "FR0000120073",
             "currency": currency,
             "exchange": "XPAR",
         }
-        return identity, bars
+        return identity, bars, listed_since
 
     risk._listing = listing_of  # type: ignore[method-assign]
     return risk
@@ -124,6 +126,22 @@ class TestOneBasis:
         measured = await service(traded, bars=bars_of(traded)).measure("AI", years=2)
         assert result.metrics.annualized_return == pytest.approx(measured.metrics.annualized_return)
         assert result.warnings[0].startswith("1 of 731 daily closes have no adjusted close")
+
+
+class TestBeforeTheListing:
+    """Over-the-counter closes of before the exchange are measured, and said."""
+
+    async def test_only_the_window_decides(self):
+        closes = closes_of(1500)
+        old = LAST - timedelta(days=1400)  # before the two years measured
+        recent = LAST - timedelta(days=100)
+
+        assert (await service(closes, listed_since=old).measure("AI", years=2)).warnings == []
+        result = await service(closes, listed_since=recent).measure("AI", years=2)
+
+        assert result.warnings[0].startswith(
+            f"630 of 731 daily closes are from before {recent}, when the listing started"
+        )
 
 
 class TestMeasure:

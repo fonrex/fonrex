@@ -147,6 +147,8 @@ class AssetRepository(DatabaseComponent):
             "source": listing.source,
             "is_primary": listing.is_primary,
             "is_active": listing.is_active,
+            "listed_since": listing.listed_since.isoformat() if listing.listed_since else None,
+            "listed_since_source": listing.listed_since_source,
         }
 
     @staticmethod

@@ -182,7 +182,7 @@ class TestHistoricalIngestion(unittest.TestCase):
             self.redis_client.store[key] = "data"
 
         # The ticker is matched in upper case, as the routes write their keys.
-        asyncio.run(self.ingestion_service._invalidate_cache("aapl"))
+        asyncio.run(self.ingestion_service.invalidate_cache("aapl"))
 
         self.assertEqual(sorted(self.redis_client.store), sorted(kept))
 
@@ -190,7 +190,7 @@ class TestHistoricalIngestion(unittest.TestCase):
         self.redis_client.store["eod:XETR_SPFF:5d"] = "data"  # ":" replaced in key segments
         self.redis_client.store["history:XETR:SPFF:1D:None:None::"] = "data"
 
-        asyncio.run(self.ingestion_service._invalidate_cache("XETR:SPFF"))
+        asyncio.run(self.ingestion_service.invalidate_cache("XETR:SPFF"))
 
         self.assertEqual(self.redis_client.store, {})
 

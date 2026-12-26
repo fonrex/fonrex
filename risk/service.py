@@ -73,6 +73,23 @@ def closes_on_one_basis(bars: Mapping[date, Bar]) -> tuple[dict[date, float], st
     return {day: close for day, (_adj, close) in bars.items() if close is not None}, warning
 
 
+def closes_before_listing(closes: Mapping[date, float], listed_since: date | None) -> str | None:
+    """A warning when closes measured are of before the listing started on its exchange.
+
+    ``None`` as well when that day is unknown: nothing says the closes are of the exchange.
+    """
+    if listed_since is None:
+        return None
+    before = sum(1 for day in closes if day < listed_since)
+    if not before:
+        return None
+    return (
+        f"{before} of {len(closes)} daily closes are from before {listed_since}, when the listing "
+        "started on its exchange: they are prices of another market (often over the counter, with "
+        "few trades), and every figure includes them"
+    )
+
+
 class RiskService:
     """Measures the risk of a listing from what the database holds."""
 
@@ -84,13 +101,13 @@ class RiskService:
 
     async def _listing(
         self, ticker: str, currency: str | None, exchange: str | None, isin: str | None
-    ) -> tuple[dict[str, str | None] | None, dict[date, Bar]]:
+    ) -> tuple[dict[str, str | None] | None, dict[date, Bar], date | None]:
         async with self.session_factory() as session:
             series = await resolve_price_series_async(
                 session, ticker, currency=currency, exchange=exchange, isin=isin
             )
             if series is None:
-                return None, {}
+                return None, {}, None
             identity = (await session.execute(listing_identity(series.listing_id))).one()
             rows = await session.execute(
                 select(PriceEOD.timestamp, PriceEOD.adj_close, PriceEOD.close)
@@ -114,7 +131,7 @@ class RiskService:
             "currency": identity.currency,
             "exchange": identity.exchange,
         }
-        return listing, bars
+        return listing, bars, identity.listed_since
 
     async def measure(
         self,
@@ -125,7 +142,7 @@ class RiskService:
         exchange: str | None = None,
         isin: str | None = None,
     ) -> RiskResult:
-        listing, bars = await self._listing(ticker, currency, exchange, isin)
+        listing, bars, listed_since = await self._listing(ticker, currency, exchange, isin)
         if listing is None:
             raise RiskError(404, f"No listing found for {ticker}")
         closes, basis_warning = closes_on_one_basis(window(bars, years))
@@ -138,6 +155,9 @@ class RiskService:
         days = sorted(closes)[1:]
         risk_free = await self.rates.rates(listing["currency"], days)
         warnings = [basis_warning] if basis_warning else []
+        listing_warning = closes_before_listing(closes, listed_since)
+        if listing_warning:
+            warnings.append(listing_warning)
         if risk_free.rates is None:
             warnings.append(f"Sharpe and Sortino not computed: {risk_free.reason}")
         try:

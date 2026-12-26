@@ -251,6 +251,7 @@ class TestReadOnlyKeys:
             ("POST", "/realtime/subscribe", False),
             ("DELETE", "/realtime/subscribe/AIR.PA", False),
             ("PUT", "/fundamental", False),
+            ("PUT", "/listings/CELH/listed-since", False),
             ("PATCH", "/fundamental", False),
         ],
     )

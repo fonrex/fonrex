@@ -8,11 +8,12 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from redis.exceptions import RedisError
 
 from cache.service import CacheService
+from database.listed_since import unknown_listing_date
 from database.query import QueryService
 from historical.ingestion_service import HistoricalIngestionService
 from routers.dependencies import (
@@ -126,6 +127,11 @@ async def get_ticker_history(
     isin: Optional[str] = Query(
         None, pattern=ISIN_QUERY_PATTERN, description="ISIN of the instrument"
     ),
+    since_listing: bool = Query(
+        False,
+        description="Leave out the bars before the listing started on its exchange "
+        "(422 when that day is unknown)",
+    ),
     query_service: QueryService = Depends(get_query_service),
     redis_client=Depends(get_redis_client),
     cache_service: Optional[CacheService] = Depends(get_cache_service),
@@ -148,6 +154,13 @@ async def get_ticker_history(
         listing_choice += f":{isin}"
     # Upper case, as the ingestion looks the entries up to drop them.
     cache_key = f"history:{symbol.upper()}:{normalized}:{start_date}:{end_date}:{listing_choice}"
+    if since_listing:
+        listed_since = await query_service.get_listed_since(symbol, currency, exchange, isin)
+        if listed_since is None:
+            raise HTTPException(status_code=422, detail=unknown_listing_date(symbol))
+        # The day itself is in the key: an answer of before a correction is not served.
+        cache_key += f":since-{listed_since}"
+        start_date = max(start_date or listed_since, listed_since)
 
     if redis_client:
         try:

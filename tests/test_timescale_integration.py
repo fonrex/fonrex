@@ -2969,7 +2969,7 @@ class TestRiskOnPostgres:
             "traded closes, dividends not included"
         ]
         oecd.assert_not_awaited()
-        assert missing == (None, {})
+        assert missing == (None, {}, None)
 
 
 class TestCotTablesOnPostgres:
@@ -4413,3 +4413,42 @@ class TestSuffixedTickerHomonymsOnPostgres:
                 assert asset is not None and asset.id == 9203
         finally:
             self._clean(engine)
+
+
+class TestListedSince:
+    """Migration 034 and the bars since the exchange listing, on PostgreSQL."""
+
+    def test_the_date_is_unknown_for_the_stored_listings_and_goes_with_its_source(self, engine):
+        with engine.connect() as connection:
+            known = connection.execute(
+                text("SELECT count(*) FROM asset_listings WHERE listed_since IS NOT NULL")
+            ).scalar()
+        assert known == 0
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text("UPDATE asset_listings SET listed_since = '2024-01-09' WHERE id = 20")
+            )
+
+    async def test_a_date_is_stored_and_read_back(self, engine, database_url):
+        from database.listed_since import ListedSinceRepository
+
+        async_engine = create_async_engine(
+            database_url.replace("postgresql://", "postgresql+asyncpg://"), poolclass=NullPool
+        )
+        factory = async_sessionmaker(async_engine, expire_on_commit=False)
+        dates, query = ListedSinceRepository(factory), QueryService(session_factory=factory)
+        try:
+            stored = await dates.store("AAPL", date(2024, 1, 9), exchange="NASDAQ")
+            assert (stored.listed_since, stored.source) == (date(2024, 1, 9), "manual")
+            refused = await dates.store("AAPL", date(2020, 1, 1), exchange="NASDAQ", source="sec")
+            assert refused.listed_since == date(2024, 1, 9)
+
+            since = await query.get_listed_since("AAPL", exchange="NASDAQ")
+            assert since == date(2024, 1, 9)
+            bars = await query.get_history("AAPL", start_date=since, exchange="NASDAQ")
+            every = await query.get_history("AAPL", exchange="NASDAQ")
+            assert bars and min(session_date(bar["time"]) for bar in bars) >= since
+            assert len(every) > len(bars)  # no bar was deleted
+        finally:
+            await dates.store("AAPL", None, exchange="NASDAQ")
+            await async_engine.dispose()

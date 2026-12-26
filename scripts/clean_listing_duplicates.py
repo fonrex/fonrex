@@ -74,6 +74,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sqlalchemy import exists, text
 from sqlalchemy.orm import aliased
 
+from database.listed_since import MANUAL_SOURCE
 from database.service import DatabaseService
 from historical.yahoo_symbols import YAHOO_PROVIDER, is_trusted_symbol
 from models import Asset, AssetListing, AssetMapping, PriceEOD
@@ -443,6 +444,21 @@ def _hand_over_yahoo_mapping(session, duplicate: AssetListing, kept_id: int) -> 
     return True
 
 
+def _hand_over_listed_since(session, duplicate: AssetListing, kept_id: int) -> None:
+    """Give the exchange listing date of the duplicate to the kept listing.
+
+    The date goes with the row: one set by hand would be lost. The kept listing keeps
+    its own, unless only the one of the duplicate was set by hand.
+    """
+    kept = session.get(AssetListing, kept_id)
+    by_hand = duplicate.listed_since_source == MANUAL_SOURCE
+    if duplicate.listed_since is None:
+        return
+    if kept.listed_since is None or (by_hand and kept.listed_since_source != MANUAL_SOURCE):
+        kept.listed_since = duplicate.listed_since
+        kept.listed_since_source = duplicate.listed_since_source
+
+
 def clean_duplicates(
     session,
     duplicates: list[ListingDuplicate],
@@ -505,6 +521,7 @@ def clean_duplicates(
             price_moves.append(_move_prices(session, listing.id, duplicate.kept_id, series))
         if _hand_over_yahoo_mapping(session, listing, duplicate.kept_id):
             mappings_moved.append(duplicate.duplicate_id)
+        _hand_over_listed_since(session, listing, duplicate.kept_id)
         session.delete(listing)
         # The delete reaches the database before the kept listing becomes primary:
         # an instrument may hold a single primary listing.

@@ -104,6 +104,29 @@ class CleanListingDuplicatesTest(unittest.TestCase):
     def _listing_ids(self) -> list[int]:
         return [listing.id for listing in self.session.query(AssetListing).order_by("id")]
 
+    def test_an_exchange_listing_date_set_by_hand_survives_its_duplicate(self):
+        by_hand, other = (date(2017, 5, 24), "manual"), (date(2010, 1, 22), "sec")
+        for number, (kept_date, duplicate_date, expected) in enumerate(
+            [
+                (None, by_hand, by_hand),
+                (None, other, other),
+                (other, by_hand, by_hand),
+                (by_hand, other, by_hand),
+                (by_hand, None, by_hand),
+            ]
+        ):
+            with self.subTest(kept=kept_date, duplicate=duplicate_date):
+                asset = self._asset(f"US000000000{number}", f"T{number}")
+                kept, duplicate = self._listing(asset, "NMS"), self._listing(asset, "")
+                for listing, stored in ((kept, kept_date), (duplicate, duplicate_date)):
+                    listing.listed_since, listing.listed_since_source = stored or (None, None)
+                self.session.commit()
+
+                self.assertEqual(self._clean(move_prices=False)["listings_deleted"], 1)
+
+                self.session.refresh(kept)
+                self.assertEqual((kept.listed_since, kept.listed_since_source), expected)
+
     def test_reimport_duplicate_is_found_and_deleted_with_its_mappings(self):
         rows = [
             CSVRow(

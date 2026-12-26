@@ -253,7 +253,8 @@ async def resolve_price_series_async(
 
 
 def listing_identity(listing_id: int) -> Select:
-    """Statement returning what identifies a listing: ticker, ISIN, currency, exchange.
+    """Statement returning what identifies a listing: ticker, ISIN, currency, exchange,
+    and the day it started on that exchange (``None``: unknown).
 
     A price answer carries it, so that a client can check which instrument and
     which listing a bare ticker designated.
@@ -264,6 +265,7 @@ def listing_identity(listing_id: int) -> Select:
             Asset.isin,
             AssetListing.currency,
             AssetListing.exchange,
+            AssetListing.listed_since,
         )
         .join(Asset, Asset.id == AssetListing.asset_id)
         .where(AssetListing.id == listing_id)

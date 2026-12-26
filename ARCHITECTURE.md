@@ -233,6 +233,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `database/price_series.py` | The one rule that turns a ticker into a price series (instrument + listing), and the session-date convention of `prices_eod.time`. Used by the API paths that read or write a price series (ingestion, history, EOD, technical indicators, canary price ranges); the Zipline bundle ranks listings with its own query. |
 | `database/isin.py` | `clean_yahoo_isin`: the ISIN field of a Yahoo answer, `None` for a placeholder (`-`, `N/A`…). Shared by the enrichment, the import and the profile write, which refuses metadata whose ISIN is another instrument's. |
 | `database/ticker_suffix.py` | The places named by Yahoo suffixes (`.PA`, `.DE`, `.L`…): exchange codes and currencies. A ticker looked up without its suffix designates a listing on that place only. |
+| `database/listed_since.py` | The day a listing started on its exchange (`asset_listings.listed_since`) and its one writer: a date set by hand is replaced by hand only. |
 | `database/query.py` | Async queries for the history of a listing from `prices_eod` or the `prices_weekly` / `prices_monthly` aggregates. |
 | `database/schemas.py` | Internal Pydantic schemas for database entities (e.g., `PriceEOD`). |
 | `historical/ingestion_service.py` | Orchestration of an ingestion: listing, verified source symbol, missing range, fetch, write, cache invalidation, log. |
@@ -388,7 +389,8 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/apps.json` | OpenBB Workspace pre-assembled dashboards. No key required |
 | GET | `/assets/by-isin/{isin}` | Asset and all its listings by ISIN |
 | GET | `/listings` | Search for listings (ticker/isin/exchange/currency) |
-| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, with the dividend per share of each session (`Dividends`), JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker |
+| PUT | `/listings/{ticker}/listed-since` | Sets by hand the day a listing started on its exchange (`{"listed_since": "2017-05-24"}`, `null` forgets it); `currency` / `exchange` / `isin` choose the listing |
+| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, with the dividend per share of each session (`Dividends`), JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker; `since_listing=true` leaves out the bars of before the day the listing started on its exchange, and answers 422 when that day is unknown |
 | POST | `/cache/clear` | Deletes the cached `/eod` answers (`eod:*` keys) — not the other caches |
 | POST | `/cache/clear/{ticker}` | Deletes the cached `/eod` answers of one ticker |
 | GET | `/cache/stats` | Redis information and the `/eod` entries per ticker |
@@ -402,7 +404,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/stocks/{ticker}/financials` | Legacy aggregator (`financials/service.py`): Yahoo by ticker, then BourseDirect by ISIN, merged; cached 24 h |
 | POST | `/historical/ingest` | Triggering a unit ingestion (`currency` / `exchange` choose the listing; `force_refresh` replaces the series and looks the source symbol up again) |
 | POST | `/historical/ingest/bulk` | Bulk ingestion with concurrency control (the primary listing of each ticker) |
-| GET | `/ticker/{symbol}/history` | OHLCV history of a listing with the dividend per share of each session (`dividend`), read from the database only (no ingestion); `currency` / `exchange` choose the listing |
+| GET | `/ticker/{symbol}/history` | OHLCV history of a listing with the dividend per share of each session (`dividend`), read from the database only (no ingestion); `currency` / `exchange` choose the listing; `since_listing=true` leaves out the bars of before the day the listing started on its exchange, and answers 422 when that day is unknown |
 | GET | `/insider-transactions/{ticker}` | SEC EDGAR insider transactions (Form 4) |
 | GET | `/etf/{isin}/details` | ETF details from JustETF |
 | GET | `/index/{index_name}/constituents` | Index constituents (S&P500, CAC40, NASDAQ100, DAX) |
@@ -508,8 +510,8 @@ What is cached, and for how long:
 
 | Answer | Key | Lifetime | Where the lifetime is set |
 | --- | --- | --- | --- |
-| `GET /eod/{ticker}` | `eod:{TICKER}:{period}:…` | 86 400 s (24 h) | `CacheService`, category `eod` |
-| `GET /ticker/{symbol}/history` | `history:{SYMBOL}:…` | 86 400 s (24 h) | `CacheService`, category `history` |
+| `GET /eod/{ticker}` | `eod:{TICKER}:{period}:…`, with the listing day when `since_listing` is asked | 86 400 s (24 h) | `CacheService`, category `eod` |
+| `GET /ticker/{symbol}/history` | `history:{SYMBOL}:…`, with the listing day when `since_listing` is asked | 86 400 s (24 h) | `CacheService`, category `history` |
 | `GET /fundamental` | `fundamental:{ticker}:{exchange}:{currency}:{fmt}:{providers}` | 3 600 s (1 h) | `use_cases/fundamentals.py` |
 | `GET /fundamental/deep` | `deep:{asset_id}` (every section) | 86 400 s (24 h) | `CacheService`, category `highlights` |
 | `GET /insider-transactions/{ticker}` | `insider_transactions:{TICKER}:limit-{limit}` | 43 200 s (12 h) | `CacheService`, category `insider_transactions` |
@@ -601,6 +603,7 @@ Every file of `alembic/versions/` is listed here (`tests/test_docs_consistency.p
 | 031 | `031_single_asset_mapping.py` | Data correction then guard: an instrument keeps a single mapping of no listing (`asset_listing_id IS NULL`) per provider, one written by hand before the others, then an active one, then the oldest (lowest `id`), and the duplicates that concurrent news requests could store are deleted; the partial unique index `uq_asset_mappings_asset_provider` on `asset_mappings (asset_id, provider_name) WHERE asset_listing_id IS NULL` then refuses a second one. The downgrade drops the index and leaves the data alone. |
 | 032 | `032_prices_eod_dividend.py` | `prices_eod` gains two nullable columns with no default: `dividend` (cash dividend per share, on its ex-date) and `split_ratio`. No bar is rewritten: `NULL` means unknown, `0` none. `price_series_adjustments.scheme` goes from 40 to 80 characters. The downgrade drops the two columns, creates the compression and refresh policies of the prices again with their settings of migration 014, and deletes the recorded schemes longer than 40 characters (their series are fetched again in full). |
 | 033 | `033_estimate_currencies.py` | `earnings_trend` gains two nullable columns with no default, `eps_currency` and `revenue_currency` (Yahoo's own, which may differ from each other). No row is rewritten: `NULL` means unknown until the next enrichment. The downgrade drops them. |
+| 034 | `034_listing_listed_since.py` | `asset_listings` gains two nullable columns with no default, `listed_since` (first session on the exchange) and `listed_since_source` (`manual`: set by hand), kept together by a check. No row is rewritten and no bar is touched: `NULL` means unknown. The downgrade drops them, and the dates set by hand with them. |
 
 ## Vigilance Points
 

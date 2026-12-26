@@ -88,6 +88,21 @@ class QueryService:
             "exchange": row.exchange or None,
         }
 
+    async def get_listed_since(
+        self,
+        ticker: str,
+        currency: Optional[str] = None,
+        exchange: Optional[str] = None,
+        isin: Optional[str] = None,
+    ) -> Optional[date]:
+        """The day the listing started on its exchange, or ``None`` when it is unknown."""
+        series = await self.get_series(ticker, currency, exchange, isin)
+        if not series:
+            return None
+        async with self.async_session() as session:
+            row = (await session.execute(listing_identity(series.listing_id))).first()
+        return row.listed_since if row else None
+
     async def get_asset_id(self, ticker: str) -> Optional[int]:
         """The asset id of a listing, or of a legacy ticker."""
         series = await self.get_series(ticker)

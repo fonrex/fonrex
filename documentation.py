@@ -71,6 +71,12 @@ def get_api_documentation():
                 "required": False,
                 "format": "12 characters, e.g. US6516391066",
             },
+            "since_listing": {
+                "description": "Leave out the bars before the listing started on its exchange "
+                "(422 when that day is unknown)",
+                "required": False,
+                "default": False,
+            },
         },
         "examples": [
             "/eod/TSLA?period=5d",
@@ -167,6 +173,12 @@ def get_api_documentation():
                         "description": "Data resolution (1D, 1W, 1M, daily, weekly, monthly)",
                         "required": False,
                         "default": "1D",
+                    },
+                    "since_listing": {
+                        "description": "Leave out the bars before the listing started on its exchange "
+                        "(422 when that day is unknown)",
+                        "required": False,
+                        "default": False,
                     },
                 },
             },

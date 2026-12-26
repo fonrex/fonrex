@@ -1,4 +1,4 @@
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 from auth.dependencies import (
     get_api_key_from_request,
@@ -6,6 +6,8 @@ from auth.dependencies import (
     require_api_key,
     validate_api_key,
 )
+from database.listed_since import ListedSinceRepository
+from database.query import QueryService
 
 __all__ = [
     "get_api_key_from_request",
@@ -14,6 +16,7 @@ __all__ = [
     "is_auth_enforced",
     "get_database_service",
     "get_query_service",
+    "get_listed_since_repository",
     "get_ingestion_service",
     "get_technical_service",
     "get_cache_service",
@@ -36,6 +39,15 @@ def get_database_service(request: Request):
 
 def get_query_service(request: Request):
     return _required_service(request, "query_service", "QueryService")
+
+
+def get_listed_since_repository(
+    request: Request, query_service: QueryService = Depends(get_query_service)
+) -> ListedSinceRepository:
+    # It writes: never on a schema the API refused at startup (rule 24).
+    if getattr(request.app.state, "db_available", True) is False:
+        raise HTTPException(status_code=503, detail="Database schema unavailable or outdated")
+    return ListedSinceRepository(query_service.async_session)
 
 
 def get_ingestion_service(request: Request):

@@ -7,7 +7,7 @@ This document details the relational and TimescaleDB schema (`models.py`) and th
 The identity of an instrument is separated into three levels:
 
 - `assets` represents the canonical financial instrument. An ISIN should ideally identify a single instrument.
-- `asset_listings` represents a listing of an instrument: ticker, exchange, currency, source, primary/active status.
+- `asset_listings` represents a listing of an instrument: ticker, exchange, currency, source, primary/active status, and the day it started on that exchange (`listed_since`, `NULL` when unknown).
 - `asset_mappings` represents the provider-specific identifiers for an instrument or a listing.
 
 This separation is necessary because:
@@ -133,6 +133,8 @@ erDiagram
         string source
         bool is_primary
         bool is_active
+        date listed_since
+        string listed_since_source
     }
 
     ASSET_MAPPINGS {

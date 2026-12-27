@@ -154,12 +154,13 @@ class DatabaseMaintenance(DatabaseComponent):
         finally:
             session.close()
 
-    def cleanup_old_data(self, days_to_keep=730, dry_run=False):
+    def cleanup_old_data(self, days_to_keep, dry_run=False):
         """
         Delete the prices older than ``days_to_keep`` days and the logs older than 30 days.
 
         ``days_to_keep`` is bounded (``MIN_DAYS_TO_KEEP`` .. ``MAX_DAYS_TO_KEEP``):
         zero or a negative number would delete the whole price history in one call.
+        It has no default: the caller says how much history to keep.
         With ``dry_run`` nothing is deleted: the result counts what would be.
 
         Returns:
@@ -167,7 +168,7 @@ class DatabaseMaintenance(DatabaseComponent):
         """
         return self._cleanup_old_data(days_to_keep, dry_run)
 
-    def _cleanup_old_data(self, days_to_keep=730, dry_run=False):
+    def _cleanup_old_data(self, days_to_keep, dry_run=False):
         """Cleanup implementation."""
         if (
             isinstance(days_to_keep, bool)

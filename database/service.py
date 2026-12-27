@@ -87,7 +87,7 @@ class DatabaseService:
     def get_cached_tickers(self):
         return self.maintenance.get_cached_tickers()
 
-    def cleanup_old_data(self, days_to_keep=730, dry_run=False):
+    def cleanup_old_data(self, days_to_keep, dry_run=False):
         return self.maintenance.cleanup_old_data(days_to_keep, dry_run)
 
     # Asset identity and profile

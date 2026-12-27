@@ -88,10 +88,19 @@ class TestRetention:
         # Logs older than 30 days go with them, recent ones stay.
         assert (result["deleted_usage_logs"], result["deleted_ingest_logs"]) == (1, 1)
 
-    def test_default_keeps_two_years(self, database):
-        database.cleanup_old_data()
+    def test_two_years_are_kept_when_asked(self, database):
+        database.cleanup_old_data(days_to_keep=730)
 
         assert _ages(database) == [0, 1, 29, 30, 31, 400]
+
+    def test_call_without_a_value_is_refused(self, database):
+        """An ingestion loads ten years: a default would delete a part of them unasked."""
+        with pytest.raises(TypeError, match="days_to_keep"):
+            database.cleanup_old_data()
+        with pytest.raises(TypeError, match="days_to_keep"):
+            database.maintenance.cleanup_old_data()
+
+        assert len(_ages(database)) == 8
 
     @pytest.mark.parametrize("days", [0, -1, -3650, 1, MIN_DAYS_TO_KEEP - 1, MAX_DAYS_TO_KEEP + 1])
     def test_value_that_would_empty_the_history_is_refused(self, database, days):
@@ -142,9 +151,17 @@ class TestRoute:
         assert response.status_code == 422
         client.database.cleanup_old_data.assert_not_called()
 
-    def test_default_and_explicit_requests(self, client):
-        assert client.post("/database/cleanup", json={}).status_code == 200
-        client.database.cleanup_old_data.assert_called_with(730, False)
+    @pytest.mark.parametrize("body", [{}, {"dry_run": False}, {"dry_run": True}])
+    def test_request_without_days_to_keep_is_rejected(self, client, body):
+        response = client.post("/database/cleanup", json=body)
+
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", "days_to_keep"]
+        client.database.cleanup_old_data.assert_not_called()
+
+    def test_explicit_requests(self, client):
+        assert client.post("/database/cleanup", json={"days_to_keep": 365}).status_code == 200
+        client.database.cleanup_old_data.assert_called_with(365, False)
 
         client.post("/database/cleanup", json={"days_to_keep": 30, "dry_run": True})
         client.database.cleanup_old_data.assert_called_with(30, True)

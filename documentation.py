@@ -132,7 +132,7 @@ def get_api_documentation():
             "database_cleanup": {
                 "url": "/database/cleanup",
                 "method": "POST",
-                "description": "Delete prices older than days_to_keep days (default 730, minimum 30); dry_run=true only counts",
+                "description": "Delete prices older than days_to_keep days (required, between 30 and 36500); dry_run=true only counts",
             },
             "ticker_stats": {
                 "url": "/database/ticker/<ticker>",

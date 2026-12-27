@@ -19,7 +19,8 @@ class CleanupRequest(BaseModel):
     """What ``POST /database/cleanup`` deletes: prices older than ``days_to_keep`` days."""
 
     # Bounded: 0 or a negative number would delete the whole price history.
-    days_to_keep: int = Field(730, ge=MIN_DAYS_TO_KEEP, le=MAX_DAYS_TO_KEEP)
+    # Required: an ingestion loads ten years, any default would delete a part of them.
+    days_to_keep: int = Field(ge=MIN_DAYS_TO_KEEP, le=MAX_DAYS_TO_KEEP)
     # Count what would be deleted, delete nothing.
     dry_run: bool = False
 

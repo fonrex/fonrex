@@ -397,7 +397,7 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/database/stats` | Database statistics |
 | GET | `/database/tickers` | Tickers that have stored prices, with their first and last dates, row count and last ingestion |
 | GET | `/database/ticker/{ticker}` | Specific ticker statistics in the database |
-| POST | `/database/cleanup` | Deletes prices older than `days_to_keep` days (default 730, between 30 and 36500 — a smaller value is refused, it would empty the history) and logs older than 30 days; `dry_run: true` only counts |
+| POST | `/database/cleanup` | Deletes prices older than `days_to_keep` days (required, between 30 and 36500 — a smaller value is refused, it would empty the history) and logs older than 30 days; `dry_run: true` only counts |
 | GET | `/fundamental` | Multi-provider fundamentals (see below), cached 1 hour |
 | GET | `/fundamental/deep` | Deep fundamentals (highlights, financial statements, earnings, ratings) |
 | GET | `/stocks` | Legacy: name, sector and price of ten US large caps, read from Yahoo at each call |
@@ -633,7 +633,7 @@ Every file of `alembic/versions/` is listed here (`tests/test_docs_consistency.p
 Behaviours observed in the code that a reader should not have to discover. They are not rules to preserve: each one is a candidate for a fix, and this list must shrink with them.
 
 - **`/eod` and stale prices.** `GET /eod/{ticker}` ingests only when it finds nothing; refreshing a series is an explicit `POST /historical/ingest`. The gap detection considers a series up to date when its last bar is today's or yesterday's.
-- **Retention.** `POST /database/cleanup` keeps 730 days by default while an ingestion loads ten years: calling it with the default removes most of what was ingested. `news_articles` is never purged.
+- **Retention.** `POST /database/cleanup` applies one `days_to_keep` to every listing, and an ingestion loads ten years by default: a smaller value removes a part of what was ingested (`dry_run: true` counts it first). `news_articles` is never purged.
 - **Cache administration.** `POST /cache/clear` only removes `/eod` answers.
 - **Yahoo outside the verified symbol.** The delayed quote of `/quote` and `/quotes`, the Yahoo news provider and `/stocks/*` ask Yahoo for the ticker as typed. For a ticker that names another instrument on Yahoo, they describe that other instrument. The end-of-day prices, `/fundamental`, `/fundamental/deep` and the enrichment started by the import do not have this flaw.
 - **Ambiguous tickers.** Without `currency` / `exchange`, a ticker shared by several listings resolves to one of them by rule, not by intent, and not by the same rule for prices and for fundamentals (see [Identity Resolution](docs/data-model.md#identity-resolution)); the bulk ingestion, the technical and real-time routes, `/fundamental/deep` and the Zipline bundle cannot name a listing.

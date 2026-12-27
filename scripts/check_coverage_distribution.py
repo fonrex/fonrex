@@ -44,6 +44,9 @@ MODULE_THRESHOLDS = {
     "database/query.py": 70.0,
     # Day a listing started on its exchange: one set by hand is never overwritten.
     "database/listed_since.py": 100.0,
+    # Upcoming ex-dividend and earnings dates: the window, and why a date is not known.
+    "database/event_calendar.py": 100.0,
+    "financials/enrichment/event_dates.py": 100.0,
     "database/technical.py": 95.0,
     "technical/indicator_service.py": 70.0,
     "use_cases/fundamentals.py": 75.0,

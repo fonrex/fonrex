@@ -4511,8 +4511,8 @@ class TestEventCalendarOnPostgres:
             asked = await calendar.read(**window, tickers=["AAPL", "NOPE"])
             assert [event.ticker for event in asked.events] == ["AAPL"]
             assert [(item.ticker, item.reason.value) for item in asked.missing] == [
-                ("AAPL", "past"),
                 ("NOPE", "unknown_ticker"),
+                ("AAPL", "past"),
             ]
         finally:
             with engine.begin() as connection:

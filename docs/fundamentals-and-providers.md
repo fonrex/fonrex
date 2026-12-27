@@ -89,6 +89,7 @@ Boursorama and ZoneBourse publish estimates for the current fiscal year, GoogleF
 - **Earnings**: Yahoo's `earningsTimestampStart` and `earningsTimestampEnd`, dated at the exchange (`financials/enrichment/event_dates.py`). `earningsTimestamp` is often the last report, not the next one (9 of 20 companies measured on 2026-12-27), and is never read. `estimated` is Yahoo's `isEarningsDateEstimate`. A report expected between two days counts as soon as one of them is in the window.
 - **Dividends**: the last ex-date Yahoo gives, which is often past until the next one is declared. `pay_date` is left out when it is before the ex-date: Yahoo may keep the payment of an earlier dividend. `estimated` is `null`: Yahoo does not say it.
 - **Unknown dates**: `missing` gives, for each ticker asked by name, the dates not known and why (`unknown_ticker`, `not_read`, `not_published`, `past`). Without `tickers`, it is empty.
+- **Tickers**: `events` and `missing` name a listing by its own ticker (`AIR`), once even when several tickers of the request name it; `asked_as` gives those tickers (`["AIR", "AIR.PA"]`).
 
 ### The Quarters Yahoo Does Not Keep
 

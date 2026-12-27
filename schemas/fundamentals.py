@@ -66,6 +66,12 @@ class HighlightsSchema(BaseModel):
     dividend_pay_date: Optional[date] = None
     payout_ratio: Optional[Decimal] = None
 
+    # Next earnings report
+    next_earnings_start: Optional[date] = None
+    next_earnings_end: Optional[date] = None
+    next_earnings_estimated: Optional[bool] = None
+    event_dates_read_at: Optional[datetime] = None
+
     # Technical
     beta: Optional[Decimal] = None
     week_52_high: Optional[Decimal] = None

@@ -7,8 +7,8 @@ known is reported with the reason, never left out silently.
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
-from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
@@ -34,17 +34,18 @@ class MissingReason(str, Enum):
 @dataclass(frozen=True)
 class CalendarEvent:
     type: EventType
-    date: date
-    date_end: date
+    date: dt.date
+    date_end: dt.date
     estimated: bool | None
-    pay_date: date | None
+    pay_date: dt.date | None
     ticker: str
     name: str | None
     isin: str | None
     exchange: str | None
     currency: str | None
     source: str | None
-    read_at: datetime | None
+    read_at: dt.datetime | None
+    asked_as: tuple[str, ...] = ()  # the tickers of the request that named this listing
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,8 @@ class MissingDate:
     ticker: str
     type: EventType | None
     reason: MissingReason
-    last_known: date | None = None
+    last_known: dt.date | None = None
+    asked_as: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,7 +124,7 @@ def _preferred_listings():
     return select(ranked.c.id).where(ranked.c.rank == 1)
 
 
-def _in_window(types: tuple[EventType, ...], start: date, end: date):
+def _in_window(types: tuple[EventType, ...], start: dt.date, end: dt.date):
     conditions = []
     if EventType.EX_DIVIDEND in types:
         conditions.append(FundamentalsHighlights.dividend_ex_date.between(start, end))
@@ -130,13 +132,20 @@ def _in_window(types: tuple[EventType, ...], start: date, end: date):
         conditions.append(
             and_(
                 FundamentalsHighlights.next_earnings_start <= end,
-                FundamentalsHighlights.next_earnings_end >= start,
+                # As _event() reads the row: without an end, the report has one day.
+                func.coalesce(
+                    FundamentalsHighlights.next_earnings_end,
+                    FundamentalsHighlights.next_earnings_start,
+                )
+                >= start,
             )
         )
     return or_(*conditions)
 
 
-def _event(row: Any, kind: EventType) -> CalendarEvent | None:
+def _event(
+    row: Any, kind: EventType, asked_as: tuple[str, ...] = ()
+) -> CalendarEvent | None:
     """The event of one kind of a row, or ``None`` when its date is not known."""
     if kind is EventType.EX_DIVIDEND:
         first = last = row.dividend_ex_date
@@ -162,6 +171,7 @@ def _event(row: Any, kind: EventType) -> CalendarEvent | None:
         currency=row.currency or None,
         source=row.source,
         read_at=row.event_dates_read_at,
+        asked_as=asked_as,
     )
 
 
@@ -173,18 +183,21 @@ class EventCalendarRepository:
 
     async def read(
         self,
-        start: date,
-        end: date,
+        start: dt.date,
+        end: dt.date,
         *,
         types: tuple[EventType, ...] = tuple(EventType),
         tickers: list[str] | None = None,
-        today: date,
+        today: dt.date,
     ) -> EventCalendar:
         """The events between ``start`` and ``end`` (both included), by date.
 
         An earnings report expected between two days is given as soon as one of them is in
         the window. ``missing`` is filled for the tickers asked by name only: the whole
         catalogue holds many instruments without any event (funds, indices).
+
+        Two tickers may name one listing (``AIR`` and ``AIR.PA``): it is given once, under
+        its own ticker, and ``asked_as`` holds the tickers of the request.
         """
         async with self.session_factory() as session:
             if tickers is None:
@@ -194,45 +207,55 @@ class EventCalendarRepository:
                     _in_window(types, start, end),
                 )
                 rows = (await session.execute(statement)).all()
-                asked: dict[str, int | None] = {}
+                names: dict[int, tuple[str, ...]] = {}
+                unknown: list[str] = []
             else:
-                asked = {}
+                names, unknown = {}, []
                 for ticker in tickers:
                     series = await resolve_price_series_async(session, ticker)
-                    asked[ticker] = series.listing_id if series else None
-                listing_ids = {listing for listing in asked.values() if listing is not None}
-                statement = _dates_of_listings().where(AssetListing.id.in_(listing_ids))
-                rows = (await session.execute(statement)).all() if listing_ids else []
+                    if series is None:
+                        unknown.append(ticker)
+                    else:
+                        names[series.listing_id] = (*names.get(series.listing_id, ()), ticker)
+                statement = _dates_of_listings().where(AssetListing.id.in_(names))
+                rows = (await session.execute(statement)).all() if names else []
 
         events = [
             event
             for row in rows
             for kind in types
-            if (event := _event(row, kind)) and event.date <= end and event.date_end >= start
+            if (event := _event(row, kind, names.get(row.listing_id, ())))
+            and event.date <= end
+            and event.date_end >= start
         ]
         events.sort(key=lambda event: (event.date, event.ticker, event.type.value))
-        by_listing = {row.listing_id: row for row in rows}
         missing = [
-            item
-            for ticker, listing_id in asked.items()
-            for item in _missing(ticker, by_listing.get(listing_id), types, start, today)
+            MissingDate(ticker, None, MissingReason.UNKNOWN_TICKER, asked_as=(ticker,))
+            for ticker in unknown
         ]
+        by_listing = {row.listing_id: row for row in rows}
+        for listing_id, asked_as in names.items():
+            missing += _missing(by_listing[listing_id], asked_as, types, start, today)
         return EventCalendar(events=events, missing=missing)
 
 
 def _missing(
-    ticker: str, row: Any | None, types: tuple[EventType, ...], start: date, today: date
+    row: Any,
+    asked_as: tuple[str, ...],
+    types: tuple[EventType, ...],
+    start: dt.date,
+    today: dt.date,
 ) -> list[MissingDate]:
-    """Why a ticker asked by name has no upcoming date, by type of event."""
-    if row is None:
-        return [MissingDate(ticker, None, MissingReason.UNKNOWN_TICKER)]
+    """Why a listing asked by name has no upcoming date, by type of event."""
     missing = []
     for kind in types:
         event = _event(row, kind)
         if event is None:
             never_read = row.event_dates_read_at is None
             reason = MissingReason.NOT_READ if never_read else MissingReason.NOT_PUBLISHED
-            missing.append(MissingDate(ticker, kind, reason))
+            missing.append(MissingDate(row.ticker, kind, reason, asked_as=asked_as))
         elif event.date_end < min(today, start):
-            missing.append(MissingDate(ticker, kind, MissingReason.PAST, event.date))
+            missing.append(
+                MissingDate(row.ticker, kind, MissingReason.PAST, event.date, asked_as=asked_as)
+            )
     return missing

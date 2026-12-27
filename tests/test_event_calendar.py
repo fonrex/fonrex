@@ -210,9 +210,40 @@ class TestCalendarRoute:
         answer = client.get(f"/calendar?type=earnings&{window}{tickers}").json()
         assert bool(answer["events"]) is found
 
-    def test_one_type_of_event(self, client):
-        answer = client.get("/calendar?type=earnings").json()
-        assert {event["type"] for event in answer["events"]} == {"earnings"}
+    @pytest.mark.parametrize("kind", ["earnings", "ex_dividend"])
+    def test_one_type_of_event(self, client, kind):
+        answer = client.get(f"/calendar?type={kind}").json()
+        assert {event["type"] for event in answer["events"]} == {kind}
+
+    @pytest.mark.parametrize("tickers", ["", "&tickers=AAPL"])
+    def test_a_report_stored_without_an_end_has_one_day(self, client, catalogue, tickers):
+        with catalogue() as session:
+            row = session.query(FundamentalsHighlights).filter_by(asset_id=2).one()
+            row.next_earnings_end = None
+            session.commit()
+        window = "from=2027-01-24&to=2027-01-24"
+        (event,) = client.get(f"/calendar?type=earnings&{window}{tickers}").json()["events"]
+        assert (event["ticker"], event["date_end"]) == ("AAPL", "2027-01-24")
+
+    def test_two_tickers_of_one_listing_give_it_once(self, client, catalogue):
+        with catalogue() as session:
+            session.add(Asset(id=7, ticker="AIR", name="Airbus", isin="NL0000235190"))
+            session.add(AssetListing(id=70, asset_id=7, ticker="AIR", currency="EUR",
+                                     exchange="PAR", is_primary=True))
+            session.flush()
+            session.add(
+                FundamentalsHighlights(asset_id=7, fetched_at=READ_AT, event_dates_read_at=READ_AT,
+                                       next_earnings_start=date(2027, 1, 5),
+                                       next_earnings_end=date(2027, 1, 5))
+            )
+            session.commit()
+        answer = client.get("/calendar?tickers=AIR,AIR.PA,NOPE").json()
+        (event,) = answer["events"]
+        assert (event["ticker"], event["asked_as"]) == ("AIR", ["AIR", "AIR.PA"])
+        assert [(m["ticker"], m["reason"], m["asked_as"]) for m in answer["missing"]] == [
+            ("NOPE", "unknown_ticker", ["NOPE"]),
+            ("AIR", "not_published", ["AIR", "AIR.PA"]),
+        ]
 
     def test_the_limit_keeps_the_earliest_and_says_how_many_there_are(self, client):
         answer = client.get("/calendar?limit=1").json()

@@ -31,12 +31,17 @@ class CalendarEventInfo(BaseModel):
     read_at: Optional[dt.datetime] = Field(
         None, description="When the date was read from the source; null when not recorded"
     )
+    asked_as: List[str] = Field(
+        ..., description="Tickers of the request naming this listing; empty without `tickers`"
+    )
 
 
 class MissingDateInfo(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    ticker: str = Field(..., description="Ticker as asked")
+    ticker: str = Field(
+        ..., description="Ticker of the listing, as in `events`; as asked when it is unknown"
+    )
     type: Optional[EventType] = Field(None, description="Null when the ticker itself is unknown")
     reason: MissingReason = Field(
         ...,
@@ -46,6 +51,7 @@ class MissingDateInfo(BaseModel):
         ),
     )
     last_known: Optional[dt.date] = None
+    asked_as: List[str] = Field(..., description="Tickers of the request naming this listing")
 
 
 class CalendarResponse(BaseModel):

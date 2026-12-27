@@ -277,6 +277,15 @@ class TestPydanticSchemas(unittest.TestCase):
         self.assertEqual(schema.shares_outstanding, 777000000)
         self.assertEqual(schema.source, "yfinance")
 
+    def test_highlights_schema_keeps_the_event_dates(self):
+        data = {
+            "next_earnings_start": "2027-01-28",
+            "next_earnings_end": "2027-01-29",
+            "next_earnings_estimated": True,
+            "event_dates_read_at": "2026-12-27T08:00:00Z",
+        }
+        self.assertEqual(HighlightsSchema(**data).model_dump(mode="json", exclude_unset=True), data)
+
     def test_highlights_schema_all_none(self):
         schema = HighlightsSchema()
         self.assertIsNone(schema.market_cap)

@@ -12,6 +12,7 @@ Measured on 20 companies on 2026-12-27 (issue #114):
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from datetime import date, datetime, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -37,7 +38,7 @@ def _local_day(value: object, zone: tzinfo) -> date | None:
         return None
 
 
-def next_earnings(info: dict) -> dict[str, date | bool | None]:
+def next_earnings(info: Mapping[str, object]) -> dict[str, date | bool | None]:
     """The stored columns of the next earnings report; all ``None`` when Yahoo gives none.
 
     The instant is dated at the exchange: a report at 08:30 in Sydney is still the day

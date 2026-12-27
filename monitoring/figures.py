@@ -12,8 +12,8 @@ pounds. ``quantity_of`` tells them apart, so that a consensus never mixes them.
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
-from typing import Any
+from decimal import Decimal
+from typing import SupportsFloat
 
 from monitoring.units import to_ratio
 
@@ -43,8 +43,8 @@ PROVIDER_FIELD_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
         "gross_margin": ("grossMargins",),
         "quarterly_revenue_growth_yoy": ("revenueGrowth",),
         "quarterly_earnings_growth_yoy": ("earningsGrowth",),
-        "eps": ("trailingEps", "eps"),
-        "eps_forward": ("forwardEps",),
+        "eps": ("trailingEps", "eps", "epsTrailingTwelveMonths"),
+        "eps_forward": ("forwardEps", "epsForward"),
         "beta": ("beta",),
         "short_percent_float": ("shortPercentOfFloat",),
         "payout_ratio": ("payoutRatio", "payout_ratio"),
@@ -79,17 +79,30 @@ AMOUNT_FIELDS = _PER_SHARE_FIELDS | {"price", "target_price", "week_52_high", "w
 _MAJOR_UNITS = {"GBX": "GBP", "ZAC": "ZAR", "ILA": "ILS"}
 
 
-def _value(obj: Any, key: str) -> Any:
+class CheckedAnswer(dict[str, object]):
+    """The answer of a provider, with the figures the consensus removed from it.
+
+    ``outliers`` (checked field -> ratio) is no key of the answer: ``fmt=raw`` does not
+    show it. A stored figure is compared with these values too: when two sources disagree
+    both are cleared, and nothing would be left to judge the stored one by.
+    """
+
+    def __init__(self, answer: dict[str, object], outliers: dict[str, Decimal]) -> None:
+        super().__init__(answer)
+        self.outliers = outliers
+
+
+def _value(obj: object, key: str) -> object:
     return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
-def to_number(value: Any) -> Decimal | None:
-    """A value as a ``Decimal``; ``None`` when it is not a number (text, NaN)."""
-    if value is None:
+def to_number(value: object) -> Decimal | None:
+    """A value as a ``Decimal``; ``None`` when it is not a number (text, boolean, NaN)."""
+    if isinstance(value, bool) or not isinstance(value, (str, SupportsFloat)):
         return None
     try:
         number = Decimal(str(float(value)))
-    except (ValueError, TypeError, InvalidOperation):
+    except (ValueError, TypeError):
         return None
     return None if number.is_nan() else number
 
@@ -100,7 +113,7 @@ def field_keys(provider: str, field: str) -> tuple[str, ...]:
     return (field,) if keys is None else keys.get(field, ())
 
 
-def read_figure(provider: str, obj: Any, field: str) -> Decimal | None:
+def read_figure(provider: str, obj: object, field: str) -> Decimal | None:
     """A checked field of a provider answer, in the unit of the ranges (ratio)."""
     for key in field_keys(provider, field):
         number = to_number(_value(obj, key))
@@ -109,7 +122,7 @@ def read_figure(provider: str, obj: Any, field: str) -> Decimal | None:
     return None
 
 
-def clear_figure(provider: str, obj: Any, field: str) -> None:
+def clear_figure(provider: str, obj: object, field: str) -> None:
     """Set a rejected field to ``None`` under every key of the answer that holds it."""
     for key in field_keys(provider, field):
         if isinstance(obj, dict):
@@ -119,23 +132,26 @@ def clear_figure(provider: str, obj: Any, field: str) -> None:
             setattr(obj, key, None)
 
 
-def _currency(value: Any) -> str | None:
+def _currency(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     code = value.strip()
     return "GBX" if code == "GBp" else code.upper()
 
 
-def quantity_of(provider: str, obj: Any, field: str) -> tuple[str, str | None]:
+def quantity_of(provider: str, obj: object, field: str) -> tuple[str, str | None] | None:
     """What a figure measures: its nature and, for an amount, its currency.
 
-    Two figures of a field are compared only when both are equal. An amount whose
-    currency is not given is compared with those that do not give it either.
+    Two figures of a field are compared only when both are equal. ``None`` for an amount
+    whose currency is not given: it is compared with nothing, since two such amounts may
+    be in pence and in pounds.
     """
     nature = OTHER_QUANTITIES.get(provider, {}).get(field, "trailing")
     if field not in AMOUNT_FIELDS:
         return nature, None
     currency = _currency(_value(obj, "currency"))
-    if provider == YAHOO and field in _PER_SHARE_FIELDS and currency:
+    if currency is None:
+        return None
+    if provider == YAHOO and field in _PER_SHARE_FIELDS:
         currency = _MAJOR_UNITS.get(currency, currency)
     return nature, currency

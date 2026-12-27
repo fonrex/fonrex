@@ -24,7 +24,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from monitoring.figures import (
-    AMOUNT_FIELDS,
+    CheckedAnswer,
     clear_figure,
     quantity_of,
     read_figure,
@@ -134,7 +134,8 @@ class ValidationLayer:
         An invalid value is replaced by None in the object and logged in
         provider_health_log.
 
-        Returns the cleaned results (objects changed in place).
+        Returns the cleaned results (objects changed in place; an answer that lost
+        a figure to the consensus is returned as a ``CheckedAnswer``).
         """
         try:
             # Collect the comparable values: {(field, quantity): {provider: Decimal}}
@@ -144,9 +145,9 @@ class ValidationLayer:
                     continue
                 for field in _VALIDATABLE_FIELDS:
                     val = read_figure(provider_name, obj, field)
-                    if val is not None:
-                        key = (field, quantity_of(provider_name, obj, field))
-                        comparable_values.setdefault(key, {})[provider_name] = val
+                    quantity = quantity_of(provider_name, obj, field)
+                    if val is not None and quantity is not None:
+                        comparable_values.setdefault((field, quantity), {})[provider_name] = val
 
             # Consensus of each quantity
             consensus_by_quantity: Dict[Tuple[str, Any], Optional[Decimal]] = {
@@ -156,6 +157,7 @@ class ValidationLayer:
 
             # Check each (provider, field) and collect the logs
             pending_logs: List[ValidationLogEntry] = []
+            outliers: Dict[str, Dict[str, Decimal]] = {}
 
             for provider_name, obj in results.items():
                 if obj is None or (isinstance(obj, dict) and obj.get("error")):
@@ -216,6 +218,7 @@ class ValidationLayer:
                             field, val, consensus, provider_name
                         )
                         if cons_status == "outlier":
+                            outliers.setdefault(provider_name, {})[field] = val
                             clear_figure(provider_name, obj, field)
                             pending_logs.append(
                                 self._make_log_entry(
@@ -252,6 +255,11 @@ class ValidationLayer:
                         )
                     )
 
+            # Kept beside the answers, for the figures stored in the database
+            for provider_name, removed in outliers.items():
+                if isinstance(results[provider_name], dict):
+                    results[provider_name] = CheckedAnswer(results[provider_name], removed)
+
             # Batch insert logs
             await self._batch_log(pending_logs)
 
@@ -276,13 +284,15 @@ class ValidationLayer:
             value: the stored figure, already a ratio.
             answer: the answer of the provider for this request, which gives the
                     currency of the amounts (without one, only the range is checked).
-            results: the checked answers of every provider.
+            results: the checked answers of every provider. The figures the consensus
+                     removed from them count: with two sources that disagree, both
+                     are cleared, and the stored figure must agree with the other one.
         """
         number = to_number(value)
         if self._check_range(field, number)[0] != "ok" or number is None:
             return False
         quantity = quantity_of(provider, answer, field)
-        if field in AMOUNT_FIELDS and quantity[1] is None:
+        if quantity is None:
             return True
         comparable = {provider: number}
         for name, obj in results.items():
@@ -292,6 +302,8 @@ class ValidationLayer:
             if isinstance(obj, dict) and obj.get("error"):
                 continue
             other = read_figure(name, obj, field)
+            if other is None and isinstance(obj, CheckedAnswer):
+                other = obj.outliers.get(field)
             if other is not None and quantity_of(name, obj, field) == quantity:
                 comparable[name] = other
         consensus = self._compute_consensus(field, comparable)

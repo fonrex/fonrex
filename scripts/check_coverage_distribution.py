@@ -34,6 +34,8 @@ MODULE_THRESHOLDS = {
     "historical/yahoo_symbols.py": 96.0,
     "monitoring/canary_catalog.py": 82.0,
     "monitoring/canary_monitor.py": 44.0,
+    # Keys, units and quantities of the checked figures: every branch tested.
+    "monitoring/figures.py": 100.0,
     "monitoring/price_ranges.py": 85.0,
     "realtime/connection_manager.py": 80.0,
     "technical/calculation_engine.py": 70.0,

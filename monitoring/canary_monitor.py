@@ -248,6 +248,19 @@ class CanaryMonitor:
                 checked_at=now,
             )
 
+        if not value.is_finite():
+            # Yahoo publishes "Infinity" for some P/E: the columns hold no infinity,
+            # and one such value would lose the whole batch.
+            return CanaryCheckResult(
+                provider=provider,
+                ticker=ticker,
+                field=field,
+                expected_min=Decimal(str(exp_min)),
+                expected_max=Decimal(str(exp_max)),
+                status=HealthStatus.out_of_range,
+                checked_at=now,
+            )
+
         fval = float(value)
         if fval < exp_min or fval > exp_max:
             # Compute deviation from nearest bound

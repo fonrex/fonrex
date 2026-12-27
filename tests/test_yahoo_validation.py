@@ -24,8 +24,10 @@ from monitoring.figures import (
     OTHER_QUANTITIES,
     PROVIDER_FIELD_KEYS,
     YAHOO_CHECKED_FIELDS,
+    clear_figure,
     quantity_of,
     read_figure,
+    to_number,
 )
 from monitoring.units import PROVIDER_PERCENT_FIELDS
 from monitoring.validation_layer import FIELD_RANGES, ValidationLayer
@@ -176,6 +178,7 @@ class TestRejectedFiguresAreNotServed:
 
         yahoo = results["YahooFinance"]
         assert yahoo["eps"] is None and yahoo["trailingEps"] is None
+        assert yahoo["epsTrailingTwelveMonths"] is None
         assert yahoo["payout_ratio"] is None and yahoo["payoutRatio"] is None
         document = FinancialsFormatter.to_eodhd(results)
         assert document["Highlights"]["EarningsShare"] is None
@@ -221,6 +224,29 @@ class TestStoredFigures:
         document = FinancialsFormatter.to_eodhd({**results, "highlights": {"pe_ratio": 37.0}})
         assert document["Highlights"]["PERatio"] == 37.0
         assert document["Sources"]["Highlights"]["PERatio"] == "database"
+
+    @pytest.mark.parametrize(("stored", "served"), [(120.0, None), (26.0, 26.0)])
+    async def test_two_sources_that_reject_each_other_still_judge_it(
+        self, monkeypatch, stored, served
+    ):
+        """Both are cleared: nothing was left to compare the stored figure with."""
+        results = await run(
+            monkeypatch, changed("AAPL", trailingPE=120.0), GoogleFinance={"pe_ratio": 25.0}
+        )
+        assert results["YahooFinance"]["trailingPE"] is None
+        assert results["GoogleFinance"]["pe_ratio"] is None
+        # The raw answer does not show the figure removed.
+        assert "25.0" not in json.dumps(results["GoogleFinance"])
+
+        document = FinancialsFormatter.to_eodhd({**results, "highlights": {"pe_ratio": stored}})
+
+        assert document["Highlights"]["PERatio"] == served
+
+    def test_a_stored_yield_is_already_a_ratio(self):
+        """0.60 is 60 %, out of range; divided by 100 again, it would pass."""
+        for stored, served in ((0.0031, 0.0031), (0.60, None)):
+            document = FinancialsFormatter.to_eodhd({"highlights": {"dividend_yield": stored}})
+            assert document["Highlights"]["DividendYield"] == served
 
     def test_a_stored_figure_out_of_range_is_not_served(self):
         document = FinancialsFormatter.to_eodhd(
@@ -276,6 +302,14 @@ class TestOnlyTheSameQuantitiesAreCompared:
         assert results["YahooFinance"]["fiftyTwoWeekHigh"] == info["fiftyTwoWeekHigh"]
         assert results["Investing"]["week_52_high"] is None
 
+    async def test_amounts_of_unknown_currency_are_not_compared(self):
+        """Without ``provider``, the runner leaves the currency of the scraped pages out."""
+        results = await ValidationLayer().validate_results(
+            "ULVR.L", {"Barrons": {"eps": 369.0}, "Investing": {"eps": 3.69}}
+        )
+
+        assert results == {"Barrons": {"eps": 369.0}, "Investing": {"eps": 3.69}}
+
     def test_yahoo_gives_the_earnings_per_share_of_london_in_pounds(self):
         info = yahoo_info("ULVR.L")
 
@@ -285,6 +319,33 @@ class TestOnlyTheSameQuantitiesAreCompared:
         )
         assert quantity_of("YahooFinance", info, "eps") == ("trailing", "GBP")
         assert quantity_of("YahooFinance", info, "target_price") == ("trailing", "GBX")
+
+
+def test_a_boolean_is_not_a_figure():
+    assert to_number(True) is None
+    assert to_number(False) is None
+
+
+def test_a_figure_of_an_object_is_cleared_where_it_exists():
+    metrics = FinancialMetrics(eps=3.0)
+
+    clear_figure("YahooFinance", metrics, "eps")
+
+    assert metrics.eps is None
+    assert not hasattr(metrics, "trailingEps")
+
+    answer = {"trailingEps": 3.0}
+    clear_figure("YahooFinance", answer, "eps")
+    assert answer == {"trailingEps": None}
+
+
+def test_the_canary_reports_an_infinite_figure_without_storing_it():
+    result = CanaryMonitor()._check_canary_value(
+        "YahooFinance", "TSLA", "pe_ratio", Decimal("Infinity"), 30.0, 800.0
+    )
+
+    assert result.status == HealthStatus.out_of_range
+    assert result.value_received is None and result.deviation_pct is None
 
 
 async def test_the_canary_reads_the_keys_of_yahoo(monkeypatch):

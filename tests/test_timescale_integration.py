@@ -4452,3 +4452,80 @@ class TestListedSince:
         finally:
             await dates.store("AAPL", None, exchange="NASDAQ")
             await async_engine.dispose()
+
+
+class TestEventCalendarOnPostgres:
+    """Migration 035 and the reader of ``/calendar``, on PostgreSQL."""
+
+    COLUMNS = (
+        "next_earnings_start",
+        "next_earnings_end",
+        "next_earnings_estimated",
+        "event_dates_read_at",
+    )
+
+    def _columns(self, engine):
+        with engine.connect() as connection:
+            return set(
+                connection.execute(
+                    text("""
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_name = 'fundamentals_highlights'
+                    """)
+                ).scalars()
+            )
+
+    async def test_the_events_are_read_by_date(self, engine, database_url):
+        from database.event_calendar import EventCalendarRepository, EventType
+
+        async_engine = create_async_engine(
+            database_url.replace("postgresql://", "postgresql+asyncpg://"), poolclass=NullPool
+        )
+        calendar = EventCalendarRepository(async_sessionmaker(async_engine, expire_on_commit=False))
+        window = {"start": date(2030, 1, 1), "end": date(2030, 1, 31), "today": date(2030, 1, 1)}
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("""
+                        INSERT INTO fundamentals_highlights
+                            (id, asset_id, fetched_at, source, dividend_ex_date,
+                             next_earnings_start, next_earnings_end, next_earnings_estimated,
+                             event_dates_read_at)
+                        VALUES
+                            (9351, 1, '2039-12-01', 'yfinance', '2030-01-09', NULL, NULL, NULL,
+                             '2029-12-01'),
+                            (9352, 2, '2038-12-01', 'yfinance', '2030-01-02', NULL, NULL, NULL,
+                             '2029-12-01'),
+                            (9353, 2, '2039-12-01', 'yfinance', '2029-11-12', '2029-12-30',
+                             '2030-01-03', true, '2029-12-01')
+                    """)
+                )
+            every = await calendar.read(**window)
+            assert [(event.type, event.date) for event in every.events] == [
+                (EventType.EARNINGS, date(2029, 12, 30)),
+                (EventType.EX_DIVIDEND, date(2030, 1, 9)),
+            ]
+            assert every.events[0].estimated is True
+            assert every.events[1].ticker == "VWRA"  # its primary listing
+
+            asked = await calendar.read(**window, tickers=["AAPL", "NOPE"])
+            assert [event.ticker for event in asked.events] == ["AAPL"]
+            assert [(item.ticker, item.reason.value) for item in asked.missing] == [
+                ("AAPL", "past"),
+                ("NOPE", "unknown_ticker"),
+            ]
+        finally:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM fundamentals_highlights WHERE id IN (9351, 9352, 9353)")
+                )
+            await async_engine.dispose()
+
+    def test_the_downgrade_drops_the_columns_and_the_upgrade_adds_them(self, engine, database_url):
+        assert set(self.COLUMNS) <= self._columns(engine)
+        _alembic(database_url, "downgrade", "034")
+        try:
+            assert not set(self.COLUMNS) & self._columns(engine)
+        finally:
+            _alembic(database_url, "upgrade", "head")
+        assert set(self.COLUMNS) <= self._columns(engine)

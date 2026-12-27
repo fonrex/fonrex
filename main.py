@@ -65,6 +65,7 @@ from realtime.worker import RealtimePriceWorker
 from risk.service import RiskService
 from routers.admin import router as admin_router
 from routers.assets import router as assets_router
+from routers.calendar import router as calendar_router
 from routers.cot import router as cot_router
 from routers.esef import router as esef_router
 from routers.factors import router as factors_router
@@ -179,6 +180,7 @@ app.include_router(valuation_router)
 app.include_router(technical_router)
 app.include_router(historical_router)
 app.include_router(assets_router)
+app.include_router(calendar_router)
 app.include_router(fundamentals_router)
 app.include_router(specialized_router)
 app.include_router(realtime_router)

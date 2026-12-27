@@ -160,6 +160,7 @@ class FundamentalsRepository(DatabaseComponent):
                     col.name: (
                         float(getattr(highlight, col.name))
                         if getattr(highlight, col.name) is not None
+                        and not isinstance(getattr(highlight, col.name), bool)
                         and hasattr(getattr(highlight, col.name), "__float__")
                         else getattr(highlight, col.name)
                     )

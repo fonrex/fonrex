@@ -362,6 +362,28 @@ class TestFetchHighlights(_DatabaseTestCase):
         self.assertEqual(highlight.dividend_pay_date, date(2026, 8, 14))
         self.assertEqual(highlight.shares_short_date, date(2026, 9, 15))
 
+    def test_the_next_earnings_date_is_stored_then_forgotten_with_yahoo(self):
+        info = _make_mock_ticker().info
+        info.update(
+            earningsTimestampStart=1801170000,  # 2027-01-28 21:00 UTC
+            earningsTimestampEnd=1801170000,
+            isEarningsDateEstimate=True,
+            exchangeTimezoneName="America/New_York",
+        )
+        self.enricher._fetch_highlights(1, info)
+        highlight = self.Session().query(FundamentalsHighlights).filter_by(asset_id=1).one()
+        self.assertEqual(highlight.next_earnings_start, date(2027, 1, 28))
+        self.assertEqual(highlight.next_earnings_end, date(2027, 1, 28))
+        self.assertIs(highlight.next_earnings_estimated, True)
+        self.assertIsNotNone(highlight.event_dates_read_at)
+
+        # Yahoo gives none any more: an old date is not kept as the next one.
+        del info["earningsTimestampStart"]
+        self.enricher._fetch_highlights(1, info)
+        highlight = self.Session().query(FundamentalsHighlights).filter_by(asset_id=1).one()
+        self.assertIsNone(highlight.next_earnings_start)
+        self.assertIsNone(highlight.next_earnings_estimated)
+
     def test_roic_is_never_read_from_yahoo(self):
         """Issue #65: the ROIC of a fiscal year is the one of GET /ratios/{ticker}."""
         mock_ticker = _make_mock_ticker()

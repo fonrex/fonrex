@@ -176,6 +176,7 @@ Finance, deduplicated by URL and by title similarity.
 | Factors and rates | `GET /factors` · `GET /factors/{dataset}` · `GET /factors/exposure/{ticker}` · `GET /risk/{ticker}` · `GET /ratios/{ticker}` · `GET /scores/{ticker}` · `GET /statements/{ticker}` · `GET /macro/rates` · `GET /macro/indicators` · `GET /macro/indicators/{indicator}` · `GET /macro/treasury/curve` · `GET /macro/treasury/series` · `GET /cot/signals` · `GET /cot/extremes` |
 | Technical analysis | `GET /technical/{ticker}` · `GET /technical/{ticker}/multi` · `GET /technical/{ticker}/chart` · `GET /technical/screen` |
 | News | `GET /news/{ticker}` · `GET /news/feed` |
+| Calendar | `GET /calendar` (upcoming ex-dividend and earnings dates) |
 | Assets | `GET /assets/by-isin/{isin}` · `GET /listings` · `PUT /listings/{ticker}/listed-since` |
 | Data quality | `GET /health/providers` · `GET /health/alerts` · `POST /health/canary/run` · `GET /health/stats` |
 

@@ -383,6 +383,14 @@ class FundamentalsHighlights(Base):
     dividend_pay_date = Column(Date)
     payout_ratio = Column(Numeric(10, 6))
 
+    # Next earnings report: its day, or the days it is expected between (the same day twice
+    # when one is given). estimated: NULL when the source does not say.
+    next_earnings_start = Column(Date)
+    next_earnings_end = Column(Date)
+    next_earnings_estimated = Column(Boolean)
+    # When the event dates (dividend and earnings) were read; fetched_at moves with any update.
+    event_dates_read_at = Column(DateTime(timezone=True))
+
     # Technical
     beta = Column(Numeric(8, 4))
     week_52_high = Column(Numeric(14, 4))

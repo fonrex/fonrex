@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from concurrency import run_sync
 from database.assets import ProfileMetadataRefused
 from database.isin import clean_yahoo_isin
+from financials.enrichment.event_dates import next_earnings
 from financials.enrichment.statement_store import upsert_rows
 from financials.enrichment.stockanalysis_quarters import backfill as backfill_quarters
 
@@ -523,9 +524,10 @@ class YFinanceEnricher:
     def _fetch_highlights(self, asset_id: int, info: dict) -> None:
         """Read the key metrics of Yahoo's info and upsert them."""
         try:
+            read_at = datetime.now(timezone.utc)
             values = {
                 "asset_id": asset_id,
-                "fetched_at": datetime.now(timezone.utc),
+                "fetched_at": read_at,
                 # Valuation
                 "market_cap": _to_decimal(info.get("marketCap")),
                 "enterprise_value": _to_decimal(info.get("enterpriseValue")),
@@ -555,6 +557,9 @@ class YFinanceEnricher:
                 "dividend_ex_date": _safe_date(info.get("exDividendDate")),
                 "dividend_pay_date": _safe_date(info.get("dividendDate")),
                 "payout_ratio": _to_decimal(info.get("payoutRatio")),
+                # Next earnings report
+                **next_earnings(info),
+                "event_dates_read_at": read_at,
                 # Technical
                 "beta": _to_decimal(info.get("beta")),
                 "week_52_high": _to_decimal(info.get("fiftyTwoWeekHigh")),

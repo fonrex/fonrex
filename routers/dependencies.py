@@ -6,6 +6,7 @@ from auth.dependencies import (
     require_api_key,
     validate_api_key,
 )
+from database.event_calendar import EventCalendarRepository
 from database.listed_since import ListedSinceRepository
 from database.query import QueryService
 
@@ -17,6 +18,7 @@ __all__ = [
     "get_database_service",
     "get_query_service",
     "get_listed_since_repository",
+    "get_event_calendar_repository",
     "get_ingestion_service",
     "get_technical_service",
     "get_cache_service",
@@ -48,6 +50,15 @@ def get_listed_since_repository(
     if getattr(request.app.state, "db_available", True) is False:
         raise HTTPException(status_code=503, detail="Database schema unavailable or outdated")
     return ListedSinceRepository(query_service.async_session)
+
+
+def get_event_calendar_repository(
+    request: Request, query_service: QueryService = Depends(get_query_service)
+) -> EventCalendarRepository:
+    # Its columns do not exist on a schema the API refused at startup (rule 24).
+    if getattr(request.app.state, "db_available", True) is False:
+        raise HTTPException(status_code=503, detail="Database schema unavailable or outdated")
+    return EventCalendarRepository(query_service.async_session)
 
 
 def get_ingestion_service(request: Request):

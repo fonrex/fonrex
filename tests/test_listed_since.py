@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import fakeredis
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -19,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from database.listed_since import MANUAL_SOURCE, ListedSinceRepository
 from database.query import QueryService
+from historical.ingestion_service import HistoricalIngestionService
 from models import Asset, AssetListing, Base, PriceEOD
 from risk.service import closes_before_listing
 from routers import assets as assets_router
@@ -195,7 +197,13 @@ class TestReading:
         response = client.get("/ticker/CELH/history?since_listing=true")
         assert response.status_code == 422
         assert "is unknown" in response.json()["detail"]
-        assert client.get("/ticker/NOPE/history?since_listing=true").status_code == 422
+
+    def test_an_unknown_ticker_is_not_told_to_set_a_date(self, client):
+        """A misspelt ticker answers as without the parameter, not "set its date"."""
+        client.query.get_history = AsyncMock(return_value=[])
+        history = client.get("/ticker/NOPE/history?since_listing=true")
+        assert (history.status_code, history.json()["data"]) == (200, [])
+        assert client.get(f"/eod/NOPE?{RANGE}&since_listing=true").status_code == 404
 
     def test_a_period_wholly_before_the_listing_ingests_nothing(self, client):
         put(client, "2017-05-24")
@@ -227,18 +235,35 @@ class TestSetting:
         response = put(client, "2017-05-24", ticker="celh")
         assert response.json() == {
             "ticker": "CELH",
+            "isin": "US15118V2079",
             "currency": "USD",
             "exchange": "NASDAQ",
             "listed_since": "2017-05-24",
             "source": MANUAL_SOURCE,
         }
         # The cached /risk answers may lack the warning.
-        client.ingestion.invalidate_cache.assert_awaited_once_with("CELH")
+        assert client.ingestion.invalidate_cache.await_count == 2
         with catalogue() as session:
             from database.assets import AssetRepository
 
             shown = AssetRepository._listing_to_dict(session.get(AssetListing, 10))
         assert (shown["listed_since"], shown["listed_since_source"]) == ("2017-05-24", "manual")
+
+    def test_the_risk_answers_of_every_spelling_are_dropped(self, client):
+        """``/risk/CELH.US`` cached, the date set on ``CELH``: the ingestion's own cleaning."""
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        service = HistoricalIngestionService(MagicMock(), MagicMock(), redis_client=redis)
+        client.ingestion.invalidate_cache.side_effect = service.invalidate_cache
+        kept = "risk:CELHX:3y"
+
+        async def fill():
+            for key in ("risk:CELH:3y", "risk:CELH.US:3y", kept):
+                await redis.set(key, "{}")
+
+        with client:  # one event loop for the client of Redis
+            client.portal.call(fill)
+            put(client, "2017-05-24")
+            assert client.portal.call(redis.keys) == [kept]
 
     def test_null_forgets_the_date(self, client):
         put(client, "2017-05-24")
@@ -252,6 +277,10 @@ class TestSetting:
         # A missing field is not an order to forget the date.
         assert client.put("/listings/CELH/listed-since", json={}).status_code == 422
         assert put(client, "2017-05-24", ticker="NOPE").status_code == 404
+        malformed = client.put(
+            "/listings/CELH/listed-since?isin=US15", json={"listed_since": "2017-05-24"}
+        )
+        assert malformed.status_code == 422
 
     def test_nothing_is_written_on_a_refused_schema(self, client):
         client.application.state.db_available = False

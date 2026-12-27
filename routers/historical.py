@@ -156,11 +156,13 @@ async def get_ticker_history(
     cache_key = f"history:{symbol.upper()}:{normalized}:{start_date}:{end_date}:{listing_choice}"
     if since_listing:
         listed_since = await query_service.get_listed_since(symbol, currency, exchange, isin)
-        if listed_since is None:
+        if listed_since:
+            # The day itself is in the key: an answer of before a correction is not served.
+            cache_key += f":since-{listed_since}"
+            start_date = max(start_date or listed_since, listed_since)
+        elif await query_service.get_series(symbol, currency, exchange, isin):
             raise HTTPException(status_code=422, detail=unknown_listing_date(symbol))
-        # The day itself is in the key: an answer of before a correction is not served.
-        cache_key += f":since-{listed_since}"
-        start_date = max(start_date or listed_since, listed_since)
+        # Without a listing there is no bar: the usual empty answer.
 
     if redis_client:
         try:

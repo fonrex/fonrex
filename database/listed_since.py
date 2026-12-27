@@ -11,10 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from database.price_series import resolve_price_series_async
-from models import AssetListing
+from models import Asset, AssetListing
 
 # Source of a date set by hand: no other source replaces it.
 MANUAL_SOURCE = "manual"
@@ -25,6 +26,7 @@ class ListingDate:
     """The listing a ticker designated and the date it holds after the call."""
 
     ticker: str
+    isin: str | None
     currency: str | None
     exchange: str | None
     listed_since: date | None
@@ -73,8 +75,10 @@ class ListedSinceRepository:
             if source == MANUAL_SOURCE or listing.listed_since_source != MANUAL_SOURCE:
                 listing.listed_since = listed_since
                 listing.listed_since_source = source if listed_since else None
+            isin = await session.execute(select(Asset.isin).where(Asset.id == listing.asset_id))
             stored = ListingDate(
                 ticker=listing.ticker,
+                isin=isin.scalar_one(),
                 currency=listing.currency or None,
                 exchange=listing.exchange or None,
                 listed_since=listing.listed_since,

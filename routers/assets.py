@@ -24,6 +24,7 @@ from routers.dependencies import (
     get_listed_since_repository,
     get_query_service,
 )
+from routers.historical import ISIN_QUERY_PATTERN
 
 router = APIRouter(tags=["Assets"])
 ISIN_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{10}$")
@@ -92,6 +93,7 @@ class ListingDateRequest(BaseModel):
 
 class ListingDateResponse(BaseModel):
     ticker: str
+    isin: Optional[str]
     currency: Optional[str]
     exchange: Optional[str]
     listed_since: Optional[date]
@@ -104,13 +106,16 @@ async def put_listed_since(
     payload: ListingDateRequest,
     currency: Optional[str] = Query(None, max_length=10, description="Currency of the listing"),
     exchange: Optional[str] = Query(None, max_length=50, description="Exchange of the listing"),
-    isin: Optional[str] = Query(None, description="ISIN of the instrument"),
+    isin: Optional[str] = Query(
+        None, pattern=ISIN_QUERY_PATTERN, description="ISIN of the instrument"
+    ),
     dates: ListedSinceRepository = Depends(get_listed_since_repository),
     ingestion_service: HistoricalIngestionService = Depends(get_ingestion_service),
 ):
     """Set by hand the day a listing started on its exchange (its source is ``manual``)."""
     # A day of margin: the session may have opened where the date is already tomorrow's.
-    if payload.listed_since and payload.listed_since > date.today() + timedelta(days=1):
+    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+    if payload.listed_since and payload.listed_since > tomorrow:
         raise HTTPException(status_code=422, detail="listed_since is in the future")
     ticker = ticker.strip().upper()
     stored = await dates.store(
@@ -118,11 +123,12 @@ async def put_listed_since(
     )
     if stored is None:
         raise HTTPException(status_code=404, detail=f"No listing found for {ticker}")
-    # The warnings of /risk depend on this day.
-    for name in sorted({ticker, stored.ticker.upper()}):
+    # The warnings of /risk depend on this day, and AIR may have been asked as AIR.PA.
+    for name in sorted({ticker, stored.ticker.upper(), f"{stored.ticker.upper()}.*"}):
         await ingestion_service.invalidate_cache(name)
     return ListingDateResponse(
         ticker=stored.ticker,
+        isin=stored.isin,
         currency=stored.currency,
         exchange=stored.exchange,
         listed_since=stored.listed_since,
@@ -275,7 +281,10 @@ async def get_eod(
     listed_since = None
     if since_listing:
         listed_since = await query_service.get_listed_since(ticker, currency, exchange, isin)
-        if listed_since is None:
+        # Without a listing there is no bar: the usual 404 says it.
+        if listed_since is None and await query_service.get_series(
+            ticker, currency, exchange, isin
+        ):
             return JSONResponse(
                 status_code=422,
                 content={
@@ -340,6 +349,7 @@ async def get_eod(
             ticker=ticker,
             resolution=resolution,
             source="auto",
+            # Not first_day: the whole period is stored, only the reading leaves bars out.
             from_date=start_date,
             to_date=end_date,
             currency=currency,

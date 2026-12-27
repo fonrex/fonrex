@@ -217,6 +217,12 @@ def _not_replaced(result: dict[str, Any], compared: bool = True) -> SeriesFetch:
     return SeriesFetch(error=f"{why}: nothing was written" + (f" ({note})" if note else ""))
 
 
+def _no_usable_price(result: dict[str, Any]) -> SeriesFetch:
+    """The refusal of an answer whose bars all lack a price (``normalize_bars``)."""
+    source = result.get("source_used") or "the source"
+    return SeriesFetch(error=f"No usable price in the answer of {source}: nothing was written")
+
+
 Fetch = Callable[[date, date], Awaitable[Optional[dict[str, Any]]]]
 
 
@@ -254,7 +260,9 @@ async def fetch_on_one_basis(
     stored = await run_sync(_in_session, get_session, stored_series, listing_id, resolution)
     reason: Optional[str] = None
     edge: list[dict[str, Any]] = []
-    forward = stored.count > 0 and start > stored.last
+    # The last stored session itself is asked again when the series is up to date but
+    # awaits its dividends: the sessions to add still come after it.
+    forward = stored.count > 0 and start >= stored.last
     if stored.count:
         if force_refresh:
             reason = "forced refresh"
@@ -289,6 +297,8 @@ async def fetch_on_one_basis(
     if not result or not result.get("bars"):
         return SeriesFetch(error=result.get("error") if result else "No data fetched")
     bars = normalize(result["bars"])
+    if not bars:
+        return _no_usable_price(result)
 
     protected = stored.adjusted and not (force_refresh and source == "tradingview")
     if reason and protected and _unadjusted(bars):
@@ -306,6 +316,7 @@ async def fetch_on_one_basis(
         )
         if adjustment_changed(edge, bars):
             return _not_replaced(result)
+        # They match: the comparison below finds no change, only the new sessions are kept.
 
     if edge and adjustment_changed(_comparable(edge, bars, forward), bars):
         # A split or a dividend the stored series does not know: the source has
@@ -319,6 +330,8 @@ async def fetch_on_one_basis(
                 "and could not be fetched again: nothing was written" + (f" ({why})" if why else "")
             )
         bars = normalize(result["bars"])
+        if not bars:
+            return _no_usable_price(result)
         if protected and _unadjusted(bars):
             return _not_replaced(result)
     elif edge:

@@ -878,6 +878,46 @@ class TestIngestionKeepsOneBasis:
         assert second.status == "up_to_date"
         assert len(market.calls) == 1
 
+    @pytest.mark.parametrize("moved", [None, 0])
+    def test_tradingview_adds_the_session_of_the_day_to_a_former_scheme(
+        self, ingestion, factory, market, former_series, moved
+    ):
+        """Last stored yesterday: the newest bars are compared, not the oldest ones."""
+        if moved is not None:
+            market.close[SESSIONS[moved]] *= 1.001
+        ingestion._fetch_with_fallback = self._tradingview(market)
+
+        with patch("historical.ingestion_service.date") as clock:
+            clock.today.return_value = SESSIONS[30]
+            assert SESSIONS[30] - SESSIONS[29] == timedelta(days=1)
+            result = _ingest(ingestion, SESSIONS[30])
+
+        assert (result.status, result.records_added) == ("success", 1)
+        stored = _stored(factory)
+        assert stored.pop(SESSIONS[30]) == (market.close[SESSIONS[30]], None)
+        assert stored == former_series
+
+    @pytest.mark.parametrize("forced", [True, False])
+    def test_a_full_fetch_without_a_usable_price_says_so(self, ingestion, factory, market, forced):
+        _ingest(ingestion, SESSIONS[29])
+        before = _stored(factory)
+        market.split(SESSIONS[35], 4)
+
+        async def fetch(*args, **kwargs):
+            answer = await market.fetch(*args, **kwargs)
+            if forced or len(market.calls) == 3:  # the full fetch
+                for bar in answer["bars"]:
+                    bar["close"] = float("nan")
+            return answer
+
+        ingestion._fetch_with_fallback = fetch
+
+        result = _ingest(ingestion, SESSIONS[39], force_refresh=forced)
+
+        assert result.status == "failed"
+        assert "No usable price in the answer of yfinance: nothing was written" in result.error
+        assert _stored(factory) == before
+
     def test_nothing_is_written_when_the_series_cannot_be_fetched_again(
         self, ingestion, factory, market
     ):

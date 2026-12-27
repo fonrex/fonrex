@@ -23,6 +23,7 @@ from financials.providers.ZoneBourse_provider import ZoneBourseProvider
 from monitoring import canary_monitor
 from monitoring.canary_catalog import CANARY_ASSETS, MONITORED_PROVIDERS
 from monitoring.canary_monitor import CanaryMonitor
+from monitoring.figures import field_keys
 from monitoring.units import PROVIDER_PERCENT_FIELDS, percent_fields, to_ratio
 from monitoring.validation_layer import FIELD_RANGES, ValidationLayer
 from schemas.monitoring import HealthStatus
@@ -86,6 +87,9 @@ def _parse(provider_name: str):
         metrics = FinancialMetrics(ticker="AIR")
         MsnProvider.read_quote_summary(metrics, MSN_QUOTE_SUMMARY)
         return metrics
+    if provider_name == "YahooFinance":
+        # The keys of yfinance: tests/test_yahoo_validation.py reads a whole real answer.
+        return FinancialMetrics(ticker="AIR.PA", dividendYield=3.45)
     raise AssertionError(f"No HTML fixture for provider {provider_name}")
 
 
@@ -159,7 +163,8 @@ class TestPercentProvidersPassValidation:
     @pytest.mark.parametrize("provider_name", PERCENT_YIELD_PROVIDERS)
     async def test_parsed_yield_is_kept_and_logged_as_ratio(self, provider_name):
         payload = _as_payload(_parse(provider_name))
-        assert payload["dividend_yield"] == pytest.approx(3.45), (
+        (key,) = field_keys(provider_name, "dividend_yield")
+        assert payload[key] == pytest.approx(3.45), (
             f"{provider_name} no longer returns its yield as a percentage: "
             "update PROVIDER_PERCENT_FIELDS in monitoring/units.py"
         )
@@ -170,7 +175,7 @@ class TestPercentProvidersPassValidation:
         )
 
         # The provider payload keeps its native unit…
-        assert results[provider_name]["dividend_yield"] == pytest.approx(3.45)
+        assert results[provider_name][key] == pytest.approx(3.45)
         # …while the check and the log use the normalised ratio.
         entry = next(e for e in repository.entries if e["field"] == "dividend_yield")
         assert entry["status"] == "ok"
@@ -406,37 +411,37 @@ class TestNormalisationKeepsRejectingBadValues:
     async def test_ratio_provider_is_not_divided(self):
         # A ratio provider returning 3.45 is a real anomaly and must be rejected.
         results = await ValidationLayer().validate_results(
-            ticker="AIR.PA", results={"YahooFinance": {"dividend_yield": 3.45}}
+            ticker="AIR.PA", results={"MorningStar": {"dividend_yield": 3.45}}
         )
 
-        assert results["YahooFinance"]["dividend_yield"] is None
+        assert results["MorningStar"]["dividend_yield"] is None
 
     async def test_consensus_compares_providers_in_the_same_unit(self):
         results = await ValidationLayer().validate_results(
             ticker="AIR.PA",
             results={
-                "Boursorama": {"dividend_yield": 3.45},
-                "ZoneBourse": {"dividend_yield": 3.50},
-                "YahooFinance": {"dividend_yield": 0.0345},
+                "Barrons": {"dividend_yield": 3.45},
+                "YahooFinance": {"dividendYield": 3.50},
+                "MorningStar": {"dividend_yield": 0.0345},
             },
         )
 
-        assert results["Boursorama"]["dividend_yield"] == pytest.approx(3.45)
-        assert results["ZoneBourse"]["dividend_yield"] == pytest.approx(3.50)
-        assert results["YahooFinance"]["dividend_yield"] == pytest.approx(0.0345)
+        assert results["Barrons"]["dividend_yield"] == pytest.approx(3.45)
+        assert results["YahooFinance"]["dividendYield"] == pytest.approx(3.50)
+        assert results["MorningStar"]["dividend_yield"] == pytest.approx(0.0345)
 
     async def test_percent_outlier_is_detected_against_consensus(self):
         results = await ValidationLayer().validate_results(
             ticker="AIR.PA",
             results={
-                "Boursorama": {"dividend_yield": 3.45},
-                "ZoneBourse": {"dividend_yield": 3.50},
+                "Barrons": {"dividend_yield": 3.45},
+                "Investing": {"dividend_yield": 3.50},
                 "Marketwatch": {"dividend_yield": 12.0},
             },
         )
 
         assert results["Marketwatch"]["dividend_yield"] is None
-        assert results["Boursorama"]["dividend_yield"] == pytest.approx(3.45)
+        assert results["Barrons"]["dividend_yield"] == pytest.approx(3.45)
 
 
 class TestCanaryUsesNormalisedUnits:
@@ -467,7 +472,7 @@ class TestCanaryUsesNormalisedUnits:
         assert result.status == HealthStatus.out_of_range
 
     async def test_ratio_provider_is_compared_as_is(self, monkeypatch):
-        result = await self._run(monkeypatch, "YahooFinance", 0.018)
+        result = await self._run(monkeypatch, "MorningStar", 0.018)
 
         assert result.status == HealthStatus.ok
         assert result.value_received == Decimal("0.018")

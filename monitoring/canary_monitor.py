@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from monitoring.canary_catalog import (
     CANARY_ASSETS,
@@ -28,6 +28,7 @@ from monitoring.canary_catalog import (
     get_provider_class,
     is_compatible,
 )
+from monitoring.figures import read_figure
 from monitoring.models import CanaryCheckResult, HealthStatus
 from monitoring.ports import (
     AlertCandidate,
@@ -37,7 +38,6 @@ from monitoring.ports import (
     MonitoringRepositoryError,
 )
 from monitoring.price_ranges import DynamicPriceRangeResolver
-from monitoring.units import to_ratio
 
 logger = logging.getLogger(__name__)
 
@@ -197,8 +197,8 @@ class CanaryMonitor:
                 if field_name == "price" and price_range_override:
                     exp_min, exp_max = price_range_override
 
-                # Canary ranges are ratios; convert percentage fields first.
-                val = to_ratio(provider_name, field_name, self._extract_field(data, field_name))
+                # Read under the keys of the provider, as a ratio like the canary ranges.
+                val = read_figure(provider_name, data, field_name)
                 check_result = self._check_canary_value(
                     provider_name, ticker, field_name, val, exp_min, exp_max
                 )
@@ -446,20 +446,3 @@ class CanaryMonitor:
             await self._repository.save_canary_results(results)
         except MonitoringRepositoryError as exc:
             logger.warning("[CanaryMonitor] Failed to log canary results: %s", exc)
-
-    # ── Field extraction ──────────────────────────────────────────────────────
-
-    def _extract_field(self, obj: Any, field: str) -> Optional[Decimal]:
-        """Read a field of an object defensively."""
-        try:
-            if obj is None:
-                return None
-            if isinstance(obj, dict):
-                val = obj.get(field)
-            else:
-                val = getattr(obj, field, None)
-            if val is None:
-                return None
-            return Decimal(str(float(val)))
-        except (ValueError, TypeError, ArithmeticError):
-            return None

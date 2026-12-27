@@ -40,7 +40,8 @@ PROVIDER_PERCENT_FIELDS: dict[str, frozenset[str]] = {
         {"dividend_yield", "payout_ratio", "profit_margin", "roe", "roa", "roic"}
     ),
     "InvestirLesEchos": frozenset(),
-    "YahooFinance": frozenset(),
+    # 0.32 for 0.32 %; its margins, returns and payout ratio are ratios
+    "YahooFinance": frozenset({"dividend_yield"}),
 }
 
 _PERCENT_FIELDS_BY_LOWER_NAME = {

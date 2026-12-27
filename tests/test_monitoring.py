@@ -21,6 +21,7 @@ from monitoring.canary_monitor import (
     _get_provider_class,
     _is_compatible,
 )
+from monitoring.figures import read_figure
 from monitoring.validation_layer import (
     CONSENSUS_DEVIATION_THRESHOLD,
     FIELD_RANGES,
@@ -204,33 +205,30 @@ class TestValidationLayerValidateResults:
         assert any(entry["field"] == "pe_ratio" and entry["status"] == "ok" for entry in entries)
 
 
-class TestValidationLayerFieldExtraction:
+class TestFieldExtraction:
     """Field reading tests."""
 
-    def setup_method(self):
-        self.validator = ValidationLayer(repository=None)
-
     def test_extract_from_dict(self):
-        val = self.validator._extract_field({"pe_ratio": 25.0}, "pe_ratio")
+        val = read_figure("ProviderA", {"pe_ratio": 25.0}, "pe_ratio")
         assert val == Decimal("25.0")
 
     def test_extract_from_dict_none(self):
-        val = self.validator._extract_field({"pe_ratio": None}, "pe_ratio")
+        val = read_figure("ProviderA", {"pe_ratio": None}, "pe_ratio")
         assert val is None
 
     def test_extract_from_dict_missing(self):
-        val = self.validator._extract_field({"price": 100}, "pe_ratio")
+        val = read_figure("ProviderA", {"price": 100}, "pe_ratio")
         assert val is None
 
     def test_extract_from_pydantic(self):
         class FakeModel:
             pe_ratio = 25.0
 
-        val = self.validator._extract_field(FakeModel(), "pe_ratio")
+        val = read_figure("ProviderA", FakeModel(), "pe_ratio")
         assert val == Decimal("25.0")
 
     def test_extract_invalid_string(self):
-        val = self.validator._extract_field({"pe_ratio": "not_a_number"}, "pe_ratio")
+        val = read_figure("ProviderA", {"pe_ratio": "not_a_number"}, "pe_ratio")
         assert val is None
 
 

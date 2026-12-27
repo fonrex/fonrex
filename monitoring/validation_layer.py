@@ -3,7 +3,8 @@ ValidationLayer — checks every value returned by a provider as it arrives.
 
 Two checks:
 1. Range check     : is the value within a plausible range?
-2. Consensus check : does the value deviate too much from the other providers?
+2. Consensus check : does the value deviate too much from the other providers
+                     publishing the same quantity (see monitoring/figures.py)?
 
 Run by FinancialProviderRunner AFTER the results are collected.
 An invalid value is replaced by None (and the fallback takes over).
@@ -19,15 +20,22 @@ Usage:
 import logging
 import os
 import statistics
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
+from monitoring.figures import (
+    AMOUNT_FIELDS,
+    clear_figure,
+    quantity_of,
+    read_figure,
+    to_number,
+)
 from monitoring.ports import (
     MonitoringRepositoryError,
     ValidationLogEntry,
     ValidationLogRepository,
 )
-from monitoring.units import to_ratio
+from monitoring.units import PROVIDER_PERCENT_FIELDS
 
 logger = logging.getLogger(__name__)
 
@@ -119,9 +127,9 @@ class ValidationLayer:
         1. Range check → value within FIELD_RANGES?
         2. Consensus check → value too far from the others?
 
-        Values are first turned into ratios (see monitoring/units.py): the
-        checks and the logs use the normalised value, the payload of the
-        provider keeps its own unit.
+        Values are read under the keys of the provider (see monitoring/figures.py)
+        and turned into ratios (see monitoring/units.py): the checks and the logs
+        use the normalised value, the payload keeps its own keys and unit.
 
         An invalid value is replaced by None in the object and logged in
         provider_health_log.
@@ -129,20 +137,22 @@ class ValidationLayer:
         Returns the cleaned results (objects changed in place).
         """
         try:
-            # Collect every value per field: {field: {provider: Decimal}}
-            field_values: Dict[str, Dict[str, Decimal]] = {}
+            # Collect the comparable values: {(field, quantity): {provider: Decimal}}
+            comparable_values: Dict[Tuple[str, Any], Dict[str, Decimal]] = {}
             for provider_name, obj in results.items():
                 if obj is None or (isinstance(obj, dict) and obj.get("error")):
                     continue
                 for field in _VALIDATABLE_FIELDS:
-                    val = self._extract_normalized(provider_name, obj, field)
+                    val = read_figure(provider_name, obj, field)
                     if val is not None:
-                        field_values.setdefault(field, {})[provider_name] = val
+                        key = (field, quantity_of(provider_name, obj, field))
+                        comparable_values.setdefault(key, {})[provider_name] = val
 
-            # Consensus of each field
-            consensus_by_field: Dict[str, Optional[Decimal]] = {}
-            for field, prov_vals in field_values.items():
-                consensus_by_field[field] = self._compute_consensus(field, prov_vals)
+            # Consensus of each quantity
+            consensus_by_quantity: Dict[Tuple[str, Any], Optional[Decimal]] = {
+                key: self._compute_consensus(key[0], prov_vals)
+                for key, prov_vals in comparable_values.items()
+            }
 
             # Check each (provider, field) and collect the logs
             pending_logs: List[ValidationLogEntry] = []
@@ -152,7 +162,7 @@ class ValidationLayer:
                     continue
 
                 for field in _VALIDATABLE_FIELDS:
-                    val = self._extract_normalized(provider_name, obj, field)
+                    val = read_figure(provider_name, obj, field)
 
                     # Range check
                     range_status, range_reason = self._check_range(field, val)
@@ -173,7 +183,7 @@ class ValidationLayer:
 
                     if range_status == "out_of_range":
                         # Reject value
-                        self._set_field_none(obj, field)
+                        clear_figure(provider_name, obj, field)
                         rng = FIELD_RANGES.get(field)
                         pending_logs.append(
                             self._make_log_entry(
@@ -198,13 +208,15 @@ class ValidationLayer:
                         continue
 
                     # Consensus check (only if value passed range check)
-                    consensus = consensus_by_field.get(field)
+                    consensus = consensus_by_quantity.get(
+                        (field, quantity_of(provider_name, obj, field))
+                    )
                     if consensus is not None and val is not None:
                         cons_status, deviation, cons_reason = self._check_consensus(
                             field, val, consensus, provider_name
                         )
                         if cons_status == "outlier":
-                            self._set_field_none(obj, field)
+                            clear_figure(provider_name, obj, field)
                             pending_logs.append(
                                 self._make_log_entry(
                                     provider_name,
@@ -248,6 +260,44 @@ class ValidationLayer:
             logger.error("[ValidationLayer] Unexpected error: %s", exc, exc_info=True)
 
         return results
+
+    # ── Stored figures ───────────────────────────────────────────────────────
+
+    def accepts_stored(
+        self, provider: str, field: str, value: Any, answer: Any, results: Dict[str, Any]
+    ) -> bool:
+        """
+        Whether a figure kept from an earlier answer of a provider passes the same checks.
+
+        Without this, the figure rejected in the answer of today came back from the
+        database, where the same source had written it.
+
+        Args:
+            value: the stored figure, already a ratio.
+            answer: the answer of the provider for this request, which gives the
+                    currency of the amounts (without one, only the range is checked).
+            results: the checked answers of every provider.
+        """
+        number = to_number(value)
+        if self._check_range(field, number)[0] != "ok" or number is None:
+            return False
+        quantity = quantity_of(provider, answer, field)
+        if field in AMOUNT_FIELDS and quantity[1] is None:
+            return True
+        comparable = {provider: number}
+        for name, obj in results.items():
+            # ``results`` also holds sections that are not provider answers.
+            if name == provider or name not in PROVIDER_PERCENT_FIELDS or not obj:
+                continue
+            if isinstance(obj, dict) and obj.get("error"):
+                continue
+            other = read_figure(name, obj, field)
+            if other is not None and quantity_of(name, obj, field) == quantity:
+                comparable[name] = other
+        consensus = self._compute_consensus(field, comparable)
+        if consensus is None:
+            return True
+        return self._check_consensus(field, number, consensus, provider)[0] != "outlier"
 
     # ── Range check ──────────────────────────────────────────────────────────
 
@@ -356,7 +406,8 @@ class ValidationLayer:
             "provider_name": provider,
             "ticker": ticker,
             "field": field,
-            "value_received": value,
+            # The column holds no infinity (Yahoo publishes "Infinity" for some P/E)
+            "value_received": value if value is None or value.is_finite() else None,
             "value_expected_min": min_val,
             "value_expected_max": max_val,
             "consensus_value": consensus,
@@ -376,36 +427,3 @@ class ValidationLayer:
             await self._repository.save_validation_logs(entries)
         except MonitoringRepositoryError as exc:
             logger.warning("[ValidationLayer] Failed to log checks: %s", exc)
-
-    # ── Field reading ─────────────────────────────────────────────────────────
-
-    def _extract_field(self, obj: Any, field: str) -> Optional[Decimal]:
-        """
-        Read a field of an object (Pydantic model or dict) defensively.
-        None when the attribute is missing or None.
-        Converted to Decimal.
-        """
-        try:
-            if isinstance(obj, dict):
-                val = obj.get(field)
-            else:
-                val = getattr(obj, field, None)
-            if val is None:
-                return None
-            return Decimal(str(float(val)))
-        except (ValueError, TypeError, InvalidOperation):
-            return None
-
-    def _extract_normalized(self, provider: str, obj: Any, field: str) -> Optional[Decimal]:
-        """Read a field and convert it to the unit of the ranges (ratio)."""
-        return to_ratio(provider, field, self._extract_field(obj, field))
-
-    def _set_field_none(self, obj: Any, field: str) -> None:
-        """Set a field of an object (Pydantic or dict) to None."""
-        try:
-            if isinstance(obj, dict):
-                obj[field] = None
-            else:
-                setattr(obj, field, None)
-        except (AttributeError, TypeError):
-            pass

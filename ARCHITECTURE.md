@@ -352,6 +352,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `monitoring/ports.py` | Persistence contracts required by validation and canary controls. |
 | `monitoring/canary_catalog.py` | Canary assets catalog, market compatibilities, and provider deferred import registry. |
 | `monitoring/price_ranges.py` | Statistical calculation, concurrent locking, and TTL caching of dynamic price ranges. |
+| `monitoring/figures.py` | Reads and clears a checked figure under the keys of its provider (Yahoo's are those of `yfinance`), and tells which figures of the same name are the same quantity (trailing, estimate, quarter; currency of an amount). |
 | `monitoring/units.py` | Declares which fields each provider returns as percentages, and converts them to ratios before validation. |
 | `monitoring/validation_layer.py` | Real-time validation of provider values: range checks, inter-provider consensus, and logging via an injected port. |
 | `monitoring/canary_monitor.py` | Daily orchestration of canary controls, aggregates, and alerts via ports. |

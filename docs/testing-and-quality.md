@@ -62,6 +62,7 @@ Test coverage, by theme:
 - `tests/test_solvency_ratios.py`: solvency ratios and weighted average cost of debt computed by the enricher.
 - `tests/test_provider_real_pages.py` and `tests/test_provider_parsing_helpers.py`: provider parsers run on reduced extracts of real pages (`tests/fixtures/providers/`), with the expected values recorded next to each extract.
 - `tests/test_provider_network.py`, `tests/test_base_provider_http.py` and `tests/test_provider_http_policy.py`: symbol search, download, retries and error handling of every provider against a simulated network (`fake_network` fixture, no real request); one HTTP policy, and no provider creating its own client.
+- `tests/test_yahoo_validation.py`: Yahoo's figures, on real answers with the keys of `yfinance`, through the provider, the checks and the rendered document — a rejected figure goes to the next source and does not come back from the database, only the same quantities are compared, the raw answer keeps its keys and units.
 - `tests/test_provider_units.py`: percentages returned by providers are normalised to ratios before validation and canary checks.
 - `tests/test_barrons_provider.py`, `tests/test_investir_les_echos_provider.py`, `tests/test_fortuneo_provider.py`, `tests/test_wall_street_journal_provider.py`: choice of the search result of the site, and metrics returned from it when the page is blocked.
 - `tests/test_justetf_provider.py`: `JustETFProvider` — percentage and amount parsing, answer of the API, fallback on the page.

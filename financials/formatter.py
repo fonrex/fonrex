@@ -6,7 +6,9 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from financials.numbers import find_number, parse_number
+from monitoring.figures import YAHOO, YAHOO_CHECKED_FIELDS
 from monitoring.units import percent_fields
+from monitoring.validation_layer import ValidationLayer
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +214,7 @@ class _Chooser:
         self._results = results
         self._yahoo = yahoo
         self._yahoo_name = yahoo_name
+        self._checks = ValidationLayer()
         self.sources: Dict[str, Dict[str, str]] = {}
 
     def section(self, name: str, fields: Dict[str, Field], stored: Dict[str, Any]) -> Dict:
@@ -236,7 +239,7 @@ class _Chooser:
                     return _percent_to_ratio(value), self._yahoo_name
             elif _known(value):
                 return value, self._yahoo_name
-        if field.stored and _known(stored.get(field.stored)):
+        if field.stored and self._accepts_stored(field, stored.get(field.stored)):
             return stored[field.stored], stored_name
         if field.scraped:
             for provider in LIKE_FOR_LIKE_PROVIDERS:
@@ -244,6 +247,15 @@ class _Chooser:
                 if value is not None:
                     return value, provider
         return None, None
+
+    def _accepts_stored(self, field: Field, value: Any) -> bool:
+        """A stored figure is an earlier Yahoo answer: it must pass the checks of Yahoo's."""
+        if not _known(value):
+            return False
+        checked = YAHOO_CHECKED_FIELDS.get(field.yahoo or "")
+        return checked is None or self._checks.accepts_stored(
+            YAHOO, checked, value, self._yahoo, self._results
+        )
 
     def _scraped(self, provider: str, field: str, text: bool = False) -> Any:
         payload = _as_dict(self._results.get(provider))

@@ -1910,6 +1910,7 @@ class TestEnrich(_DatabaseTestCase):
         self.assertTrue(result["statements"])
         self.assertTrue(result["earnings"])
         self.assertTrue(result["ratings"])
+        self.assertNotIn("esg", result)  # Yahoo no longer publishes ESG scores
         self.assertEqual(len(result["errors"]), 0)
 
     def test_the_quarter_backfill_runs_once_the_statements_are_stored(self):

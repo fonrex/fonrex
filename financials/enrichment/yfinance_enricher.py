@@ -228,7 +228,7 @@ def _raw_trend_items(t) -> list[dict]:
     yfinance builds ``earnings_estimate`` from this module but keeps only ``period`` and
     the estimate of each item: the ``endDate`` Yahoo sends is dropped. The module stays
     cached on the ticker once the estimates are read, so this costs no request. It is a
-    private API of yfinance (1.8.0): anything unexpected gives ``[]``, so that an upgrade
+    private API of yfinance (1.9.0): anything unexpected gives ``[]``, so that an upgrade
     can only lose the dates, never break the step.
     """
     try:
@@ -383,7 +383,6 @@ class YFinanceEnricher:
             "statements": (self._fetch_statements, yf_ticker, info),
             "earnings": (self._fetch_earnings, yf_ticker),
             "ratings": (self._fetch_ratings, yf_ticker, info),
-            "esg": (self._fetch_esg, yf_ticker),
             "earnings_trend": (self._fetch_earnings_trend, yf_ticker, info),
             "shares_history": (self._fetch_outstanding_shares, yf_ticker),
         }
@@ -1001,65 +1000,6 @@ class YFinanceEnricher:
         except Exception as e:
             logger.error("_fetch_ratings error asset_id=%s: %s", asset_id, e)
             raise
-
-    # ------------------------------------------------------------------
-    # ESG Scores
-    # ------------------------------------------------------------------
-
-    def _fetch_esg(self, asset_id: int, t: yf.Ticker) -> None:
-        """Read the ESG data (sustainability)."""
-        try:
-            from models import ESGScores
-
-            esg = t.sustainability
-            if esg is None or (isinstance(esg, pd.DataFrame) and esg.empty):
-                return
-
-            # yfinance returns a DataFrame indexed by label
-            data = esg.to_dict()[0] if isinstance(esg, pd.DataFrame) else {}
-
-            values = {
-                "asset_id": asset_id,
-                "total_esg": _to_decimal(data.get("totalEsg")),
-                "environment_score": _to_decimal(data.get("environmentScore")),
-                "social_score": _to_decimal(data.get("socialScore")),
-                "governance_score": _to_decimal(data.get("governanceScore")),
-                "controversy_level": _to_int(data.get("highestControversy")),
-                "peer_group": data.get("peerGroup"),
-                "esg_risk_rating": data.get("ratingCategory"),
-                "adult": data.get("adult"),
-                "alcoholic": data.get("alcoholic"),
-                "animal_testing": data.get("animalTesting"),
-                "catholic": data.get("catholic"),
-                "controversial_weapons": data.get("controversialWeapons"),
-                "small_arms": data.get("smallArms"),
-                "fur_leather": data.get("furLeather"),
-                "gambling": data.get("gambling"),
-                "gmo": data.get("gmo"),
-                "military_contract": data.get("militaryContract"),
-                "nuclear": data.get("nuclear"),
-                "pesticides": data.get("pesticides"),
-                "palm_oil": data.get("palmOil"),
-                "coal": data.get("coal"),
-                "tobacco": data.get("tobacco"),
-                "fetched_at": datetime.now(timezone.utc),
-            }
-
-            session = self.db_service.get_session()
-            try:
-                existing = session.query(ESGScores).filter_by(asset_id=asset_id).first()
-                if existing:
-                    for k, v in values.items():
-                        if k != "asset_id":
-                            setattr(existing, k, v)
-                else:
-                    session.add(ESGScores(**values))
-                session.commit()
-            finally:
-                session.close()
-
-        except Exception as e:
-            logger.error("_fetch_esg error asset_id=%s: %s", asset_id, e)
 
     # ------------------------------------------------------------------
     # Earnings Trend

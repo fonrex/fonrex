@@ -2856,7 +2856,7 @@ typing-inspection==0.4.4 ; python_full_version < '3.14' \
     #   -c requirements.lock
     #   fastapi
     #   pydantic
-tzdata==2026.5 ; python_full_version < '3.14' and (sys_platform == 'emscripten' or sys_platform == 'win32') \
+tzdata==2026.5 ; (python_full_version < '3.14' and sys_platform == 'emscripten') or (python_full_version < '3.14' and sys_platform == 'win32') \
     --hash=sha256:8cc73c0a0bfca7dbfa59235d60b2eff82231dee33f53d206db1acd9173cfc0a7 \
     --hash=sha256:b683bd1b6659ddcd810ff02ad09ba821d4bf1065072805063eb35c49617905ac
     # via
@@ -3184,9 +3184,9 @@ yarl==1.25.1 ; python_full_version < '3.14' \
     # via
     #   -c requirements.lock
     #   aiohttp
-yfinance==1.8.0 ; python_full_version < '3.14' \
-    --hash=sha256:ae8a00299de61e34e724c8a9c409028508fb999ec5ff526b4382d9011f8e922a \
-    --hash=sha256:f148b6db4151389625f2da5b07b4c067144fbb4d0537d0de19699c447f4405d5
+yfinance==1.9.0 ; python_full_version < '3.14' \
+    --hash=sha256:2b1e5a18dc5184e149b37045f3f15bf219f6d89e549edf0412a3e29569531b5f \
+    --hash=sha256:7f111a46a16fd75cf321a22edcece94dca965d8edc7a175bd04387b5c0270ba5
     # via
     #   -c requirements.lock
     #   -r requirements.txt

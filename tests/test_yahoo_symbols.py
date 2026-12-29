@@ -476,7 +476,10 @@ def _fast_info(closes, currency=None, market_price=None, metadata=None):
         def get_history_metadata(self):
             return metadata
 
-    return FastInfo(CannedTicker())
+    # Deprecated since yfinance 1.9.0 and still read by ``YahooLookup.quote``: the
+    # warning is expected here, and the suite turns any other one into an error.
+    with pytest.warns(DeprecationWarning, match="fast_info"):
+        return FastInfo(CannedTicker())
 
 
 class TestYahooLookupAdapter:

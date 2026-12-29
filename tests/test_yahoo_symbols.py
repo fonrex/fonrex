@@ -523,6 +523,14 @@ class TestYahooLookupAdapter:
         with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
             assert read_yahoo_price("SPFF.DE") == YahooPrice("EUR", 28.3, 28.1)
 
+    def test_a_session_without_close_leaves_the_last_close(self):
+        """``GOVY.SW`` on 2026-12-29: no close yet, and a market price of 15 December."""
+        ticker = _yahoo_ticker(
+            "GOVY.SW", closes=[50.42, 50.33, None], currency="CHF", regularMarketPrice=51.39
+        )
+        with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
+            assert read_yahoo_price("GOVY.SW") == YahooPrice("CHF", 50.33, 50.42)
+
     def test_quote_of_a_line_without_recent_bar_uses_the_price_of_the_exchange(
         self, yahoo_adapter
     ):

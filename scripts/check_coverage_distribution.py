@@ -31,6 +31,7 @@ MODULE_THRESHOLDS = {
     "historical/normalization.py": 93.0,
     "historical/price_writer.py": 100.0,
     "historical/providers.py": 89.0,
+    "historical/yahoo_price.py": 100.0,
     "historical/yahoo_symbols.py": 96.0,
     "monitoring/canary_catalog.py": 82.0,
     "monitoring/canary_monitor.py": 44.0,

@@ -9,17 +9,12 @@ from decimal import Decimal
 from redis.exceptions import RedisError
 
 from concurrency import run_sync
+from historical.yahoo_price import read_yahoo_price
 from realtime.worker import REDIS_QUOTE_KEY
 from schemas.realtime import QuoteSnapshot, SubscriptionStatus
 from use_cases.errors import DependencyUnavailable, InvalidInput, ResourceNotFound
 
 logger = logging.getLogger(__name__)
-
-
-def _load_yfinance_fast_info(ticker):
-    import yfinance as yf
-
-    return yf.Ticker(ticker).fast_info
 
 
 def require_worker(worker):
@@ -70,9 +65,9 @@ class GetQuote:
                 asyncio.create_task(self.worker.subscribe(ticker))
 
         try:
-            info = await run_sync(_load_yfinance_fast_info, ticker)
-            price = getattr(info, "last_price", None) or getattr(info, "regularMarketPrice", None)
-            previous_close = getattr(info, "previous_close", None)
+            quote = await run_sync(read_yahoo_price, ticker)
+            price = quote.last_price
+            previous_close = quote.previous_close
             if price:
                 price = Decimal(str(price))
                 previous_close = Decimal(str(previous_close)) if previous_close else None
@@ -214,10 +209,7 @@ class GetQuotesBatch:
             try:
                 for ticker in missing:
                     try:
-                        info = await run_sync(_load_yfinance_fast_info, ticker)
-                        price = getattr(info, "last_price", None) or getattr(
-                            info, "regularMarketPrice", None
-                        )
+                        price = (await run_sync(read_yahoo_price, ticker)).last_price
                         results[ticker] = (
                             {
                                 "data": {"close": float(price), "ticker": ticker},

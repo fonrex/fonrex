@@ -38,6 +38,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from concurrency import run_sync
 from database.isin import clean_yahoo_isin
+from historical.yahoo_price import read_yahoo_price
 from models import Asset, AssetListing, AssetMapping
 
 logger = logging.getLogger(__name__)
@@ -137,22 +138,20 @@ class YahooLookup:
 
     def quote(self, symbol: str) -> YahooQuote | None:
         try:
-            # ``fast_info`` is read by item with the names it publishes
-            # (``keys()``). Its ``get`` answers ``None`` for any other name
-            # instead of failing: ``get("last_price")`` gave no price for every
-            # symbol, and no symbol was ever verified.
-            info = yf.Ticker(symbol).fast_info
-            return YahooQuote(currency=info["currency"], last_price=info["lastPrice"])
+            price = read_yahoo_price(symbol)
         except (KeyError, TypeError, ValueError, AttributeError, IndexError):
             # yfinance has no data for this symbol.
             return None
         except Exception as exc:
             raise YahooLookupError(f"Yahoo quote failed for {symbol}: {exc}") from exc
+        if price.currency is None:  # Yahoo does not know this symbol
+            return None
+        return YahooQuote(currency=price.currency, last_price=price.last_price)
 
     def isin(self, symbol: str) -> str | None:
         """ISIN Yahoo gives a symbol, ``None`` when it gives none.
 
-        Slow and rare: yfinance 1.8.0 loads ``info``, then asks
+        Slow and rare: yfinance 1.9.0 loads ``info``, then asks
         markets.businessinsider.com. It answers ``'-'`` when nothing matches and
         ``None`` when ``info`` could not be read: both are no ISIN.
         """

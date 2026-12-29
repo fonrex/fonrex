@@ -14,6 +14,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fakeredis.aioredis
 
 import main
+from historical.yahoo_price import YahooPrice
 from main import app
 from models import RealtimeSubscription
 from realtime.connection_manager import ConnectionManager
@@ -522,21 +523,18 @@ class TestQuoteEndpoint:
         """GET /quote/{ticker} falls back on yfinance without cache."""
         client, worker = test_app_client
 
-        # Mocker yfinance
-        class FakeFastInfo:
-            last_price = 145.2
-            previous_close = 144.0
+        # Mock the price Yahoo gives
+        price = YahooPrice(currency="USD", last_price=145.2, previous_close=144.0)
 
-        mock_ticker = MagicMock()
-        mock_ticker.fast_info = FakeFastInfo()
-
-        with patch("yfinance.Ticker", return_value=mock_ticker):
+        with patch("use_cases.realtime.read_yahoo_price", return_value=price):
             # subscribe_if_missing=False so that no asynchronous task starts
             response = client.get("/quote/AAPL?subscribe_if_missing=false")
             assert response.status_code == 200
             data = response.json()
             assert data["ticker"] == "AAPL"
             assert float(data["price"]) == 145.2
+            assert float(data["previous_close"]) == 144.0
+            assert float(data["change"]) == pytest.approx(1.2)
             assert data["is_realtime"] is False
             assert data["source"] == "yfinance"
 
@@ -544,14 +542,9 @@ class TestQuoteEndpoint:
         """GET /quote/ starts an asynchronous subscription when the ticker is missing."""
         client, worker = test_app_client
 
-        class FakeFastInfo:
-            last_price = 100.0
-            previous_close = 100.0
+        price = YahooPrice(currency="USD", last_price=100.0, previous_close=100.0)
 
-        mock_ticker = MagicMock()
-        mock_ticker.fast_info = FakeFastInfo()
-
-        with patch("yfinance.Ticker", return_value=mock_ticker):
+        with patch("use_cases.realtime.read_yahoo_price", return_value=price):
             with patch.object(worker, "subscribe", new_callable=AsyncMock) as mock_sub:
                 response = client.get("/quote/TSLA?subscribe_if_missing=true")
                 assert response.status_code == 200
@@ -617,14 +610,9 @@ class TestManualSubscriptionEndpoints:
         asyncio.run(fake_redis.set("quote:AAPL", json.dumps(snapshot)))
 
         # Mock yfinance for MSFT
-        class FakeFastInfo:
-            last_price = 320.0
-            previous_close = 319.0
+        price = YahooPrice(currency="USD", last_price=320.0, previous_close=319.0)
 
-        mock_ticker = MagicMock()
-        mock_ticker.fast_info = FakeFastInfo()
-
-        with patch("yfinance.Ticker", return_value=mock_ticker):
+        with patch("use_cases.realtime.read_yahoo_price", return_value=price):
             response = client.get("/quotes?tickers=AAPL,MSFT")
             assert response.status_code == 200
             data = response.json()

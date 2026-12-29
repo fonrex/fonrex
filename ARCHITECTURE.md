@@ -240,6 +240,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `database/schemas.py` | Internal Pydantic schemas for database entities (e.g., `PriceEOD`). |
 | `historical/ingestion_service.py` | Orchestration of an ingestion: listing, verified source symbol, missing range, fetch, write, cache invalidation, log. |
 | `historical/yahoo_symbols.py` | Finds the Yahoo symbol of a listing from the ISIN of its instrument, verifies it (currency of the listing, existing price) and remembers it in the `YahooFinance` mapping; a listing without a verified symbol is not ingested. |
+| `historical/yahoo_price.py` | Last price, previous close and currency Yahoo gives a symbol, in one request (daily history and its metadata): the check of a Yahoo symbol and the Yahoo fallback of `/quote` and `/quotes`. |
 | `historical/price_writer.py` | Upsert of end-of-day bars on `(asset_listing_id, resolution, time)`, with replacement of a range on forced refresh. |
 | `realtime/worker.py` | `RealtimePriceWorker`: lifecycle, TradingView streaming, Redis pub/sub, and intraday persistence. |
 | `realtime/connection_manager.py` | WebSocket client groups and realtime message broadcasting, independent of the market worker. |

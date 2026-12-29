@@ -18,8 +18,8 @@ from datetime import UTC, date, datetime, timedelta
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
-import pandas as pd
 import pytest
+import yfinance as yf
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -29,6 +29,7 @@ from sqlalchemy.pool import StaticPool
 from database.price_series import PriceSeries, resolve_price_series, session_timestamp
 from historical.ingestion_service import HistoricalIngestionService
 from historical.providers import HistoricalMarketDataFetcher
+from historical.yahoo_price import YahooPrice, read_yahoo_price
 from historical.yahoo_symbols import (
     FOUND_BY_ISIN,
     FOUND_BY_TICKER,
@@ -451,35 +452,41 @@ class TestUsListingOfAForeignIssuer:
         assert _mapping(database, listing_id) is None  # no failure recorded
 
 
-def _fast_info(closes, currency=None, market_price=None, metadata=None):
-    """The real ``FastInfo`` of yfinance, fed with a canned history instead of Yahoo."""
-    from yfinance.scrapers.quote import FastInfo
-
-    if metadata is None:
-        metadata = {
-            "currency": currency,
+def _yahoo_ticker(symbol, closes=(), **meta):
+    """The real ``Ticker`` of yfinance on a chart answer of Yahoo, without the network."""
+    days = [1790924400 + 86400 * day for day in range(len(closes))]  # 2026-10-02 07:00 UTC
+    prices = {name: list(closes) for name in ("open", "high", "low", "close")}
+    chart = {
+        "meta": {
             "exchangeTimezoneName": "Europe/Berlin",
-            "currentTradingPeriod": {"regular": {"start": 1790924400, "end": 1790955000}},
-        }
-        if market_price is not None:
-            metadata["regularMarketPrice"] = market_price
+            "instrumentType": "ETF",
+            "priceHint": 2,
+            "validRanges": ["1d", "5d", "1y", "max"],
+            "regularMarketTime": days[-1] if days else 1790924400,
+            **meta,
+        },
+        "indicators": {
+            "quote": [{**prices, "volume": [1] * len(closes)}] if days else [{}],
+            "adjclose": [{"adjclose": list(closes)}] if days else [{}],
+        },
+    }
+    if days:
+        chart["timestamp"] = days
+    answer = MagicMock(status_code=200, text="")
+    answer.json.return_value = {"chart": {"result": [chart], "error": None}}
+    return _ticker_answering(symbol, answer)
 
-    class CannedTicker:
-        def history(self, *args, **kwargs):
-            index = pd.date_range(
-                end=pd.Timestamp.now("UTC").tz_convert("Europe/Berlin").normalize(),
-                periods=len(closes),
-                freq="D",
-            )
-            return pd.DataFrame({"Close": closes}, index=index)
 
-        def get_history_metadata(self):
-            return metadata
+def _ticker_answering(symbol, answer):
+    ticker = yf.Ticker(symbol)
+    ticker._tz = "Europe/Berlin"
+    ticker._data = MagicMock()
+    ticker._data.get.return_value = ticker._data.cache_get.return_value = answer
+    return ticker
 
-    # Deprecated since yfinance 1.9.0 and still read by ``YahooLookup.quote``: the
-    # warning is expected here, and the suite turns any other one into an error.
-    with pytest.warns(DeprecationWarning, match="fast_info"):
-        return FastInfo(CannedTicker())
+
+def _requests(ticker):
+    return ticker._data.get.call_count + ticker._data.cache_get.call_count
 
 
 class TestYahooLookupAdapter:
@@ -504,31 +511,43 @@ class TestYahooLookupAdapter:
                 yahoo_adapter.search("IE000AQ7A2X6")
 
     def test_quote_reads_currency_and_last_price(self, yahoo_adapter):
-        """Read through the ``fast_info`` object of the installed yfinance.
-
-        A plain dict in its place hid a real failure: ``fast_info.get`` knows only
-        the names it publishes and answered ``None`` to ``get("last_price")``, so
-        every symbol was reported without a price and none was ever verified.
-        """
-        with patch("historical.yahoo_symbols.yf.Ticker") as ticker:
-            ticker.return_value.fast_info = _fast_info(closes=[28.1, 28.3], currency="EUR")
+        """Read through the installed yfinance: a stand-in with other names than its own
+        once hid that no symbol had a price, so that none was ever verified."""
+        ticker = _yahoo_ticker("SPFF.DE", closes=[28.1, 28.3], currency="EUR")
+        with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
             assert yahoo_adapter.quote("SPFF.DE") == YahooQuote("EUR", 28.3)
+        assert _requests(ticker) == 1
+
+    def test_price_holds_the_close_of_the_session_before(self):
+        ticker = _yahoo_ticker("SPFF.DE", closes=[28.0, 28.1, 28.3], currency="EUR")
+        with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
+            assert read_yahoo_price("SPFF.DE") == YahooPrice("EUR", 28.3, 28.1)
 
     def test_quote_of_a_line_without_recent_bar_uses_the_price_of_the_exchange(
         self, yahoo_adapter
     ):
-        with patch("historical.yahoo_symbols.yf.Ticker") as ticker:
-            ticker.return_value.fast_info = _fast_info(closes=[], currency="CHF", market_price=50.5)
+        ticker = _yahoo_ticker("GOVY.SW", currency="CHF", regularMarketPrice=50.5)
+        with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
             assert yahoo_adapter.quote("GOVY.SW") == YahooQuote("CHF", 50.5)
 
     def test_symbol_without_data_has_no_quote(self, yahoo_adapter):
-        with patch("historical.yahoo_symbols.yf.Ticker") as ticker:
-            ticker.return_value.fast_info = _fast_info(closes=[], metadata={})
+        answer = MagicMock(status_code=404, text="")
+        answer.json.return_value = {
+            "chart": {
+                "result": None,
+                "error": {
+                    "code": "Not Found",
+                    "description": "No data found, symbol may be delisted",
+                },
+            }
+        }
+        ticker = _ticker_answering("DEAD.SG", answer)
+        with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
             assert yahoo_adapter.quote("DEAD.SG") is None
 
     def test_line_without_any_price_is_not_valid(self, yahoo_adapter):
-        with patch("historical.yahoo_symbols.yf.Ticker") as ticker:
-            ticker.return_value.fast_info = _fast_info(closes=[], currency="EUR")
+        ticker = _yahoo_ticker("IE000AQ7A2X6.SG", currency="EUR")
+        with patch("historical.yahoo_price.yf.Ticker", return_value=ticker):
             assert yahoo_adapter.quote("IE000AQ7A2X6.SG") == YahooQuote("EUR", None)
 
     def test_quote_failure_is_a_lookup_error(self, yahoo_adapter):
